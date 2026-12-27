@@ -418,8 +418,9 @@ class App:
 
     # ---------------------------------------------------------------- 清单页
     def _build_list_tab(self) -> None:
-        frame = ttk.Frame(self.tab_list)
-        frame.pack(fill="both", expand=True)
+        # 整页只有一张表，用无标题边框容器（标签名已经在顶部导航上写过了）
+        card, frame = ui_w.section(self.tab_list, padding=(8, 6))
+        card.pack(fill="both", expand=True)
         columns = ("enabled", "name", "kind", "have", "latest", "source", "result")
         self.tree = ttk.Treeview(frame, columns=columns, show="headings", selectmode="browse")
         headings = {
@@ -440,8 +441,13 @@ class App:
         self.tree.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
         self.tree.bind("<Double-1>", lambda e: self.edit_item())
-        self.tree.tag_configure("off", foreground="#9ca3af")
-        self.tree.tag_configure("behind", foreground="#b45309")
+        # 行色收进 theme 令牌：这两处原来各写一遍裸十六进制，改主题时要满文件找
+        self.tree.tag_configure("off", foreground=ui_theme.INK_DIM)
+        self.tree.tag_configure("behind", foreground=ui_theme.WARN)
+        self.list_empty = ui_w.empty_state(
+            frame, "追更清单还是空的",
+            "点上方「添加」输入剧名，或「自动匹配片源」找本地剧",
+            icon=40, bg=ui_theme.SURFACE)
 
     # ---------------------------------------------------------------- 监控页
     def _build_monitor_tab(self) -> None:
@@ -530,7 +536,7 @@ class App:
         paned = ttk.PanedWindow(page, orient="horizontal")
         paned.pack(fill="both", expand=True)
 
-        left = ttk.Frame(paned)
+        left_card, left = ui_w.section(paned, padding=(8, 6))
         columns = ("time", "mode", "total", "updated", "new", "failed")
         self.hist_tree = ttk.Treeview(left, columns=columns, show="headings", selectmode="browse")
         for key, (text, width, anchor) in {
@@ -548,17 +554,22 @@ class App:
         self.hist_tree.pack(side="left", fill="both", expand=True)
         hist_scroll.pack(side="right", fill="y")
         self.hist_tree.bind("<<TreeviewSelect>>", lambda e: self.show_run_detail())
+        self.hist_empty = ui_w.empty_state(
+            left, "还没有运行记录", "跑过一次「开始追更」或「只检查」后，这里会留下每轮的结果",
+            icon=40, bg=ui_theme.SURFACE)
 
-        right = ttk.LabelFrame(paned, text="这次运行的明细", padding=(6, 4))
-        self.detail_text = tk.Text(right, wrap="word", font=("Microsoft YaHei UI", 9),
-                                   background="#fbfbfd", relief="flat")
+        right_card, right = ui_w.section(paned, "这次运行的明细", padding=(8, 6))
+        # 明细正文原来用 ttk.LabelFrame + 手写 #fbfbfd，clam 下标题压边框、
+        # 底色也和其它文本区不一致，统一走 theme 的只读文本件
+        self.detail_text = ui_theme.text_widget(right, height=10, wrap="word",
+                                                font=(ui_theme.FONT_UI, ui_theme.SIZE_SMALL))
         det_scroll = ttk.Scrollbar(right, orient="vertical", command=self.detail_text.yview)
         self.detail_text.configure(yscrollcommand=det_scroll.set, state="disabled")
         self.detail_text.pack(side="left", fill="both", expand=True)
         det_scroll.pack(side="right", fill="y")
 
-        paned.add(left, weight=2)
-        paned.add(right, weight=3)
+        paned.add(left_card, weight=2)
+        paned.add(right_card, weight=3)
         self.runs_cache: list[dict] = []
 
     # ---------------------------------------------------------------- 媒体库
@@ -583,20 +594,28 @@ class App:
         ttk.Entry(bar, textvariable=self.lib_search, width=22).pack(side="left")
         self.lib_search.trace_add("write", lambda *_: self._schedule_lib_refresh())
 
-        ttk.Label(bar, text="视图", style="Hint.TLabel").pack(side="left", padx=(12, 4))
+        ui_w.group_sep(bar, padx=10)
+        ttk.Label(bar, text="视图", style="Hint.TLabel").pack(side="left", padx=(2, 4))
         self.lib_view = tk.StringVar(value="全部资产")
         view = ttk.Combobox(bar, textvariable=self.lib_view, width=10, state="readonly",
                             values=("全部资产", "缺失文件", "疑似重复"))
         view.pack(side="left")
         view.bind("<<ComboboxSelected>>", lambda e: self.refresh_library())
 
+        # 右侧放"打开"类操作：先 pack 右侧固定段，再让左侧弹性段占剩余空间
         self.btn_lib_open = ttk.Button(bar, text="打开文件", command=self.open_lib_file)
         self.btn_lib_open.pack(side="right")
         self.btn_lib_dir = ttk.Button(bar, text="打开所在目录", command=self.open_lib_dir)
         self.btn_lib_dir.pack(side="right", padx=(0, 6))
 
-        frame = ttk.Frame(page)
-        frame.pack(fill="both", expand=True, pady=(8, 0))
+        # 页脚提示先 pack（同任务页：固定高度的行必须在 expand 容器之前占位）
+        self.lib_hint_var = tk.StringVar(
+            value="还没扫描过：点「扫描成片库」建立索引（只读磁盘，不改动任何文件）")
+        ttk.Label(page, textvariable=self.lib_hint_var, style="Hint.TLabel").pack(
+            side="bottom", anchor="w", pady=(ui_theme.px(page, 6), 0))
+
+        card, frame = ui_w.section(page, padding=(8, 6))
+        card.pack(fill="both", expand=True, pady=(ui_theme.px(page, 8), 0))
         columns = ("title", "season", "files", "have", "duration", "res", "state", "path")
         self.lib_tree = ttk.Treeview(frame, columns=columns, show="headings", selectmode="browse")
         for key, (text, width, anchor) in {
@@ -616,14 +635,13 @@ class App:
         self.lib_tree.configure(yscrollcommand=lib_scroll.set)
         self.lib_tree.pack(side="left", fill="both", expand=True)
         lib_scroll.pack(side="right", fill="y")
-        self.lib_tree.tag_configure("missing", foreground="#b91c1c")
-        self.lib_tree.tag_configure("dup", foreground="#b45309")
+        self.lib_tree.tag_configure("missing", foreground=ui_theme.DANGER)
+        self.lib_tree.tag_configure("dup", foreground=ui_theme.WARN)
         self.lib_tree.bind("<Double-1>", lambda e: self.open_lib_file())
-
-        self.lib_hint_var = tk.StringVar(
-            value="还没扫描过：点「扫描成片库」建立索引（只读磁盘，不改动任何文件）")
-        ttk.Label(page, textvariable=self.lib_hint_var, style="Hint.TLabel").pack(
-            anchor="w", pady=(6, 0))
+        self.lib_empty = ui_w.empty_state(
+            frame, "媒体库里还没有内容",
+            "点「扫描成片库」建立索引（只读磁盘，不改动任何文件）",
+            icon=40, bg=ui_theme.SURFACE)
 
     def _lib_conn(self):
         if self._lib_conn_obj is None:
@@ -667,11 +685,13 @@ class App:
         ttk.Button(bar, text="刷新活动日志",
                    command=self.refresh_activity).pack(side="left", padx=(6, 0))
         # 选中一条子任务 → 只重跑那一部剧；整轮要停就点「取消这轮」（和运行监控的停止是同一动作）
+        ui_w.group_sep(bar, padx=10)
         self.btn_task_retry = ttk.Button(bar, text="重试选中",
                                          command=self.retry_selected_task)
-        self.btn_task_retry.pack(side="left", padx=(6, 0))
-        self.btn_task_cancel = ttk.Button(bar, text="取消这轮",
-                                         command=self.cancel_current_run)
+        self.btn_task_retry.pack(side="left")
+        # 取消用危险样式：它会让这一轮停下来，不能和"重试"长得一样
+        self.btn_task_cancel = ttk.Button(bar, text="取消这轮", style="Stop.TButton",
+                                          command=self.cancel_current_run)
         self.btn_task_cancel.pack(side="left", padx=(6, 0))
         # P5：备份入口放在这里——它和"需要人工处理的文件"是同一类事（数据安全）
         ttk.Button(bar, text="备份索引与清单",
@@ -680,13 +700,16 @@ class App:
                    command=self.restore_index).pack(side="right", padx=(0, 6))
         ttk.Button(bar, text="受管文件",
                    command=self.show_managed).pack(side="right", padx=(0, 6))
+        # 说明文字原来塞在工具栏左段尾巴上，窗口一窄就把按钮挤变形，挪到页脚。
+        # 用 side="bottom" 且必须在两个 expand 容器之前 pack：pack 按调用顺序
+        # 分配空间，后 pack 的固定高度控件会被 expand 兄弟压成 0~1 像素。
         self.task_hint_var = tk.StringVar(
             value="每轮运行、每条剧的状态与阶段都记在这里；任务只描述过程，不替代磁盘上的文件。")
-        ttk.Label(bar, textvariable=self.task_hint_var, style="Hint.TLabel").pack(
-            side="left", padx=(10, 0))
+        ttk.Label(page, textvariable=self.task_hint_var, style="Hint.TLabel").pack(
+            side="bottom", anchor="w", pady=(ui_theme.px(page, 6), 0))
 
-        frame = ttk.Frame(page)
-        frame.pack(fill="both", expand=True, pady=(8, 0))
+        card, frame = ui_w.section(page, padding=(8, 6))
+        card.pack(fill="both", expand=True, pady=(ui_theme.px(page, 8), 0))
         columns = ("status", "type", "title", "progress", "started", "note")
         self.task_tree = ttk.Treeview(frame, columns=columns, show="headings",
                                       selectmode="browse", height=8)
@@ -705,18 +728,21 @@ class App:
         self.task_tree.configure(yscrollcommand=scroll.set)
         self.task_tree.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
-        self.task_tree.tag_configure("failed", foreground="#b91c1c")
-        self.task_tree.tag_configure("attention", foreground="#b45309")
-        self.task_tree.tag_configure("done", foreground="#15803d")
+        # 只有"出错/要人管"才染色，完成行保持墨黑——整屏绿字读不出哪条是问题
+        self.task_tree.tag_configure("failed", foreground=ui_theme.DANGER)
+        self.task_tree.tag_configure("attention", foreground=ui_theme.WARN)
         self.task_tree.bind("<<TreeviewSelect>>", lambda e: self._show_task_detail())
+        self.task_empty = ui_w.empty_state(
+            frame, "还没有任务记录", "跑一轮「开始追更」后，每部剧的阶段都会记在这里",
+            icon=40, bg=ui_theme.SURFACE)
 
         self.task_nb = ttk.Notebook(page)
-        self.task_nb.pack(fill="both", expand=True, pady=(8, 0))
+        self.task_nb.pack(fill="both", expand=True, pady=(ui_theme.px(page, 8), 0))
 
         ev_page = ttk.Frame(self.task_nb, padding=(0, 4))
         self.task_nb.add(ev_page, text="阶段事件")
-        ev_frame = ttk.Frame(ev_page)
-        ev_frame.pack(fill="both", expand=True)
+        ev_card, ev_frame = ui_w.section(ev_page, padding=(8, 6))
+        ev_card.pack(fill="both", expand=True)
         self.ev_tree = ttk.Treeview(ev_frame, columns=("seq", "time", "type", "message"),
                                     show="headings", selectmode="browse", height=6)
         for key, (text, width, anchor) in {
@@ -732,11 +758,15 @@ class App:
         self.ev_tree.configure(yscrollcommand=ev_scroll.set)
         self.ev_tree.pack(side="left", fill="both", expand=True)
         ev_scroll.pack(side="right", fill="y")
+        self.ev_empty = ui_w.empty_state(
+            ev_frame, "选中一条任务看它的阶段", "上面表格里点一行，这里会显示它的每次状态变化",
+            icon=32, bg=ui_theme.SURFACE)
+        self.ev_empty.place(relx=0.5, rely=0.45, anchor="center")
 
         act_page = ttk.Frame(self.task_nb, padding=(0, 4))
         self.task_nb.add(act_page, text="活动日志")
-        act_frame = ttk.Frame(act_page)
-        act_frame.pack(fill="both", expand=True)
+        act_card, act_frame = ui_w.section(act_page, padding=(8, 6))
+        act_card.pack(fill="both", expand=True)
         self.act_tree = ttk.Treeview(act_frame, columns=("time", "level", "type", "message"),
                                      show="headings", selectmode="browse", height=6)
         for key, (text, width, anchor) in {
@@ -752,8 +782,12 @@ class App:
         self.act_tree.configure(yscrollcommand=act_scroll.set)
         self.act_tree.pack(side="left", fill="both", expand=True)
         act_scroll.pack(side="right", fill="y")
-        self.act_tree.tag_configure("warn", foreground="#b45309")
-        self.act_tree.tag_configure("error", foreground="#b91c1c")
+        self.act_tree.tag_configure("warn", foreground=ui_theme.WARN)
+        self.act_tree.tag_configure("error", foreground=ui_theme.DANGER)
+        self.act_empty = ui_w.empty_state(
+            act_frame, "还没有活动记录", "扫描、移动、备份这些操作会以时间顺序记在这里",
+            icon=32, bg=ui_theme.SURFACE)
+
         self.root.after(3000, self._tasks_tick)
 
     def _tasks_tick(self) -> None:
@@ -809,8 +843,8 @@ class App:
                 tag = "failed"
             elif status in ("NEEDS_ATTENTION", "RETRY_WAIT"):
                 tag = "attention"
-            elif status == "COMPLETED":
-                tag = "done"
+            # COMPLETED 不再挂 "done"：整屏已完成的行染成绿字之后，
+            # 反而看不出哪几条在等人工处理（任务页一屏能到 200 行）
             self.task_tree.insert("", "end", iid=tid, values=(
                 label(status),
                 "一轮" if row.get("task_type") == "run" else "条目",
@@ -828,6 +862,7 @@ class App:
             self.task_hint_var.set(f"最近 {len(rows)} 条任务：{bits}")
         else:
             self.task_hint_var.set("还没有任务记录：跑一次追更（或只检查）就会出现。")
+        self._toggle_overlay(getattr(self, "task_empty", None), not rows)
         if self._task_sel and self._task_sel in self._task_rows:
             with contextlib.suppress(Exception):
                 self.task_tree.selection_set(self._task_sel)
@@ -881,6 +916,7 @@ class App:
         sel = self.task_tree.selection()
         self.ev_tree.delete(*self.ev_tree.get_children())
         if not sel:
+            self._toggle_overlay(getattr(self, "ev_empty", None), True)
             return
         tid = str(sel[0])
         self._task_sel = tid
@@ -896,6 +932,7 @@ class App:
                 ev.get("event_type") or "",
                 ev.get("message") or "",
             ))
+        self._toggle_overlay(getattr(self, "ev_empty", None), not events)
 
     def refresh_activity(self) -> None:
         self.act_tree.delete(*self.act_tree.get_children())
@@ -912,6 +949,7 @@ class App:
                 row.get("event_type") or "",
                 row.get("message") or "",
             ), tags=(level,) if level in ("warn", "error") else ())
+        self._toggle_overlay(getattr(self, "act_empty", None), not rows)
 
     def show_recovery(self) -> None:
         """上次没走完的文件替换：只报账，不动文件。"""
@@ -1110,8 +1148,12 @@ class App:
                    command=self.check_source_now).pack(side="left", padx=(6, 0))
         ttk.Button(bar, text="刷新", command=self.refresh_sources).pack(side="right")
 
-        frame = ttk.Frame(page)
-        frame.pack(fill="both", expand=True, pady=(8, 0))
+        self.src_hint_var = tk.StringVar(value="")
+        ttk.Label(page, textvariable=self.src_hint_var, style="Hint.TLabel").pack(
+            side="bottom", anchor="w", pady=(ui_theme.px(page, 6), 0))
+
+        card, frame = ui_w.section(page, padding=(8, 6))
+        card.pack(fill="both", expand=True, pady=(ui_theme.px(page, 8), 0))
         columns = ("name", "adapter", "enabled", "status", "last", "note", "caps")
         self.src_tree = ttk.Treeview(frame, columns=columns, show="headings", selectmode="browse")
         for key, (text, width, anchor) in {
@@ -1119,7 +1161,7 @@ class App:
             "adapter": ("适配器", 110, "w"),
             "enabled": ("启用", 44, "center"),
             "status": ("状态", 66, "center"),
-            "last": ("上次检查", 118, "center"),
+            "last": ("上次检查", 140, "center"),
             "note": ("说明 / 错误", 226, "w"),
             "caps": ("能力（✓支持 ✗不支持）", 286, "w"),
         }.items():
@@ -1130,13 +1172,12 @@ class App:
         self.src_tree.configure(yscrollcommand=scroll.set)
         self.src_tree.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
-        self.src_tree.tag_configure("off", foreground="#9ca3af")
-        self.src_tree.tag_configure("bad", foreground="#b91c1c")
+        self.src_tree.tag_configure("off", foreground=ui_theme.INK_DIM)
+        self.src_tree.tag_configure("bad", foreground=ui_theme.DANGER)
         self.src_tree.bind("<Double-1>", lambda e: self.edit_source())
-
-        self.src_hint_var = tk.StringVar(value="")
-        ttk.Label(page, textvariable=self.src_hint_var, style="Hint.TLabel").pack(
-            anchor="w", pady=(6, 0))
+        self.src_empty = ui_w.empty_state(
+            frame, "还没有可用的来源", "点「新增来源」添加站点/频道；内置来源会自动出现",
+            icon=40, bg=ui_theme.SURFACE)
 
     def refresh_sources(self) -> None:
         tree = getattr(self, "src_tree", None)
@@ -1181,6 +1222,7 @@ class App:
         self.src_hint_var.set(
             f"来源 {len(rows)} 个（内置 3 个可停用、不可删）；"
             "「立即检查」按配置里的剧名/频道取一次内容，只写索引库")
+        self._toggle_overlay(getattr(self, "src_empty", None), not rows)
 
     def _src_selected(self) -> dict:
         tree = getattr(self, "src_tree", None)
@@ -1371,8 +1413,12 @@ class App:
         ttk.Button(bar, text="测试模式", command=self.test_rules).pack(side="left", padx=(6, 0))
         ttk.Button(bar, text="刷新", command=self.refresh_rules).pack(side="right")
 
-        frame = ttk.Frame(page)
-        frame.pack(fill="both", expand=True, pady=(8, 0))
+        self.rule_hint_var = tk.StringVar(value="")
+        ttk.Label(page, textvariable=self.rule_hint_var, style="Hint.TLabel").pack(
+            side="bottom", anchor="w", pady=(ui_theme.px(page, 6), 0))
+
+        frame_card, frame = ui_w.section(page, padding=(8, 6))
+        frame_card.pack(fill="both", expand=True, pady=(ui_theme.px(page, 8), 0))
         columns = ("name", "desc", "state", "kind")
         self.rule_tree = ttk.Treeview(frame, columns=columns, show="headings",
                                       selectmode="browse")
@@ -1388,12 +1434,11 @@ class App:
         self.rule_tree.configure(yscrollcommand=scroll.set)
         self.rule_tree.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
-        self.rule_tree.tag_configure("off", foreground="#9ca3af")
+        self.rule_tree.tag_configure("off", foreground=ui_theme.INK_DIM)
         self.rule_tree.bind("<Double-1>", lambda e: self.edit_rule())
-
-        self.rule_hint_var = tk.StringVar(value="")
-        ttk.Label(page, textvariable=self.rule_hint_var, style="Hint.TLabel").pack(
-            anchor="w", pady=(6, 0))
+        self.rule_empty = ui_w.empty_state(
+            frame, "还没有规则", "点「新增规则」按条件决定命名与落盘位置",
+            icon=40, bg=ui_theme.SURFACE)
 
     def _rule_conn_load(self) -> list[dict]:
         conn = db_lib.open_db()
@@ -1424,7 +1469,8 @@ class App:
                 tree.item(iid, tags=("off",))
         self.rule_hint_var.set(
             f"规则 {len(self._rule_rows)} 条。内置规则无条件、动作=建任务，等价于现有行为；"
-            "\n自定义规则只在「测试模式」里验证，实际执行仍走现有 run 流程（P4 接任务化）")
+            "\n自定义规则先在「测试模式」里验证，暂不影响实际执行")
+        self._toggle_overlay(getattr(self, "rule_empty", None), not self._rule_rows)
 
     def _rule_selected(self) -> tuple[int, dict]:
         tree = getattr(self, "rule_tree", None)
@@ -1530,6 +1576,7 @@ class App:
                     "疑似重复", paths[0] if paths else ""), tags=("dup",))
             self.lib_hint_var.set(
                 f"疑似重复 {len(groups)} 组（同名同大小，仅供核对，不会自动删任何文件）")
+            self._toggle_overlay(getattr(self, "lib_empty", None), not groups)
             return
 
         query = self.lib_search.get().strip()
@@ -1550,6 +1597,7 @@ class App:
         self.lib_hint_var.set(
             f"资产 {counts.get('asset', 0)} · 文件 {counts.get('file_record', 0)} · 缺失 {missing}"
             f" · 当前列出 {len(rows)} 条")
+        self._toggle_overlay(getattr(self, "lib_empty", None), not rows)
 
     def scan_library_async(self) -> None:
         """扫描放后台线程：界面照常能切页、能操作，完成后回到主线程刷新。"""
@@ -1703,6 +1751,7 @@ class App:
                 # 还没跑过检查时，把备注（比如自动匹配的「疑似…请核对」）显示出来
                 item.get("last_result") or item.get("note") or "",
             ), tags=tuple(tags))
+        self._toggle_overlay(getattr(self, "list_empty", None), not self.cfg["items"])
 
     def selected_item(self):
         sel = self.tree.selection()
@@ -2412,6 +2461,7 @@ class App:
                 stats.get("failed", 0),
             ))
         children = self.hist_tree.get_children()
+        self._toggle_overlay(getattr(self, "hist_empty", None), not children)
         if children:
             self.hist_tree.selection_set(children[0])
             self.show_run_detail()

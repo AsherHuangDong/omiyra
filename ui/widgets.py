@@ -19,13 +19,17 @@ from tkinter import ttk
 from . import theme as T
 
 
-def section(parent: tk.Misc, title: str, padding: tuple[int, int] | None = None
+def section(parent: tk.Misc, title: str | None = None,
+            padding: tuple[int, int] | None = None
             ) -> tuple[tk.Frame, tk.Frame]:
-    """带 1px 暖灰边 + 标题小字的区块，返回 `(外框, 内容区)`。
+    """带 1px 暖灰边（可选标题）的区块，返回 `(外框, 内容区)`。
 
     为什么不用 `ttk.LabelFrame`：clam 的 LabelFrame 把标题嵌在边框线上，
     实测标题会压住边框、内容顶到上沿（`labelmargins` 又不可靠）。
     这里改成"外框 + 独立标题行"，视觉可控且不需要图片。
+
+    `title=None` 时只留边框与内边距 —— 给"整页只有一张表"的页面用，
+    免得标签名已经在导航上写了一遍、卡片再喊一遍。
 
     用法：
         card, body = section(page, "本次运行")
@@ -36,12 +40,16 @@ def section(parent: tk.Misc, title: str, padding: tuple[int, int] | None = None
     box = tk.Frame(parent, background=T.CANVAS, borderwidth=0,
                    highlightthickness=1, highlightbackground=T.LINE,
                    highlightcolor=T.LINE)
-    head = tk.Frame(box, background=T.CANVAS)
-    head.pack(fill="x", padx=padx, pady=(T.px(parent, 8), 0))
-    tk.Label(head, text=title, background=T.CANVAS, foreground=T.INK_MID,
-             font=(T.FONT_UI, T.SIZE_SMALL, "bold"), anchor="w").pack(fill="x")
     body = tk.Frame(box, background=T.CANVAS)
-    body.pack(fill="both", expand=True, padx=padx, pady=(T.px(parent, 6), pady))
+    if title:
+        head = tk.Frame(box, background=T.CANVAS)
+        head.pack(fill="x", padx=padx, pady=(T.px(parent, 8), 0))
+        tk.Label(head, text=title, background=T.CANVAS, foreground=T.INK_MID,
+                 font=(T.FONT_UI, T.SIZE_SMALL, "bold"), anchor="w").pack(fill="x")
+        body.pack(fill="both", expand=True, padx=padx,
+                  pady=(T.px(parent, 6), pady))
+    else:
+        body.pack(fill="both", expand=True, padx=padx, pady=pady)
     return box, body
 
 
