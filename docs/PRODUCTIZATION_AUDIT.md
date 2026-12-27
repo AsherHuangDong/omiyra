@@ -3,6 +3,7 @@
 > 审计对象：`C:\Users\黄东\Doubao\chats\2026-12-26\new-chat-1\视频追更管家`（对外仓库 `AsherHuangDong/video-updater`）
 > 审计时点：2026-12-27，代码版本为仓库 `main@eaa595e` 之后的工作副本
 > 审计纪律：**本报告只做审计，未修改任何业务代码**；未删除、移动、覆盖任何用户视频；未改动配置、数据库、任务计划
+> 注意：审计过程中发现工作副本里**已存在一份未提交的 `updater_core.py` 改动**（HLS 分片断点续传），不是本次审计产生的，详见 §14
 > 行号基准：`updater_core.py` 4397 行、`gui.py` 1803 行、`video_updater.py` 143 行、`app.py` 40 行
 
 ---
@@ -362,6 +363,7 @@ PENDING → DOWNLOADED → VALIDATED → MERGED → BACKUP_CREATED → REPLACED 
 | R7 | 全局缓存单例 | §3.2 | 任何并行化改造都会出现不可复现的错乱 | 收敛为带锁的 CacheRegistry |
 | R8 | 站点/频道可用性波动 | 实测：`1a2ae1b166c-78823` 今日柚子站解析失败、靠野果兜底 | 单源失效即漏追 | 源健康度 SLI + 多源交叉验证（后续版本） |
 | R9 | 计划任务权限 | `register_task` 提权重试、`schtasks /Query /TN` 对 SYSTEM 任务报拒绝访问 | 定时不生效、回收站清不掉 | 保持"当前账号 + HIGHEST"、判定用全表查询（已有实现，勿回退） |
+| R10 | 断点分片目录不在垃圾回收白名单内 | 工作副本改动把分片放 `.work\segs\<剧名-集数>\`，而 `gc_work_dir` 只清 `_GC_DIR_PREFIX = ("hls_","vmerge_","tmp")`（`:2935`） | 下载失败的集，分片会永久留在 `.work\segs`，逐集累积 | 把 `segs` 加进 `_GC_DIR_PREFIX`，或给断点缓存单独设保留天数（见 §14） |
 
 ---
 
@@ -428,6 +430,32 @@ PENDING → DOWNLOADED → VALIDATED → MERGED → BACKUP_CREATED → REPLACED 
 | `purge_task_exists`（全表查询）与 `register_purge_task`（当前账号+HIGHEST） | 换成 `/Query /TN` 或 SYSTEM 会立刻失效 |
 | `center_window` / `_guard_running` / 无手动清理按钮 | 用户明确要求过的交互约定 |
 | `parse_merged_file` 依赖的 VideoMerger `merge_core` 命名规则 | 改动会同时影响扫描、对账、去重、合并命名 |
+
+---
+
+## 14. 审计中发现的工作副本未提交变更（不是本轮产生的）
+
+`git status` 显示 `updater_core.py` 有未提交改动（`+69 / -32`）。**本轮审计只读代码，没有产生任何业务代码变更**；这份改动是先前工作留下的半成品/成品，必须先决定"提交还是回退"，再进 Phase 1，否则 Phase 1 的迁移基线是模糊的。
+
+改动内容（逐项核过）：
+
+| 改动 | 位置 | 评价 |
+| --- | --- | --- |
+| `hls_download_to(..., cache_key: str = "")` 新增参数 | `:1576` | 合理，向后兼容（默认空走原逻辑） |
+| 有 `cache_key` 时分片存到固定目录 `.work\segs\<safe_name(剧名-集数)>` | `:1629-1635` | 设计意图是"这次没下完下次接着补" |
+| 单分片失败不再抛异常打断整集，改为收集后最多重试 3 轮 | `fetch` + `while pending and attempt < 3` | 合理，显著降低因单片抖动而整集失败的概率 |
+| 成功时删缓存；失败时保留缓存（`if ok or not reuse_cache: rmtree`） | `:1737-1739` | 与设计意图一致 |
+| `download_by_spec` 传入 `cache_key=f"{name}-{ep.index}"` | `:1789-1790` | 调用方已适配，无参数不匹配 |
+
+验证结果：`python -m py_compile updater_core.py` 通过（exit=0）；`.work\segs` 当前为空（说明带 cache_key 的下载尚未真正跑到失败分支）。
+
+发现的三个缺口（进 Phase 1 前应补齐，否则会变成"隐形垃圾"）：
+
+1. **`segs` 不在回收白名单**：`gc_work_dir` 只清 `hls_/vmerge_/tmp` 前缀（`:2935`），失败集的分片永久驻留（对应 R10）；
+2. **没有过期策略**：断点缓存按"剧名-集数"命名，某部剧改名或被删条目后，对应目录永远不会再被使用，也没有 TTL 兜底；
+3. **缓存键不含源**：同一集若换了源（多源取最新会换源），旧源的分片可能被当成新源的分片复用——`.ts` 分片是同一内容的加密段时无害，但若两源切片边界不同，会产生花屏/错位。稳妥做法是把 `source_id` 并入 `cache_key`。
+
+建议：这三个缺口在 Phase 1 一起收口（改动量很小），并把这份改动作为独立 commit 先落库，避免与新架构改造混在一起。
 
 ---
 
