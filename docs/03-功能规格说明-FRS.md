@@ -196,6 +196,16 @@
 
 本地哈希不能证明文件与远端原始内容一致，除非有可信远端哈希可比较。
 
+> **P5 实现口径**（`engine/verify.py`）：`verify_file(path, ffprobe, min_bytes, expected_duration,
+> duration_tolerance, want_sha, require_duration)` **永不抛异常**，返回 dict：
+> `path / ok / status / reasons / exists / size / readable / duration / sha256 / expected_duration / detail`。
+> 状态六态：`OK`、`MISSING`、`ZERO_BYTES`、`UNREADABLE`、`NO_DURATION`、`DURATION_MISMATCH`（`LABELS` 配中文）。
+> 细则：`MIN_BYTES=1024`（可被设置的 `min_output_bytes` / `min_download_bytes` 覆盖）、`PROBE_TIMEOUT=25s`、
+> 时长容差 1s；`readable()` 头尾各读一块（不是只 `open` 一下）；`sha256_file()` 分块读，不进内存。
+> 调用点两处：合并（`building` 落位前 + 落位后各一次，`require_duration=True`）、下载（每集落位后）。
+> 结果经 `storage/library.py::record_verify` 写 `file_record`（`file_status=OK|BAD`、`checksum_algorithm='sha256'`、
+> `last_verified_at`）。**校验失败不回滚已落位的成片**——只写日志与 `BAD`，交给人判断。
+
 ## 11. 文件整理
 
 模板变量建议：
@@ -210,6 +220,19 @@
 - 冲突时生成唯一名称；
 - 移动失败保留源文件；
 - 跨磁盘移动采用复制、校验、再处理源文件的安全流程。
+
+> **P5 实现口径**（`engine/naming.py` + `engine/paths.py` + `engine/managed.py`）：
+> 变量集合为 `{source}{title}{filename}{date}{year}{month}{episodes}`（`VARIABLES`）；
+> 未知变量 / 格式说明符（`{title:>10}`）/ 空 `{}` / 括号不配对 → 抛 `NamingError` 并在消息里列出可用变量；
+> 模板渲染失败（模具本身合法、但该条目缺字段）→ **回退**到 `build_series_name` 并日志注明，
+> 不让一条坏模板拦住追更。`sanitize()` 剔 `\ / : * ? " < > |` 与控制字符、塌缩 `..` 与首尾点、
+> Windows 保留名（CON/PRN/AUX/NUL/COM1-9/LPT1-9）加 `_` 前缀、`MAX_STEM=120` 截断。
+> **不覆盖**：`paths.same_file()` 判同一文件；不同文件则 `unique_path()` 生成 `_1/_2…`（上限 999）；
+> 是否允许覆盖由 `managed_file` 清单裁决（只有本程序写出的文件才可能被原地更新）。
+> **移动失败保留源文件**：同盘 `os.replace`（原子）；跨盘 `copyfile → 比 size → 头尾读 → os.replace → 最后才 unlink`，
+> 失败清 `.copying` 暂存、源文件不动。
+> 模板从哪来：规则动作 `actions["naming"]`（P3 起保存、P5 起真正生效），规则对话框有即时校验提示；
+> 留空则沿用旧命名，旧行为零变化。
 
 ## 12. 活动日志
 

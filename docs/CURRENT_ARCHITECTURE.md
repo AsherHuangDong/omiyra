@@ -32,14 +32,14 @@
 
 ---
 
-## 2. 目录结构（真实，2026-12-27 核对，P3 收口）
+## 2. 目录结构（真实，2026-12-27 核对，P5 收口）
 
 ```text
 视频追更管家/
-├── app.py                40 行   统一入口；--engine 转发；修 stdout=None
-├── gui.py             3,072 行   Tk 界面（7 标签页 + 7 个对话框类）
-├── updater_core.py    4,760 行   全部业务逻辑（151 个顶层函数/类；P4 只插任务打点，不改内层逻辑）
-├── video_updater.py     145 行   CLI（--check/--status/--init/--match/--purge-bin…；主流程走 scheduler.run_guarded）
+├── app.py                30 行   统一入口；--engine 转发；修 stdout=None
+├── gui.py             3,309 行   Tk 界面（7 标签页 + 6 个对话框/输入框类）
+├── updater_core.py    5,146 行   全部业务逻辑（151 个顶层函数/类；P4 插任务打点、P5 改为调用纯模块）
+├── video_updater.py     204 行   CLI（--check/--status/--init/--match/--purge-bin/--backup/--restore/--managed…）
 ├── set_shortcut_aumid.py 145 行  设置快捷方式 AUMID（保持任务栏固定项）
 ├── build_exe.ps1          30 行  PyInstaller 打包
 ├── install_daily_task.ps1 49 行  每日任务安装（备用）
@@ -47,30 +47,35 @@
 ├── requirements.txt        403 B 依赖清单（P1 加入，仅第三方包声明）
 ├── README.md / ARCHITECTURE.md / SKILL.md  三份文档（SKILL.md 供 Agent 速查）
 ├── docs/            00-09 十份规范 + PRD.md（长版）+ 审查/架构/差距/计划/术语/依赖
-├── storage/         5 文件：database.py（SQLite 索引，schema v3，10 表）、migrate_json.py、
+├── storage/         5 文件：database.py（SQLite 索引，schema v4，11 张业务表）、migrate_json.py、
 │                            library.py、repository.py（JSON 主存）、__init__.py
 ├── shared/          3 文件：errors.py（8 错误码）、schema.py（进度契约 v1）、__init__.py
 ├── adapters/        2 文件：ids.py（内容派生行 id）、__init__.py
 │   └── sources/     4 文件：base.py（DiscoveredItem + SourceAdapter + 能力自检）、
 │                            youzi.py（柚子/野果）、telegram.py、__init__.py（注册表）
 ├── domain/          2 文件：task.py（12 态常量 + 转换表 + 校验函数）、__init__.py
-├── engine/          5 文件：rule_engine.py（六条件 + AND/OR + 三动作）、tasks.py（TaskRecorder）、
-│                            fileops.py（文件操作判定与启动对账）、scheduler.py（重试/闸门）、__init__.py
-├── tests/           7 文件 202 项：test_phase01(23) / test_seg_cache(15) /
+├── engine/          10 文件：rule_engine.py（六条件 + AND/OR + 三动作）、tasks.py（TaskRecorder）、
+│                            fileops.py（文件操作判定与启动对账）、scheduler.py（重试/闸门）、
+│                            verify.py（通用校验）、naming.py（命名模板）、paths.py（唯一名 + 安全移动）、
+│                            backup.py（索引库备份恢复）、managed.py（受管文件清单）、__init__.py
+├── tests/           8 文件 287 项：test_phase01(27) / test_seg_cache(15) /
 │                            test_repository(31) / test_p2_migration(25) /
 │                            test_p3_sources_rules(53) / test_p4_tasks(51) /
-│                            test_p4_engine_wiring(4)
+│                            test_p4_engine_wiring(4) / test_p5_files(81)
 ├── .work/           验证脚本与截图（不入库）
 ├── library.db       SQLite 索引（gitignore，删了只丢索引与任务历史）
+├── backups/         索引库与清单的备份（gitignore，最多 10 份）
 ├── dist/视频追更管家.exe  历史产物（P1 起移出版本库，仅本地保留）
 └── 运行时数据：watchlist.json 130,787 B / state.json 21,804 B /
     runs.json 1,026,520 B / check_cache.json 474,902 B / progress.json 711 B
 ```
 
-**关键事实**：`storage/ shared/ adapters/ engine/ domain/` 五层已经存在于磁盘（P1–P4 陆续开出），
+**关键事实**：`storage/ shared/ adapters/ engine/ domain/` 五层已经存在于磁盘（P1–P5 陆续开出），
 但仍**按"不搬目录、不重写"的方式挂在原平铺结构旁边**——`updater_core.py` 仍是业务主体，
-GUI 仍以 JSON 清单为主存。`.work/` 与 `library.db`、`dist/` 之外没有任何新目录。
+GUI 仍以 JSON 清单为主存。`.work/` 与 `library.db`、`backups/`、`dist/` 之外没有任何新目录。
 P4 新开的 `domain/` 只有任务状态机一个文件，理由是它是唯一"判错就会悄悄写坏数据"的地方；
+P5 把"校验 / 命名 / 落位 / 备份 / 受管"五件事抽成 `engine/` 下的纯函数模块（互不 import 彼此，
+也不 import `updater_core`），core 只做编排——这样它们能脱离整个追更流程被测试。
 没有 `desktop/ application/` 层，没有 `main.py`，没有 `pyproject.toml`，没有 `CHANGELOG`。
 
 ---
@@ -115,15 +120,21 @@ P4 新开的 `domain/` 只有任务状态机一个文件，理由是它是唯一
 | 10 | 合并与文件处理 | `merge_incremental` `item_output_dir` `cleanup_downloaded` `delete_forever` `_drop_old_files` `_old_movie_really_superseded` |
 | 11 | 垃圾回收与回收站 | `gc_work_dir` `_gc_seg_cache` `gc_logs` `purge_task_exists` `run_purge_task` `register_purge_task` `scan_recycle_bin` `purge_recycle_bin` `run_elevated_purge` |
 | 12 | 匹配与编排 | `normalize_title` `name_similarity` `score_title` `match_queries` `smart_search` `match_items` `run_item` `run_all` |
+| 13 | **文件安全编排（P5 新增，逐个都是薄封装，实现落在 `engine/`）** | `_verify_mod` `_paths_mod` `_managed_mod` `_naming_mod` `_move_into_place` `_verify_output_file` `_mark_material` `_record_verify` `_rule_actions_for` `_claim_item_output` `_series_paths` `_episode_span` `_resolve_stem` `_same_as_merged` `_pick_final_path` |
 
 **结构特征（事实，非评价）**：
-- 一个 4,760 行模块同时承担「HTTP 客户端 + HLS 下载器 + 解密 + 站点解析 + Telegram 解析 + 文件名规则 + 合并 + GC + 配置 + 日志 + 调度」。
+- 一个 5,146 行模块同时承担「HTTP 客户端 + HLS 下载器 + 解密 + 站点解析 + Telegram 解析 + 文件名规则 + 合并 + GC + 配置 + 日志 + 调度」。
 - 来源差异靠 `item["kind"]` 分支（`youzi` / `telegram`）在 `run_item`、`check_*` 内散开，没有统一接口。
 - 没有领域实体：`item` 是裸 dict，键名直接出现在 50+ 个函数里（唯一例外是 `domain/task.py` 的任务状态机，P4 加入）。
 - **任务实体在 P4 出现，但只在"影子"位置**：一次运行仍是一次 `run_all`，进度写 `progress.json`、
   历史追加 `runs.json`；`library.db` 的 `task` / `task_event` 只是**旁路记录**，
   由 `engine/tasks.py::TaskRecorder` 从 `run_all` / `run_item` / `merge_incremental` 里"顺手写一笔"，
   业务不读它。这样记录层整块失效也不影响追更（`test_p4_engine_wiring.py::W4` 固化）。
+- **P5 的判断逻辑首次离开 core**：校验、命名、唯一名/跨盘移动、备份、受管清单五个模块互相不 import，
+  也不 import `updater_core`，因此可以脱离整条追更链单独测试（`test_p5_files.py` 81 项就是这么跑的）。
+  core 里留下的只有 13 类那批 `_xxx_mod()` 懒加载与几个 `_pick_*` 决策函数。
+- **P5 给 `merge_incremental` 加了一个参数**：`naming_template: str = ""`。默认空串时行为与 P4 完全一致，
+  这保证了"不配置规则就不改变旧行为"。
 
 ---
 
@@ -153,20 +164,21 @@ last_check, last_result, created_at, updated_at …
 
 ### 5.3 与目标数据模型的关系
 
-`docs/06-数据模型与存储规范.md` 定义 Asset / FileRecord / Source / DiscoveredItem / Rule / Task / TaskEvent / ActivityLog / AppSetting / FileOperation（10 个实体）。当前实际对应关系：
+`docs/06-数据模型与存储规范.md` 定义 Asset / FileRecord / Source / DiscoveredItem / Rule / Task / TaskEvent / ActivityLog / AppSetting / FileOperation（10 个实体）+ P5 新增的 ManagedFile。当前实际对应关系：
 
 | 目标实体 | 当前承载物 | 差距 |
 | --- | --- | --- |
 | Asset | `items[]` 一条（索引层另有 `asset` 表） | 业务主存仍是裸 dict；`asset` 表只是索引 |
-| FileRecord | `merged_file` 一个路径字符串（索引层另有 `file_record` 表） | 业务无 size / checksum / file_status 的权威记录 |
+| FileRecord | `merged_file` 一个路径字符串（索引层另有 `file_record` 表） | 业务无 size / checksum / file_status 的权威记录；**P5 起校验结果会写进索引层的 `file_record`**（`record_verify`），但业务判断仍不读它 |
 | Source | `items[].sources[]` 内嵌数组（索引层另有 `source` 表，P3） | 业务仍按内嵌数组判断；`source` 表供来源页使用 |
 | DiscoveredItem | 索引层 `discovered_item` 表（P3） | 已落库，但只有"来源检查"这一条写入路径 |
-| Rule | `app_setting` 的 `rules` 键（P3） | 已落库，`naming` 动作只保存不生效 |
+| Rule | `app_setting` 的 `rules` 键（P3） | 已落库，**P5 起 `naming` 动作在 `run_item` 里真正被读**（该条目命中的第一条规则）；`target_dir` 只在条目没有 `output_dir` 时生效 |
 | Task | 索引层 `task` 表（P4），由 `TaskRecorder` 旁路写入 | ❗**已有任务实体，但业务不读它**：编排仍是 `run_all` 一气跑完 |
 | TaskEvent | 索引层 `task_event` 表（P4，`seq` 同任务内单调） | 已落库；事件类型是字符串常量，尚无枚举校验 |
 | ActivityLog | 索引层 `activity_log` 表（P4）= `logs/<日期>.log` 纯文本 | ❗双写只铺了 run 起止/状态违规/文件对账几类，检查与匹配的细粒度还没写 |
 | AppSetting | `watchlist.json.settings` + `app_setting` 表 | 索引层有表，业务仍以 JSON 为准 |
 | FileOperation | 索引层 `file_operation` 表（P4），由 `merge_incremental` 在 `os.replace` 前后写入 | ❗已记录"本程序自己的替换"，不是全盘文件审计；`NEEDS_RECOVERY` 尚无界面处理动作（只弹窗报账） |
+| **ManagedFile** | 索引层 `managed_file` 表（**P5**，`path_key` 主键） | **P5 起业务真的读它**：`_pick_final_path` 用它裁决"能不能覆盖"，`run_item` 在素材改名时用它判断"这个同名文件是不是我的"。这是唯一"业务依赖索引库"的地方，因此清单缺失时一律退化为"不覆盖" |
 
 ---
 
@@ -189,8 +201,16 @@ last_check, last_result, created_at, updated_at …
    4.3 有新增的 → run_item：
        a 下载：youzi 走 HLS 分片（segs/<剧名-集数>-<指纹>/ + manifest），
                telegram 走 tdl（下载到素材目录）；进下载前 step(DOWNLOADING)
-       b 合并：merge_incremental → 旧片 + 新片 → VideoMerger 无损追加 → 自检（体积/时长）
-              → begin_fileop(replace) → os.replace 原子覆盖 → TARGET_VERIFIED → COMPLETED
+              → 落位走 _move_into_place（同盘 os.replace / 跨盘 copyfile→校验→replace→删源）
+              → _verify_output_file(require_duration=True) 不通过即报"第 N 集校验未通过"
+              → _mark_material（清单里登记 material）
+       b 合并：merge_incremental(naming_template=规则里的模板)
+              → 模板渲染（失败回落 build_series_name）
+              → _pick_final_path（同名只能是"旧成片/受管/条目记的成片"才允许覆盖，否则唯一名）
+              → VideoMerger 无损追加 → 自检（体积/时长）+ _verify_output_file(building)
+              → begin_fileop(replace) → _move_into_place 原子覆盖 → TARGET_VERIFIED → COMPLETED
+              → 落位后再 _verify_output_file(final) + _record_verify（写 file_record）
+              → _mark_output（清单里登记 output）
               → step(VERIFYING/merge_start → ORGANIZING/merge_done)
        c 清理：素材永久删除（不进回收站）
        * _finish() 统一收口：error→FAILED、skip→NEEDS_ATTENTION、其余→COMPLETED
@@ -251,12 +271,14 @@ Phase 0 时的原始状态（保留作对照）：`83e2a27 → 1d83ac6 → 802d2
 | --- | --- |
 | 媒体库列表 / 搜索 / 筛选 | ❗P2 已实现（第 4 标签「媒体库」，搜索 + 全部/缺失/疑似重复三视图） |
 | 资产状态（正常/缺失/重复） | ❗P2 已实现（`asset.status`、`file_record.file_status`，重扫更新） |
-| 规则引擎 | ❗P3 已实现条件/动作与测试模式；**未接入执行链**，动作 `naming` 不生效 |
+| 规则引擎 | ❗P3 已实现条件/动作与测试模式；❗P5 起 `naming` 动作在 `run_item` 里真正被读（该条目命中的第一条规则），`target_dir` 仅在条目无 `output_dir` 时生效 |
 | 任务队列 / 暂停 / 恢复 / 取消单个任务 | ❗P4 部分实现：`task` 表 + 状态机 + 任务页 + 条目边界取消；**暂停/恢复明确不支持**（执行器没有这能力，界面也不放按钮）；重试/取消按钮尚未上界面；没有"任务队列"——仍是串行一轮 |
 | 结构化事件日志 | ❗P4 已实现：`task_event`（带 `seq`）+ `activity_log`，任务页可按任务查；文本日志继续保留 |
-| 数据库 / Repository | ❗P1 已加 `storage/repository.py`（JSON 后端）；❗P2 已加 SQLite `library.db`（影子索引，schema v3）；业务主存仍是 JSON |
-| 备份 / 恢复数据库 | 无。只有 `watchlist.json` 迁移前的字节级备份 + GC / 回收站清理（P5 才做 Backup API） |
-| 命名模板 | ❗P3 规则里能填命名动作，但**只保存不生效**；实际命名仍固定（`build_series_name` 等） |
+| 数据库 / Repository | ❗P1 已加 `storage/repository.py`（JSON 后端）；❗P2 已加 SQLite `library.db`（影子索引，**P5 起 schema v4**）；业务主存仍是 JSON。**唯一例外**：`managed_file` 被落位决策读取（P5），读不到就退化为"不覆盖" |
+| 备份 / 恢复数据库 | ❗P5 已实现（`engine/backup.py` + 任务页两个按钮 + CLI `--backup/--restore/--list-backups`）：只备索引库与清单，**不含媒体文件**，最多留 10 份，恢复前先给当前库自保一份 |
+| 命名模板 | ❗P5 起生效（`engine/naming.py`，模板来自规则 action）；留空则沿用 `build_series_name`，旧行为零变化 |
+| 文件校验 | ❗P5 已实现（`engine/verify.py`）：存在/非零/可读/时长/可选 SHA-256，六态结果写 `file_record`；**校验失败不回滚已落位成片** |
+| 同一文件"能不能覆盖"的判定 | ❗P5 已实现（受管清单 `managed_file`）：只有本程序写出/认领的文件允许覆盖，其余改唯一名；素材改名那次"先 unlink 再 replace"的**静默删用户文件**问题同时修掉 |
 | 来源独立管理（增删改启停） | ❗P3 已实现（`source` 表 + 第 5 标签「来源」），同时保留旧 `item.sources[]` 语义 |
 | 文件操作审计表 | ❗P4 已实现 `file_operation`，但只记录**本程序自己的替换**（`merge_incremental` 的 `os.replace`），不是全盘文件审计；`NEEDS_RECOVERY` 目前只弹窗报账，没有"一键处理"入口 |
 | 首次启动向导 | 无。默认配置仍硬编码个人路径（P6 处理） |
@@ -267,10 +289,10 @@ Phase 0 时的原始状态（保留作对照）：`83e2a27 → 1d83ac6 → 802d2
 
 | 目标目录（05 文档） | 现状可复用来源 | 状态 |
 | --- | --- | --- |
-| `desktop/views` | `gui.py` 的 `App` 七标签页 + 7 个对话框类 | 未搬（P1–P4 只加边界，不动结构） |
+| `desktop/views` | `gui.py` 的 `App` 七标签页 + 6 个对话框/输入框类 | 未搬（P1–P5 只加边界，不动结构） |
 | `application/services` | `run_all` / `run_item` / `match_items` / `check_item` 编排部分 | 未拆；❗P4 只把入口收到 `scheduler.run_guarded` |
 | `domain/entities` | `new_item` 的字段集 → Asset / Source；`EpisodeRef` / `CheckResult` → DiscoveredItem | 未拆；❗P3 已有 `DiscoveredItem` 实体类，❗P4 已有 `domain/task.py` 任务状态机 |
-| `engine/` | 检查、调度、下载、合并、GC | ❗P3 落了 `rule_engine.py`，❗P4 落了 `tasks.py` / `fileops.py` / `scheduler.py`；抓取与合并主体仍在 `updater_core.py` |
+| `engine/` | 检查、调度、下载、合并、GC | ❗P3 落了 `rule_engine.py`，❗P4 落了 `tasks.py` / `fileops.py` / `scheduler.py`，❗P5 落了 `verify.py` / `naming.py` / `paths.py` / `backup.py` / `managed.py`；抓取与合并主体仍在 `updater_core.py` |
 | `adapters/sources` | `check_catalog`（youzi）、`check_telegram`（telegram） | ❗P3 已落包壳（`adapters/sources/`），原函数未搬 |
 | `adapters/downloaders` | `hls_download_to` + `run_tdl` | 未做（计划外，暂不排期） |
 | `storage/` | `load_config` / `save_config` / `load_state` / `append_run_record` + 5 个 JSON | ❗P1/P2 已落 `repository.py` / `database.py` / `library.py`；JSON 仍是主存 |
@@ -281,3 +303,4 @@ Phase 0 时的原始状态（保留作对照）：`83e2a27 → 1d83ac6 → 802d2
 ---
 
 **本文不修改任何代码。** 审查命令与输出见 `docs/PROJECT_AUDIT.md` 附录。
+

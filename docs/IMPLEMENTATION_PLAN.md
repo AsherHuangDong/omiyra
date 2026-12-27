@@ -27,7 +27,7 @@
 | P2 | 媒体库 | 让"资产"成为一等公民 | 新增媒体库页 | 中 | 已交付 `681a940`，tag `v0.2.0-library` |
 | P3 | 来源与规则 | 让"来源"和"规则"可配置 | 新增来源页、规则页 | 中高 | 已交付 `6d7d9da`，tag `v0.3.0-sources-rules` |
 | P4 | 任务与恢复 | 让每次获取都成为可追踪任务 | 新增任务页、重启对账 | 高 | 已交付，tag `v0.4.0-tasks` |
-| P5 | 文件安全与校验 | 让崩溃不再等于丢文件 | 无（后台加固） | 高 | 待用户确认后开始 |
+| P5 | 文件安全与校验 | 让崩溃不再等于丢文件 | 任务页三个数据安全入口（受管文件 / 备份 / 恢复） | 高 | 已交付，tag `v0.5.0-safety` |
 | P6 | 发布 | 形成可安装可交付的产品 | 安装包、品牌、关于页 | 中 | 未开始 |
 
 P2–P4 的界面增补按阶段增量做（每阶段只加该阶段对应的一页），**不单独安排一次性 UI 重构**，避免"界面先行、数据空壳"。
@@ -275,6 +275,33 @@ P2–P4 的界面增补按阶段增量做（每阶段只加该阶段对应的一
 - 权限拒绝时源文件保留，操作记录 `FAILED`；
 - 备份后恢复到干净环境，完整性检查通过，134 条清单一致。
 
+### P5 执行状态（2026-12-27）
+
+| 任务 | 状态 | 证据 |
+| --- | --- | --- |
+| T5.1 校验升级 | 已实现 | 新增 `engine/verify.py`：`verify_file()` 永不抛异常，返回 `path/ok/status/reasons/exists/size/readable/duration/sha256/expected_duration/detail`；状态 `OK / MISSING / ZERO_BYTES / UNREADABLE / NO_DURATION / DURATION_MISMATCH` 配中文 `LABELS`。合并链路改两处：`building` 落位前按 `expected_output_duration` 校验（不通过直接 `RuntimeError`，不动旧成片），落位后再校验一次并写库；下载链路把"小于 1MB 就算不完整"换成同一套校验（`min_download_bytes`，默认 1MB，`require_duration=True`）。结果经 `storage/library.py::record_verify` 写 `file_record.file_status = OK/BAD` + `checksum_algorithm='sha256'` + `last_verified_at` |
+| T5.2 命名模板 | 已实现（此前"只保存不生效"） | 新增 `engine/naming.py`：变量 `{source}{title}{filename}{date}{year}{month}{episodes}`；`variables_of()` 用 `string.Formatter().parse`，未知变量/格式说明符/空 `{}`/括号不配对一律抛 `NamingError`；`sanitize()` 剔非法字符与 `..`、Windows 保留名加 `_`、截断到 120 字符；`build_stem()` 返回 `(stem, note)`，`note=fallback` 表示模板失败已回退旧命名。执行链：`run_item` 读该条目命中的第一条规则（`rule_engine.load_rules` → `first_action`），把 `actions["naming"]` 作为 `naming_template` 传进 `merge_incremental`；模板可用时日志写"命名：按模板得到 X"，不可用时回落 `build_series_name` 并写明原因。规则对话框新增即时提示（空/可用/错在哪一行三态）与保存前校验 |
+| T5.3 冲突唯一名 | 已实现 | 新增 `engine/paths.py`：`same_file()`（`os.path.samefile` 优先，失败比 realpath）、`unique_path()`（`_1/_2…` 上限 999）。`merge_incremental` 的落位改由 `_pick_final_path()` 决定，**只允许覆盖三种**：目标就是旧成片、目标在受管清单里、目标等于条目记的成片；否则走唯一名并日志"已存在且不是本程序的成片，改写到 X（不覆盖）"。**修掉一个真 bug**：素材重命名原来是 `if target.exists(): target.unlink()` —— 会静默删掉用户放在素材目录的同名文件，现在受管才覆盖、否则改名 |
+| T5.4 跨盘安全移动 | 已实现 | `paths.safe_replace()` 返回 `"replace"`（同盘 `os.replace`）/`"copy"`（跨盘：`copyfile` → 比 size → 头尾各读一块 → `os.replace` 落位 → **最后才** unlink 源）；失败清理 `.copying` 暂存。`_same_volume` 比盘符（无盘符时比 `st_dev`）。合并、下载、HLS 分段封装、素材改名共 6 处 `os.replace` 全部改走 `_move_into_place()`，跨盘时日志写明"源与目标不在同一块盘…"。**修掉一个真 bug**：`_same_volume` 把 `os.path.splitdrive()` 返回的 tuple 当字符串 `.lower()`，跨盘判定直接崩 |
+| T5.5 备份与恢复 | 已实现 | 新增 `engine/backup.py`：`backup_database()` 用 `sqlite3` 的 `Connection.backup`（不是 copy2，界面不关也能备）、文件名精确到秒且同秒撞名加 `-1/-2`、默认保留 10 份（`prune_backups`）；`backup_json()` 复制 `watchlist.json` / `state.json`。`restore_database()` **先给当前库另存一份自保**再覆盖。界面（任务页右上）：「备份索引与清单」「从备份恢复」，弹窗明说"数据库备份只含索引库与清单，媒体文件不在这里备份"。CLI 补 `--backup / --list-backups / --restore <文件>`。**修掉一个真 bug**：备份名精确到秒时，"恢复前自保"会与要恢复的那份撞名覆盖，等于把要恢复的数据删掉（B5 用例抓到） |
+| T5.6 受管清单与清理策略 | 已实现 | `storage/database.py` 升 **schema v4**：`managed_file(path_key PK, file_path, kind, item_id, origin, size_bytes, first_seen_at, last_seen_at)` + 两个索引，`MIGRATIONS` 扩到 4；`_FILE_SQL` 的 ON CONFLICT 补 `checksum` 的 `COALESCE`（以前校验结果不落）。新增 `engine/managed.py`（`mark/is_managed/unmark/mark_output/claim_existing/list_all/counts/audit/plan_cleanup/forget_missing/describe_policy`），全部吞异常，`is_managed` 出错返回 False（宁可改名也不覆盖）。清理策略：只清 `temp` 类且超 TTL（默认 24h）、`output/material` 一律不动、文件已不在的记录从清单摘掉。界面：「受管文件」窗口列清单 + 失效标记 + 「摘掉失效记录」；CLI 补 `--managed / --forget-missing` |
+
+**出口条件达成**：八套测试 27 / 15 / 31 / 25 / 53 / 51 / 4 / **81** 共 **287 项全过**（`tests/test_p5_files.py` 81 项为新增，连跑两次无 flaky）。真机验证三件：
+1. `python video_updater.py --backup` 生成 `backups\library-20261227-170420.db`（0.29 MB，0.02s），`--list-backups` 能列出来；
+2. `.work\p5_merge_live.py` 用真 ffmpeg 造 1 秒视频跑四次真实合并：模板 `{title}{episodes}` 生效（`测试追更剧1-2.mp4`）、目录里放"别人的同名文件"时改写到 `_1` 且原文件字节不变、`_1` 后缀不污染下一次的集数解析（仍是 1-4 集）、区间不变时原地覆盖且不留第二份；
+3. 任务页截图（三个入口按钮）+ 规则对话框模板提示探针（空/可用/未知变量/路径分隔符/格式说明符五种输入文案正确）。
+
+**关键技术决策**：
+1. **"受管文件"是写入权限的唯一凭据**：判断永远以磁盘实况为准，清单只是旁证；清单查不到就当成用户的文件——多一个 `_1` 可以接受，吞掉用户一个文件不可接受。
+2. **校验失败不回滚**：落位后二次校验失败只写 `⚠` 日志。此时新成片已经在目标位置、旧成片已被覆盖，回滚反而制造第二份；正确做法是把问题写进 `file_record` 和任务事件，交给用户判断。
+3. **命名模板走规则、不走全局设置**：模板属于"这类内容该怎么落位"，天然是规则的 action；留空则沿用 `build_series_name`，旧行为零变化。
+4. **备份只管索引与清单**：媒体文件几十 GB 且位置由用户决定，程序不复制。弹窗与 CLI 都明写这一句，避免用户误以为"备份过了视频就安全"。
+
+**遗留（本阶段明确不做）**：
+- `file_operation` 的 `BACKUP` 类型仍未使用：T5.5 的备份是索引库级别，不是"每次替换前备份成片"，替换仍是原子覆盖 + 校验；是否要为成片引入逐次备份留待用户决定。
+- `settings.item_retries` / `min_output_bytes` / `checksum_output` 三个开关只存在于配置文件，未上界面（默认值不改变旧行为）。
+- `engine.servlet` 之外的"来源能力闸门"（`SourceGate`）仍未接执行链，属 P3 遗留。
+
 ---
 
 ## 7. P6 发布（Phase 6）
@@ -326,6 +353,8 @@ P2–P4 的界面增补按阶段增量做（每阶段只加该阶段对应的一
 | AT-013 日志 | | | ✅ | ✅ | |
 | AT-014 备份恢复 | | | | | ✅ |
 
+P5 列的 ✅ 都有实测证据：AT-009 → `tests/test_p5_files.py` 的 U/M 组 + 真机合并第 2 步（同名非受管文件字节不变、新成片落 `_1`）；AT-010 → V 组 + 真机合并的两次校验（`building` 与落位后）；AT-011 → M 组（跨盘/源缺失/建目录）+ `tests/test_phase01.py` 的替换窗口与故障注入；AT-014 → B 组 + 真机 `--backup` / `--list-backups`。
+
 ---
 
 ## 10. 需要用户先拍板的 4 件事
@@ -341,4 +370,5 @@ P2–P4 的界面增补按阶段增量做（每阶段只加该阶段对应的一
 
 ---
 
-**当前状态**：Phase 0 审查完成，等待确认进入 P1。确认前不修改任何代码。
+**当前状态**：P0–P5 已交付（P5 = `v0.5.0-safety`），等待确认进入 P6 发布；P6 的品牌替换、安装包形态、数据目录策略需先拍板。
+
