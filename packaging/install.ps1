@@ -33,7 +33,10 @@ if (-not $InstallDir) { $InstallDir = Join-Path $env:LOCALAPPDATA 'Programs\OMIY
 
 $DATA_FILES = @('watchlist.json', 'state.json', 'library.db')
 $DATA_DIRS = @('backups', 'logs')
-$APP_ITEMS = @('OMIYRA.exe', '_internal', 'assets')
+# 程序文件清单只列真正必需的顶层项。assets 在 build 时被 PyInstaller 并进了 _internal，
+# 清单里再写它就会「拷贝时找不到源 → 报错 → 但 exe 还没轮到拷 → 却打出安装完成」（v1.9.1 踩过）。
+$APP_ITEMS = @('OMIYRA.exe', '_internal')
+$GONE_ITEMS = @('assets', 'icons')   # 老版本留在安装目录、新版不再产出的项
 
 function Say([string]$m) { Write-Host $m }
 function Step([string]$m) { Write-Host "  · $m" }
@@ -106,8 +109,18 @@ if ($WhatIf) {
         if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Recurse -Force }
     }
     foreach ($item in $APP_ITEMS) {
-        Copy-Item -LiteralPath (Join-Path $Source $item) -Destination $InstallDir -Recurse -Force
+        $src = Join-Path $Source $item
+        if (-not (Test-Path -LiteralPath $src)) { throw "dist 里缺少 $item，先重跑 build_exe.ps1" }
+        Copy-Item -LiteralPath $src -Destination $InstallDir -Recurse -Force
     }
+    foreach ($gone in $GONE_ITEMS) {
+        $g = Join-Path $InstallDir $gone
+        if (Test-Path -LiteralPath $g) { Remove-Item -LiteralPath $g -Recurse -Force; Step "清掉旧版残留 $gone" }
+    }
+    # 拷完必须核对：不然 exe 没换掉也会继续往下走，最后打出「安装完成」
+    $ver2 = (Get-Item -LiteralPath (Join-Path $InstallDir 'OMIYRA.exe')).VersionInfo.FileVersion
+    if ($ver2 -ne $version) { throw "程序文件没更新：安装目录是 $ver2，dist 是 $version" }
+    Step "程序文件已更新到 $version"
     # 安装目录要能自我维护：卸载脚本、迁移脚本跟着程序一起装
     $pkg = Join-Path $InstallDir 'packaging'
     New-Item -ItemType Directory -Force -Path $pkg | Out-Null

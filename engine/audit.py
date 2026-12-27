@@ -46,7 +46,13 @@ INFO_KINDS = {"成片从中途开始"}
 
 
 def audit(cfg: dict, probe: bool = True, label: str = "") -> dict:
-    """体检一份配置（不改它）。probe=False 时跳过 ffprobe，只看结构与体积。"""
+    """体检一份配置（不改它）。probe=False 时跳过 ffprobe，只看结构与体积。
+
+    label 是报告上写的"这份清单来自哪里"——必须写清楚。界面上没有路径可传，
+    就取当前进程真正在用的数据目录（`core.TOOL_DIR`）：源码跑是工程目录，
+    装好的 exe 跑是安装目录。这两个地方的 watchlist 可能不是同一份，
+    报告不写清来源，人就会拿着过期副本的结论去查现在的状态（v1.9.0 就踩了）。
+    """
     items = [i for i in (cfg.get("items") or []) if isinstance(i, dict)]
     settings = cfg.get("settings") or {}
     lib_dir = Path(str(settings.get("library_dir") or "")) if settings.get("library_dir") else None
@@ -159,7 +165,7 @@ def audit(cfg: dict, probe: bool = True, label: str = "") -> dict:
                 orphans.append(f"{p.name}（{row['start']}–{row['end']} 集，第 {row['season']} 季）")
 
     return {
-        "root": label,
+        "root": str(label or core.TOOL_DIR),
         "generated": f"{datetime.now():%Y-%m-%d %H:%M:%S}",
         "probed": bool(ffprobe),
         "total": len(items),
@@ -257,6 +263,8 @@ def render(res: dict) -> str:
     lines.append("## 说明")
     lines.append("")
     lines.append("- 本报告只读：没有改清单、没有动视频、没有写索引库。")
+    lines.append("- 上面的「数据目录」是这份清单所在的位置：源码运行读工程目录，装好的程序读安装目录，"
+                 "两边可能不是同一份清单。对不上时先确认你看的是哪一份。")
     lines.append("- 修复动作都还没做；要先看这份清单确认哪些是真问题，再决定自动修还是逐条处理。")
     lines.append("")
     return "\n".join(lines)
