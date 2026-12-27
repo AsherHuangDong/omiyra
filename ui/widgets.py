@@ -120,6 +120,107 @@ def brand_label(parent: tk.Misc, size: int = 32, bg: str | None = None) -> tk.La
     return label
 
 
+def kbd(parent: tk.Misc, text: str, bg: str | None = None) -> tk.Label:
+    """键帽样式小标签：把"右键"这种操作词从正文里拎出来。
+
+    正文写「选中一行后 右键 可编辑」读起来像一句话，右键两个字混在灰字里
+    根本不会被注意到；做成浅底细边的小方块，用户一眼就知道那是个操作。
+    """
+    base = bg or T.CANVAS
+    label = tk.Label(parent, text=text, background=T.SURFACE_ALT if base == T.CANVAS else base,
+                     foreground=T.INK_MID, font=(T.FONT_UI, T.SIZE_SMALL),
+                     borderwidth=0, highlightthickness=1,
+                     highlightbackground=T.LINE_STRONG, highlightcolor=T.LINE_STRONG,
+                     padx=T.px(parent, 5), pady=0)
+    return label
+
+
+def toolbar(parent: tk.Misc, pady: tuple[int, int] = (6, 6)) -> tuple[tk.Frame, tk.Frame]:
+    """通栏白色工具条（设计稿里工具栏是整条白带，与浅灰画布分开）。
+
+    返回 `(bar, row)`：`bar` 负责白底与下沿 1px 线，`row` 是带左右页边距的内层，
+    按钮都 pack 进 `row`（这样页边距不会把底线打断）。
+    """
+    bar = tk.Frame(parent, background=T.SURFACE, borderwidth=0, highlightthickness=0)
+    inner = tk.Frame(bar, background=T.SURFACE)
+    inner.pack(fill="x", padx=T.px(parent, 16), pady=(T.px(parent, pady[0]), T.px(parent, pady[1])))
+    tk.Frame(bar, height=1, background=T.LINE, borderwidth=0).pack(side="bottom", fill="x")
+    return bar, inner
+
+
+def search_box(parent: tk.Misc, var: tk.StringVar, placeholder: str = "",
+               width: int = 26, bg: str | None = None) -> tk.Frame:
+    """搜索框：放大镜内嵌在左侧、占位文字在中间、有内容时右侧出现清空按钮。
+
+    占位文字用 `place` 叠在 Entry 上（不塞进变量），所以搜索词永远是用户的输入，
+    不会被 "搜索…" 这类占位词污染；Entry 一聚焦或一有内容，占位就消失。
+    """
+    color = bg or T.SURFACE
+    box = tk.Frame(parent, background=color, borderwidth=0,
+                   highlightthickness=1, highlightbackground=T.LINE_STRONG,
+                   highlightcolor=T.BRAND)
+    glass = _icon(parent, "search", "dim")
+    if glass is not None:
+        lab = tk.Label(box, image=glass, background=color, borderwidth=0)
+        lab.image = glass
+        lab.pack(side="left", padx=(T.px(parent, 7), T.px(parent, 4)))
+    entry = tk.Entry(box, textvariable=var, relief="flat", borderwidth=0, background=color,
+                     foreground=T.INK, insertbackground=T.INK, width=width,
+                     font=(T.FONT_UI, T.SIZE_BODY), highlightthickness=0)
+    entry.pack(side="left", fill="x", expand=True, pady=T.px(parent, 5))
+
+    ghost = tk.Label(entry, text=placeholder, background=color, foreground=T.INK_DIM,
+                     font=(T.FONT_UI, T.SIZE_BODY), anchor="w", borderwidth=0)
+    if placeholder:
+        ghost.place(x=T.px(parent, 1), rely=0.5, anchor="w")
+
+    clear_img = _icon(parent, "close", "dim")
+    clear = tk.Label(box, image=clear_img, background=color, cursor="hand2",
+                     borderwidth=0) if clear_img is not None else None
+    if clear is not None:
+        clear.image = clear_img
+        clear.bind("<Button-1>", lambda e: (var.set(""), entry.focus_set()))
+
+    def sync(*_a) -> None:
+        has = bool(var.get())
+        ghost.place_forget() if has else ghost.place(x=T.px(parent, 1), rely=0.5, anchor="w")
+        if clear is not None:
+            if has:
+                clear.pack(side="right", padx=(0, T.px(parent, 6)))
+            else:
+                clear.pack_forget()
+
+    entry.bind("<FocusIn>", lambda e: ghost.place_forget())
+    entry.bind("<FocusOut>", lambda e: sync())
+    var.trace_add("write", sync)
+    sync()
+    return box
+
+
+def footer(parent: tk.Misc) -> tuple[tk.Frame, tk.StringVar, tk.StringVar]:
+    """表格下方那条索引摘要：左段说"这份索引有多大、上次什么时候扫的"，
+    右段说"当前显示了哪些"。两个都是只读文字，不承载操作。"""
+    bar = tk.Frame(parent, background=T.CANVAS, borderwidth=0)
+    left, right = tk.StringVar(value=""), tk.StringVar(value="")
+    # 用专门的样式名（FooterHint）而不是裸 font 参数：契约测试要能认出"这是页脚"，
+    # 主题里也只需改一处就能同时影响所有页的下沿说明
+    right_label = ttk.Label(bar, textvariable=right, style="FooterHint.TLabel", anchor="e")
+    right_label.pack(side="right")
+    left_label = ttk.Label(bar, textvariable=left, style="FooterHint.TLabel", anchor="w")
+    left_label.pack(side="left", fill="x", expand=True)
+    return bar, left, right
+
+
+def _icon(parent: tk.Misc, name: str, color: str = "ink"):
+    """小工具：拿一枚图标，拿不到就返回 None（调用方自行决定退化成什么）。"""
+    try:
+        from . import icons
+
+        return icons.get(parent, name, color)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def paint_tree_tags(tree: ttk.Treeview) -> None:
     """统一表格的状态着色：浅底 + 深字（不再整行改字色）。"""
     for key, bg in T.STATUS_BG.items():

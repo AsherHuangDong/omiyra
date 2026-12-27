@@ -88,8 +88,9 @@ class Metrics:
     page_pad: int = 16
     gap: int = 12
     gap_inline: int = 8
-    row_h: int = 28
-    field_h: int = 26
+    # 表格行高：设计稿是"一行一句话"的疏朗版式，28 太挤（13 行挤成一堵墙）
+    row_h: int = 34
+    field_h: int = 28
 
 
 BASE_SCALING = 1.3333
@@ -248,6 +249,9 @@ def apply(root: tk.Misc) -> Metrics:
     style.configure("Name.TLabel", font=(FONT_UI, SIZE_H2, "bold"), foreground=INK)
     style.configure("Sub.TLabel", font=small, foreground=INK_DIM)
     style.configure("Hint.TLabel", font=small, foreground=INK_DIM)
+    # 页脚说明（ui_w.footer 里那两段）：底色跟画布走，字号比正文小一档
+    style.configure("FooterHint.TLabel", font=small, foreground=INK_DIM,
+                    background=CANVAS)
     style.configure("Meta.TLabel", font=small, foreground=INK_MID)
     style.configure("Badge.TLabel", font=(FONT_UI, SIZE_SMALL, "bold"), foreground=INK_MID)
 
@@ -346,17 +350,19 @@ def apply(root: tk.Misc) -> Metrics:
         style.map(f"{orient}.TScrollbar",
                   background=[("active", "#AFB9CB"), ("pressed", "#9EA9BE")])
 
-    # 表格
+    # 表格：表头不铺底色（设计稿里表头与表体同一张白纸，只靠灰字与留白分层），
+    # 行高 34 让 13 行不再挤成一堵墙。
     style.configure("Treeview", background=SURFACE, fieldbackground=SURFACE,
                     foreground=INK, rowheight=px(root, m.row_h), borderwidth=0,
                     relief="flat", font=body)
     style.map("Treeview",
               background=[("selected", BRAND_SOFT)],
               foreground=[("selected", INK)])
-    style.configure("Treeview.Heading", background=SURFACE_ALT, foreground=INK_MID,
+    style.configure("Treeview.Heading", background=SURFACE, foreground=INK_DIM,
                     relief="flat", borderwidth=0,
-                    padding=(px(root, 8), px(root, 6)), font=(FONT_UI, SIZE_SMALL, "bold"))
-    style.map("Treeview.Heading", background=[("active", "#E7EBF2")], relief=[("active", "flat")])
+                    padding=(px(root, 10), px(root, 9)), font=(FONT_UI, SIZE_SMALL))
+    style.map("Treeview.Heading", background=[("active", SURFACE_ALT)],
+              relief=[("active", "flat")])
 
     # 标签栏：未选中"沉下去"，选中与内容区同色 → 视觉上与页面连成一片
     style.configure("TNotebook", background=CANVAS, borderwidth=0,
@@ -369,6 +375,18 @@ def apply(root: tk.Misc) -> Metrics:
               foreground=[("selected", BRAND)],
               font=[("selected", (FONT_UI, SIZE_BODY, "bold"))],
               expand=[("selected", (0, 0, 0, 0))])
+
+    # 子标签（任务页底部「阶段事件 / 活动日志」）：字号小一号、没有块状底色，
+    # 视觉上比主标签栏轻一档，避免两排"块"抢视线。主标签栏已由 ui/tabs.py 自绘。
+    style.configure("Sub.TNotebook", background=CANVAS, borderwidth=0,
+                    tabmargins=(px(root, 0), px(root, 2), px(root, 0), px(root, 4)))
+    style.configure("Sub.TNotebook.Tab", background=CANVAS, foreground=INK_DIM,
+                    padding=(px(root, 10), px(root, 4)), borderwidth=0,
+                    focusthickness=0, font=(FONT_UI, SIZE_SMALL))
+    style.map("Sub.TNotebook.Tab",
+              background=[("selected", CANVAS), ("active", SURFACE_ALT)],
+              foreground=[("selected", INK), ("active", INK)],
+              font=[("selected", (FONT_UI, SIZE_SMALL, "bold"))])
 
     # 进度条：vista 下没法着色，clam 下可以给品牌色。
     # thickness 必须 ≥8：clam 的 bar 元素在 6 及以下会被压成 0 高，只剩一条灰槽

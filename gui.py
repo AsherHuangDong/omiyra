@@ -42,6 +42,8 @@ from engine import source_events as src_events
 # 界面层：颜色/字号/间距令牌与全部 ttk 样式都收在 ui.theme 里（A 方案·渐进换皮）
 from ui import theme as ui_theme
 from ui import widgets as ui_w
+from ui import icons as ui_icons
+from ui import tabs as ui_tabs
 
 APP_TITLE = brand.APP_NAME
 TASK_NAME = brand.TASK_NAME
@@ -54,6 +56,33 @@ SRC_NAMES = {"youzi": "柚子短剧", "yeguo": "野果短剧"}
 
 # 媒体库「格式」筛选：下拉第一项表示不筛；其余值来自索引库里真实出现过的扩展名
 ALL_EXT_LABEL = "全部格式"
+# 媒体库「状态」筛选：全部 / 只看缺失 / 只看同名同大小的疑似重复
+LIB_VIEW_ALL = "全部"
+# 媒体库排序下拉：「标题 ↑」→ (列 key, 是否降序)。表头点击与下拉共用这一份映射，
+# 两边不会出现"表头按季排、下拉写着标题"这种各说各话。
+LIB_SORT_ITEMS = (
+    ("标题 ↑", ("title", False)), ("标题 ↓", ("title", True)),
+    ("季 ↑", ("season", False)), ("文件 ↓", ("files", True)),
+    ("时长 ↓", ("duration", True)), ("分辨率 ↓", ("res", True)),
+    ("状态 ↑", ("status", False)), ("目录 ↑", ("path", False)),
+)
+LIB_SORT_OF_LABEL = dict(LIB_SORT_ITEMS)
+LIB_COL_NAME = {"title": "标题", "season": "季", "have": "本地", "files": "文件",
+                "duration": "时长", "res": "分辨率", "state": "状态",
+                "status": "状态", "path": "目录"}
+
+
+def _duration_text(value) -> str:
+    """秒 → 「2:14:08」。表格里的时长按设计稿用冒号分段，比「134.1 分」好扫。"""
+    try:
+        total = int(float(value or 0))
+    except (TypeError, ValueError):
+        return ""
+    if total <= 0:
+        return ""
+    hours, rest = divmod(total, 3600)
+    minutes, seconds = divmod(rest, 60)
+    return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes:02d}:{seconds:02d}"
 # 媒体库列 key → storage.library.list_assets 的排序键（列名和库里的字段名不完全一样）
 LIB_SORT_OF_COLUMN = {"have": "have_upto", "state": "status"}
 # 活动日志筛选：显示中文、库里存英文
@@ -78,13 +107,14 @@ STATUS_TEXT = {
 }
 STATUS_TAG = {"updated": "ok_row", "pending": "warn_row", "error": "bad_row", "skip": "skip_row"}
 
-# 来源检查状态 → 界面文案（P3）
+# 来源检查状态 → 界面文案（P3）。前置「●」让状态列和媒体库/清单读起来同一种语言，
+# 状态列的整行着色仍由 tag 负责（Treeview 单元格不能单独上底色）
 SRC_STATUS_TEXT = {
-    "unknown": "未检查",
-    "ready": "可用",
-    "empty": "没取到内容",
-    "invalid": "配置不对",
-    "error": "检查失败",
+    "unknown": "● 未检查",
+    "ready": "● 可用",
+    "empty": "● 没取到内容",
+    "invalid": "● 配置不对",
+    "error": "● 检查失败",
 }
 
 
@@ -254,51 +284,59 @@ class App:
 
     # ------------------------------------------------------------------ 界面
     def _build_ui(self) -> None:
-        """主窗口五区：品牌条 / 目录条 / 工具栏 / 标签区 / 状态栏。
+        """主窗口骨架：品牌带 / 工具栏 / 标签区 / 状态栏。
 
-        结构没变（仍是"顶部标签 + 中央内容 + 底部状态栏"），只是把留白、字号与
-        层级理清楚：品牌条与状态栏通栏贴边，中间内容统一 16px 页边距。
-        各控件的高度一律由"内容 + 内边距"自然撑开，不写死像素——换字号或上高 DPI
+        这一版按设计稿重排，结构仍是"顶部两条通栏 + 中央标签区 + 底部状态栏"：
+
+        - 品牌带：整屏唯一的大深色块，左侧 logo + 名称 + 口号两行，右侧
+          「每日 09:00 · 已启用」「状态」「关于」「设置」四颗小字/图标按钮；
+        - 工具栏：通栏白带（与浅灰画布分开），按钮一律"图标 + 文字"，
+          右侧一句 `选中一行后 [右键] 可编辑 / 移除`；
+        - 标签区：自绘下划线式标签（`ui.tabs.TabBar`），标题后带数量角标；
+        - 状态栏：左段说"上次跑得怎样"，右段是日志路径。
+
+        所有高度仍由"内容 + 内边距"自然撑开，不写死像素——换字号或上高 DPI
         都不会把按钮裁掉。
         """
         m = self.m
         T = ui_theme
-        surf = T.SURFACE
+        small = (T.FONT_UI, T.SIZE_SMALL)
 
-        # ── 一、品牌条：深蓝通栏 + 下沿压深一档。左 Logo/名称/口号，右 关于·设置
-        # 底色由浅改深是这一版的主视觉：整屏只有这一条大深色块，别处一律留白。
-        # 条上的字与按钮必须都跟着条走（style 里已按 DEEP 配好，不传 background，
-        # 否则 ttk.Label 会在深条上盖一块浅灰板）。
+        # ── 一、品牌带
         head = tk.Frame(self.root, background=T.DEEP, borderwidth=0, highlightthickness=0)
         head.pack(side="top", fill="x")
         tk.Frame(head, height=1, background=T.DEEP_2, borderwidth=0).pack(side="bottom", fill="x")
         headbox = tk.Frame(head, background=T.DEEP)
-        headbox.pack(fill="both", expand=True, padx=m.page_pad,
-                     pady=(m.gap_inline, m.gap_inline))
+        headbox.pack(fill="x", padx=m.page_pad, pady=(m.gap_inline, m.gap_inline))
 
-        mark = ui_w.brand_label(headbox, 32, bg=T.DEEP)
+        # 右侧先 pack（固定内容先占位），左侧标识最后占剩余空间；
+        # 反过来会让玩家在窄窗下先被挤掉设置/关于。
+        self.btn_settings = self._head_button(headbox, "设置", "gear", self.show_settings)
+        self.btn_settings.pack(side="right", padx=(m.gap, 0))
+        self.btn_about = self._head_button(headbox, "关于", "info", self.show_about)
+        self.btn_about.pack(side="right", padx=(m.gap_inline, 0))
+        self.badge = ttk.Label(headbox, text="● 空闲", style="HeadBadge.TLabel")
+        self.badge.pack(side="right", padx=(0, m.gap))
+        # 定时任务那条"每日 09:00 · 已启用"：这是当前状态而不是设置项，
+        # 所以留在品牌带；真正改时间在「设置」里。
+        self.head_daily_var = tk.StringVar(value="")
+        self.head_daily = ttk.Label(headbox, textvariable=self.head_daily_var,
+                                    style="HeadSub.TLabel")
+        self.head_daily.pack(side="right", padx=(0, m.gap))
+
+        ident = tk.Frame(headbox, background=T.DEEP)
+        ident.pack(side="left")
+        mark = ui_w.brand_label(ident, 34, bg=T.DEEP)
         if mark is not None:
-            mark.pack(side="left", padx=(0, m.gap_inline - 2))
-        ttk.Label(headbox, text=APP_TITLE, style="HeadTitle.TLabel").pack(side="left")
-        ttk.Label(headbox, text=brand.SLOGAN, style="HeadSub.TLabel").pack(
-            side="left", padx=(m.gap, 0), pady=(5, 0))
-        ttk.Label(headbox, text=brand.SLOGAN_EN, style="HeadSub.TLabel",
-                  foreground="#8FA2BE").pack(side="left", padx=(8, 0), pady=(5, 0))
-        self.badge = ttk.Label(headbox, text="○ 空闲", style="HeadBadge.TLabel")
-        self.badge.pack(side="right", pady=(3, 0))
-        # 关于/设置是低频操作：无边框按钮，不与主操作抢视线
-        # （底色必须是白：它们坐在白底品牌条上）
-        self.btn_settings = ttk.Button(headbox, text="设置", style="HeadG.TButton",
-                                       command=self.show_settings)
-        self.btn_settings.pack(side="right", padx=(m.gap_inline, 0))
-        self.btn_about = ttk.Button(headbox, text="关于", style="HeadG.TButton",
-                                    command=self.show_about)
-        self.btn_about.pack(side="right", padx=(2, 0))
+            mark.pack(side="left", padx=(0, m.gap_inline))
+        textbox = tk.Frame(ident, background=T.DEEP)
+        textbox.pack(side="left")
+        ttk.Label(textbox, text=APP_TITLE, style="HeadTitle.TLabel").pack(anchor="w")
+        ttk.Label(textbox, text=brand.SLOGAN, style="HeadSub.TLabel").pack(anchor="w")
 
-        # ── 二、状态栏：通栏暖灰底 + 上方 1px 线；左段随轮询刷新，右段固定显示路径
-        # 必须在内容区之前 pack：内容区是 fill="both", expand=True 的，
-        # 它一旦先 pack 就会吃掉整个可用空间，后 pack 的状态栏只能拿到 0 像素
-        # （第一版就是这样让状态栏整行宽度变成 1px 的）。
+        # ── 二、状态栏
+        # 必须在内容区之前 pack：内容区是 fill="both", expand=True，
+        # 它先 pack 就会吃掉整个可用空间，后 pack 的状态栏只能拿到 0 像素。
         self.status_var = tk.StringVar()
         self.status_tail_var = tk.StringVar()
         statusbar = tk.Frame(self.root, background=T.STATUS_BAR, borderwidth=0,
@@ -307,63 +345,73 @@ class App:
         tk.Frame(statusbar, height=1, background=T.LINE, borderwidth=0).pack(side="top", fill="x")
         sbrow = tk.Frame(statusbar, background=T.STATUS_BAR)
         sbrow.pack(fill="x", padx=m.page_pad, pady=(4, 4))
-        # 同一行内同样是"先固定、后弹性"：右侧先 pack，左侧 expand 才不会被挤成 1px
         self.status_tail_label = tk.Label(sbrow, textvariable=self.status_tail_var, anchor="e",
                                           background=T.STATUS_BAR, foreground=T.INK_DIM,
-                                          font=(T.FONT_UI, T.SIZE_SMALL))
+                                          font=small)
         self.status_tail_label.pack(side="right")
         self.status_label = tk.Label(sbrow, textvariable=self.status_var, anchor="w",
                                      background=T.STATUS_BAR, foreground=T.INK_MID,
-                                     font=(T.FONT_UI, T.SIZE_SMALL))
+                                     font=small)
         self.status_label.pack(side="left", fill="x", expand=True)
 
-        # ── 三、中间内容区（统一页边距）
+        # ── 三、工具栏（通栏白带）
+        tbar, trow = ui_w.toolbar(self.root, pady=(m.gap_inline, m.gap_inline))
+        tbar.pack(side="top", fill="x")
+
+        # 右侧先 pack：日志目录（固定宽）+ 竖线 + 右键提示（弹性文字）
+        self.btn_logdir = self._tool_button(trow, "日志目录", "folder", self.open_log_dir)
+        self.btn_logdir.pack(side="right")
+        tk.Frame(trow, width=1, background=T.LINE).pack(side="right", fill="y",
+                                                        padx=(0, m.gap))
+        # 提示拆成三段：中间的「右键」做成键帽，否则这两个字混在灰字里没人看见。
+        # 契约测试断言的是三段文本拼起来含"右键"（见 .work/test_t1_ui.py t_row_menu）。
+        self.row_hint = tk.Frame(trow, background=T.SURFACE)
+        self.row_hint.pack(side="right", padx=(0, m.gap))
+        self.row_hint_a = tk.Label(self.row_hint, text="选中一行后", background=T.SURFACE,
+                                   foreground=T.INK_DIM, font=small)
+        self.row_hint_kbd = ui_w.kbd(self.row_hint, "右键")
+        self.row_hint_b = tk.Label(self.row_hint, text="可编辑 / 移除", background=T.SURFACE,
+                                   foreground=T.INK_DIM, font=small)
+        for w in (self.row_hint_a, self.row_hint_kbd, self.row_hint_b):
+            w.pack(side="left", padx=(0, T.px(self.root, 4)))
+
+        # 左侧：媒体库 / 添加 / 追更 三组，用竖线分开（组标题文字不做——窄窗会挤）
+        self.btn_scan = self._tool_button(trow, "扫描成片库", "scan", self.scan_library)
+        self.btn_scan.pack(side="left")
+        self.btn_match = self._tool_button(trow, "自动匹配片源", "sparkle", self.match_sources)
+        self.btn_match.pack(side="left", padx=(6, 0))
+        ui_w.group_sep(trow)
+        self.btn_add = self._tool_button(trow, "添加", "plus", self.add_item)
+        self.btn_add.pack(side="left")
+        ui_w.group_sep(trow)
+        self.btn_run = self._tool_button(trow, "开始追更", "play",
+                                         lambda: self.start_task(check_only=False),
+                                         style="Accent.TButton", color="white")
+        self.btn_run.pack(side="left")
+        self.btn_check = self._tool_button(trow, "只检查", "eye",
+                                           lambda: self.start_task(check_only=True))
+        self.btn_check.pack(side="left", padx=(6, 0))
+        self.btn_stop = self._tool_button(trow, "停止", "stop", self.stop_task,
+                                          style="Stop.TButton", color="danger")
+        self.btn_stop.pack(side="left", padx=(6, 0))
+        # 停止禁用时图标要跟着变灰（PhotoImage 不能染色，只能换一张图）
+        self._btn_stop_img_on = getattr(self.btn_stop, "image", "")
+        self._btn_stop_img_off = (ui_icons.get(self.root, "stop", "dim")
+                                  or self._btn_stop_img_on)
+        self.btn_stop.configure(image=self._btn_stop_img_off)
+        # 编辑/删除已从工具栏移走：改成选中一行后右键（见 _bind_row_menu）。
+
+        # ── 四、内容区
         outer = ttk.Frame(self.root, padding=(m.page_pad, m.gap))
         outer.pack(fill="both", expand=True)
 
-        # 目录变量：屏幕上看不到，但扫描/追更/设置都在用，保留在数据层
+        # 目录变量：屏幕上看不到，但扫描/追更/设置都在用，保留在数据层。
+        # 成片/素材这两个一次性地址的入口在「设置」里，主界面不为它们占一整行。
         self.library_var = tk.StringVar(value=self.cfg["settings"]["library_dir"])
         self.material_var = tk.StringVar(value=self.cfg["settings"]["material_dir"])
 
-        # 目录条（成片目录 / 素材目录 + 选择）已撤掉：这两个地址是"设一次就不用再管"
-        # 的东西，改到「设置」里（SettingsDialog 里同一对字段，保存时写同一份配置）。
-        # 变量本身保留 —— 扫描、追更、设置都还在用 library_var / material_var。
-        # 主界面只回答"今天要做什么"，不为一次性配置占一整行。
-
-        # 工具栏：三组功能用竖线分开（媒体库 / 添加 / 追更），右侧只留系统级动作。
-        # 组标题文字不做——1000px 最小宽下会挤。
-        # 注意 pack 顺序：**先 pack 右侧固定宽度的按钮，再 pack 左侧弹性组**。
-        # Tk 的 pack 按调用顺序分配空间，先放 expand 的左侧会把右侧挤成 1px
-        # （第一版就是这样把「日志目录」压成了一条竖线）。
-        toolbar = ttk.Frame(outer)
-        toolbar.pack(fill="x", pady=(0, m.gap_inline))
-        # 编辑/删除已从工具栏移走：改成选中一行后右键（见 _bind_row_menu）。
-        # 删除比原来常亮的按钮多三步，天然防误触——这是用户要的。
-        self.btn_logdir = ttk.Button(toolbar, text="日志目录", command=self.open_log_dir)
-        self.btn_logdir.pack(side="right")
-        self.row_hint = ttk.Label(toolbar, text="选中一行后 右键 可编辑 / 移除",
-                                  style="Hint.TLabel")
-        self.row_hint.pack(side="right", padx=(0, m.gap))
-        self.btn_scan = ttk.Button(toolbar, text="扫描成片库", command=self.scan_library)
-        self.btn_scan.pack(side="left")
-        self.btn_match = ttk.Button(toolbar, text="自动匹配片源", command=self.match_sources)
-        self.btn_match.pack(side="left", padx=(6, 0))
-        ui_w.group_sep(toolbar)
-        self.btn_add = ttk.Button(toolbar, text="添加", command=self.add_item)
-        self.btn_add.pack(side="left")
-        ui_w.group_sep(toolbar)
-        self.btn_run = ttk.Button(toolbar, text="开始追更", style="Accent.TButton",
-                                  command=lambda: self.start_task(check_only=False))
-        self.btn_run.pack(side="left")
-        self.btn_check = ttk.Button(toolbar, text="只检查",
-                                    command=lambda: self.start_task(check_only=True))
-        self.btn_check.pack(side="left", padx=(6, 0))
-        self.btn_stop = ttk.Button(toolbar, text="停止", style="Stop.TButton",
-                                   command=self.stop_task)
-        self.btn_stop.pack(side="left", padx=(6, 0))
-
-        # ── 四、标签区（保留顶部标签导航，不改成左侧导航）
-        self.nb = ttk.Notebook(outer)
+        # ── 五、标签区（保留顶部标签导航，不改成左侧导航）
+        self.nb = ui_tabs.TabBar(outer)
         self.nb.pack(fill="both", expand=True)
 
         self.tab_overview = ttk.Frame(self.nb, padding=(0, 8))
@@ -375,7 +423,7 @@ class App:
         self.tab_rule = ttk.Frame(self.nb, padding=(0, 8))
         self.tab_task = ttk.Frame(self.nb, padding=(0, 8))
         self.nb.add(self.tab_overview, text="总览")
-        self.nb.add(self.tab_list, text="追更清单")
+        self.nb.add(self.tab_list, text="追更清单", badge=str(len(self.cfg.get("items") or [])))
         self.nb.add(self.tab_monitor, text="运行监控")
         self.nb.add(self.tab_history, text="运行历史")
         self.nb.add(self.tab_library, text="媒体库")
@@ -398,8 +446,62 @@ class App:
                 "rule": self.tab_rule, "task": self.tab_task}
         self.nb.select(tabs.get(self.initial_tab, self.tab_monitor))
         self.nb.bind("<<NotebookTabChanged>>", self._on_tab_changed)
+        # initial_tab 是"直接 select"，不经过标签事件，所以首屏那一页要自己刷一次：
+        # 否则 `OMIYRA.exe --tab library` 打开是一张空表（用户看到的仍是 139 部）
+        self.root.after(60, self._on_tab_changed)
         self.root.after(1200, self._startup_reconcile)
         self.root.after(2600, self._silent_gc)
+        self.root.after(900, self._prime_tab_badges)
+
+    # ---------------------------------------------------------------- 骨架零件
+    def _head_button(self, parent: tk.Misc, text: str, icon: str, command) -> ttk.Button:
+        """品牌带上的小按钮：图标 + 文字，无边框（不与主操作抢视线）。"""
+        btn = ttk.Button(parent, text=text, style="HeadG.TButton", command=command)
+        img = ui_icons.get(self.root, icon, "light")
+        if img is not None:
+            btn.configure(image=img, compound="left")
+            btn.image = img          # 必须保引用，否则被 GC 成空白按钮
+        return btn
+
+    def _tool_button(self, parent: tk.Misc, text: str, icon: str, command,
+                     style: str = "TButton", color: str = "ink") -> ttk.Button:
+        """工具栏按钮：图标 + 文字。缺图标时自动退化成纯文字（不报错、不留空位）。"""
+        btn = ttk.Button(parent, text=text, style=style, command=command)
+        img = ui_icons.get(self.root, icon, color)
+        if img is not None:
+            btn.configure(image=img, compound="left")
+            btn.image = img
+        return btn
+
+    def _sync_running_badge(self, pid: int | None) -> None:
+        """品牌带上的运行状态：运行中=浅蓝点，已停止/空闲=灰蓝点。
+
+        文案保持很短：它坐在「每日 09:00」旁边，长一点就会把设置/关于挤走。
+        """
+        with contextlib.suppress(Exception):
+            if pid:
+                self.badge.configure(text=f"● 运行中 · {pid}", foreground="#9CC3E8")
+            else:
+                self.badge.configure(text="● 空闲", foreground="#8FA2BE")
+
+    def _prime_tab_badges(self) -> None:
+        """启动约 1 秒后补上「来源 N / 规则 N」角标。
+
+        为什么不放在 `_build_ui` 里：那两处要开索引库，主界面会晚 100ms 才出现。
+        """
+        try:
+            conn = db_lib.open_db()
+            try:
+                n_src = len(src_adapters.describe_sources(conn))
+                n_rule = len(rules_eng.load_rules(conn))
+            finally:
+                with contextlib.suppress(Exception):
+                    conn.close()
+            self.nb.set_badge(self.tab_source, str(n_src))
+            self.nb.set_badge(self.tab_rule, str(n_rule))
+        except Exception:  # noqa: BLE001
+            return
+
 
     def _startup_reconcile(self) -> None:
         """启动时对一次账：成片被改名/挪动过就跟着更新，不用等用户手动扫描。"""
@@ -604,6 +706,10 @@ class App:
 
     # ---------------------------------------------------------------- 清单页
     def _build_list_tab(self) -> None:
+        # 页脚先 pack（固定高度的行要在 expand 容器之前占位），
+        # 与媒体库同一套语言：左边说"这份清单多大"，右边说"现在显示什么"
+        foot, self.list_hint_var, self.list_shown_var = ui_w.footer(self.tab_list)
+        foot.pack(side="bottom", fill="x", pady=(ui_theme.px(self.tab_list, 8), 0))
         # 整页只有一张表，用无标题边框容器（标签名已经在顶部导航上写过了）
         card, frame = ui_w.section(self.tab_list, padding=(8, 6))
         card.pack(fill="both", expand=True)
@@ -764,74 +870,98 @@ class App:
 
     # ---------------------------------------------------------------- 媒体库
     def _build_library_tab(self) -> None:
-        """媒体库页：只读索引 + 手动扫描。任何操作都不改磁盘上的文件。"""
+        """媒体库页：只读索引 + 手动扫描。任何操作都不改磁盘上的文件。
+
+        版式照设计稿：一条筛选行（内嵌放大镜的搜索框 + 格式 + 视图 + 排序，
+        右侧是「共 N 部 · 按…排序」），一整张表，表下一条索引摘要。
+
+        「打开文件 / 打开所在目录」从页面上撤了 —— 它们和编辑删除一样走行右键
+        （见 `_bind_row_menu` 的 lib 分支），页面上只留"把索引弄干净"的两件事：
+        扫描索引、补齐时长。按钮做成 Ghost 小字，不跟筛选抢位置。
+        """
         page = self.tab_library
         self._lib_conn_obj = None
         self._lib_scanning = False
         self._lib_refresh_job = None
         self._lib_loaded_once = False
+        # iid → 该行代表的成片路径。表格最后一列只显示目录名（设计稿是「山海烬」
+        # 这样的目录，不是一整条 F:\... 路径），所以路径要单独存一份，
+        # 右键菜单的"打开/定位/复制"都从这里取。
+        self._lib_paths: dict[str, str] = {}
 
         bar = ttk.Frame(page)
-        bar.pack(fill="x")
-        self.btn_lib_scan = ttk.Button(bar, text="扫描成片库", style="Accent.TButton",
-                                       command=self.scan_library_async)
-        self.btn_lib_scan.pack(side="left")
-        self.btn_lib_probe = ttk.Button(bar, text="补齐时长", command=self.probe_library_async)
-        self.btn_lib_probe.pack(side="left", padx=(6, 0))
+        bar.pack(fill="x", pady=(0, ui_theme.px(page, 8)))
 
-        ttk.Label(bar, text="搜索", style="Hint.TLabel").pack(side="left", padx=(14, 4))
+        # 右段先 pack：固定宽度先占位，左段（搜索框）随后占剩余空间
+        self.lib_total_var = tk.StringVar(value="")
+        ttk.Label(bar, textvariable=self.lib_total_var, style="Hint.TLabel").pack(
+            side="right", padx=(ui_theme.px(page, 8), 0))
+        self.btn_lib_probe = ttk.Button(bar, text="补齐时长", style="Ghost.TButton",
+                                        command=self.probe_library_async)
+        self.btn_lib_probe.pack(side="right")
+        self.btn_lib_scan = ttk.Button(bar, text="扫描索引", style="Ghost.TButton",
+                                       command=self.scan_library_async)
+        self.btn_lib_scan.pack(side="right", padx=(0, ui_theme.px(page, 4)))
+
+        # 左段：搜索框（放大镜内嵌，占位文字走 Label，不污染变量）
         self.lib_search = tk.StringVar()
-        ttk.Entry(bar, textvariable=self.lib_search, width=22).pack(side="left")
+        search = ui_w.search_box(bar, self.lib_search, placeholder="搜索剧名、路径、来源",
+                                 width=26)
+        search.pack(side="left")
         self.lib_search.trace_add("write", lambda *_: self._schedule_lib_refresh())
 
-        ui_w.group_sep(bar, padx=10)
-        ttk.Label(bar, text="格式", style="Hint.TLabel").pack(side="left", padx=(2, 4))
+        # 格式：值每次刷新时按库里真实出现过的扩展名重填（第一项=不筛）
         self.lib_ext = tk.StringVar(value=ALL_EXT_LABEL)
-        self.lib_ext_box = ttk.Combobox(bar, textvariable=self.lib_ext, width=9,
+        self.lib_ext_box = ttk.Combobox(bar, textvariable=self.lib_ext, width=10,
                                         state="readonly", values=(ALL_EXT_LABEL,))
-        self.lib_ext_box.pack(side="left")
+        self.lib_ext_box.pack(side="left", padx=(ui_theme.px(page, 8), 0))
         self.lib_ext_box.bind("<<ComboboxSelected>>", lambda e: self.refresh_library())
 
-        ui_w.group_sep(bar, padx=10)
-        ttk.Label(bar, text="视图", style="Hint.TLabel").pack(side="left", padx=(2, 4))
-        self.lib_view = tk.StringVar(value="全部资产")
-        view = ttk.Combobox(bar, textvariable=self.lib_view, width=10, state="readonly",
-                            values=("全部资产", "缺失文件", "疑似重复"))
-        view.pack(side="left")
-        view.bind("<<ComboboxSelected>>", lambda e: self.refresh_library())
+        # 状态/视图：全部 / 缺失文件 / 疑似重复
+        self.lib_view = tk.StringVar(value=LIB_VIEW_ALL)
+        self.lib_view_box = ttk.Combobox(bar, textvariable=self.lib_view, width=9,
+                                         state="readonly",
+                                         values=(LIB_VIEW_ALL, "缺失文件", "疑似重复"))
+        self.lib_view_box.pack(side="left", padx=(ui_theme.px(page, 6), 0))
+        self.lib_view_box.bind("<<ComboboxSelected>>", lambda e: self.refresh_library())
 
-        # 右侧放"打开"类操作：先 pack 右侧固定段，再让左侧弹性段占剩余空间
-        self.btn_lib_open = ttk.Button(bar, text="打开文件", command=self.open_lib_file)
-        self.btn_lib_open.pack(side="right")
-        self.btn_lib_dir = ttk.Button(bar, text="打开所在目录", command=self.open_lib_dir)
-        self.btn_lib_dir.pack(side="right", padx=(0, 6))
+        # 排序：设计稿是「… 标题 ↑」一颗下拉；表头也仍可点（老习惯保留，
+        # 点表头会把下拉文字同步过去，两处不会各说各话）
+        self.lib_sort_var = tk.StringVar(value=LIB_SORT_ITEMS[0][0])
+        self.lib_sort_box = ttk.Combobox(bar, textvariable=self.lib_sort_var, width=9,
+                                         state="readonly",
+                                         values=tuple(k for k, _ in LIB_SORT_ITEMS))
+        self.lib_sort_box.pack(side="left", padx=(ui_theme.px(page, 6), 0))
+        self.lib_sort_box.bind("<<ComboboxSelected>>", lambda e: self._lib_sort_from_box())
 
-        # 页脚提示先 pack（同任务页：固定高度的行必须在 expand 容器之前占位）
-        self.lib_hint_var = tk.StringVar(
-            value="还没扫描过：点「扫描成片库」建立索引（只读磁盘，不改动任何文件）")
-        ttk.Label(page, textvariable=self.lib_hint_var, style="Hint.TLabel").pack(
-            side="bottom", anchor="w", pady=(ui_theme.px(page, 6), 0))
+        # 页脚先 pack（固定高度的行要在 expand 容器之前占位）
+        foot, self.lib_hint_var, self.lib_shown_var = ui_w.footer(page)
+        foot.pack(side="bottom", fill="x", pady=(ui_theme.px(page, 8), 0))
+        self.lib_hint_var.set(
+            "还没扫描过：点右侧「扫描索引」建立索引（只读磁盘，不改动任何文件）")
 
-        card, frame = ui_w.section(page, padding=(8, 6))
-        card.pack(fill="both", expand=True, pady=(ui_theme.px(page, 8), 0))
+        card, frame = ui_w.section(page, padding=(ui_theme.px(page, 8), ui_theme.px(page, 4)))
+        card.pack(fill="both", expand=True)
         # 列定义放实例上：排序要在表头文字后面加箭头，得能重画
         self._lib_cols = {
-            "title": ("标题", 260, "w"),
-            "season": ("季", 40, "center"),
-            "files": ("文件", 50, "center"),
-            "have": ("已收录", 60, "center"),
-            "duration": ("时长", 80, "center"),
-            "res": ("分辨率", 90, "center"),
-            "state": ("状态", 80, "center"),
-            "path": ("路径", 380, "w"),
+            "title": ("剧名", 250, "w"),
+            "season": ("季", 44, "center"),
+            "have": ("本地", 60, "center"),
+            "files": ("文件", 60, "center"),
+            "duration": ("时长", 90, "center"),
+            "res": ("分辨率", 92, "center"),
+            "state": ("状态", 88, "w"),
+            "path": ("目录", 240, "w"),
         }
         self._lib_sort = ("title", False)
         columns = tuple(self._lib_cols)
         self.lib_tree = ttk.Treeview(frame, columns=columns, show="headings", selectmode="browse")
         for key, (text, width, anchor) in self._lib_cols.items():
-            self.lib_tree.heading(key, text=text,
+            # heading 的对齐要跟着列的 anchor 走，否则左对齐的剧名列表头会飘到中间，
+            # 和下面的数据错开半个列宽
+            self.lib_tree.heading(key, text=text, anchor=anchor,
                                   command=lambda k=key: self.sort_library(k))
-            self.lib_tree.column(key, width=width, anchor=anchor,
+            self.lib_tree.column(key, width=ui_theme.px(frame, width), anchor=anchor,
                                  stretch=(key in ("title", "path")))
         lib_scroll = ttk.Scrollbar(frame, orient="vertical", command=self.lib_tree.yview)
         self.lib_tree.configure(yscrollcommand=lib_scroll.set)
@@ -839,12 +969,26 @@ class App:
         lib_scroll.pack(side="right", fill="y")
         self.lib_tree.tag_configure("missing", foreground=ui_theme.DANGER)
         self.lib_tree.tag_configure("dup", foreground=ui_theme.WARN)
+        self.lib_tree.tag_configure("off", foreground=ui_theme.INK_DIM)
         self.lib_tree.bind("<Double-1>", lambda e: self.open_lib_file())
         self._bind_row_menu(self.lib_tree, "lib")
         self.lib_empty = ui_w.empty_state(
             frame, "媒体库里还没有内容",
-            "点「扫描成片库」建立索引（只读磁盘，不改动任何文件）",
+            "点「扫描索引」建立索引（只读磁盘，不改动任何文件）",
             icon=40, bg=ui_theme.SURFACE)
+
+    # ---------------------------------------------------------- 媒体库：排序小件
+    def _lib_sort_from_box(self) -> None:
+        """下拉选了「标题 ↓」这种，换成 (列, 是否降序) 再刷新。"""
+        text = self.lib_sort_var.get()
+        col, desc = LIB_SORT_OF_LABEL.get(text, ("title", False))
+        self._lib_sort = (col, desc)
+        self.refresh_library()
+
+    def _lib_sort_name(self) -> str:
+        col, desc = getattr(self, "_lib_sort", ("title", False))
+        name = LIB_COL_NAME.get(col, "标题")
+        return f"按{name}{'降序' if desc else '升序'}"
 
     def _lib_conn(self):
         if self._lib_conn_obj is None:
@@ -884,36 +1028,37 @@ class App:
         self._task_conn_obj = None
         self._task_sel = ""
 
-        bar = ttk.Frame(page)
+        bar, inner = ui_w.toolbar(page)
         bar.pack(fill="x")
-        ttk.Button(bar, text="刷新", command=self.refresh_tasks).pack(side="left")
-        ttk.Button(bar, text="需要人工处理的文件",
-                   command=self.show_recovery).pack(side="left", padx=(6, 0))
-        ttk.Button(bar, text="刷新活动日志",
-                   command=self.refresh_activity).pack(side="left", padx=(6, 0))
+        self._tool_button(inner, "刷新", "scan", self.refresh_tasks).pack(side="left")
+        self._tool_button(inner, "人工处理", "info", self.show_recovery).pack(
+            side="left", padx=(ui_theme.px(page, 8), 0))
+        self._tool_button(inner, "刷新日志", "clock", self.refresh_activity).pack(
+            side="left", padx=(ui_theme.px(page, 8), 0))
         # 选中一条子任务 → 只重跑那一部剧；整轮要停就点「取消这轮」（和运行监控的停止是同一动作）
-        ui_w.group_sep(bar, padx=10)
-        self.btn_task_retry = ttk.Button(bar, text="重试选中",
-                                         command=self.retry_selected_task)
+        ui_w.group_sep(inner, padx=ui_theme.px(page, 8))
+        self.btn_task_retry = self._tool_button(inner, "重试选中", "play",
+                                                self.retry_selected_task)
         self.btn_task_retry.pack(side="left")
         # 取消用危险样式：它会让这一轮停下来，不能和"重试"长得一样
-        self.btn_task_cancel = ttk.Button(bar, text="取消这轮", style="Stop.TButton",
-                                          command=self.cancel_current_run)
-        self.btn_task_cancel.pack(side="left", padx=(6, 0))
-        # P5：备份入口放在这里——它和"需要人工处理的文件"是同一类事（数据安全）
-        ttk.Button(bar, text="备份索引与清单",
-                   command=self.backup_index).pack(side="right")
-        ttk.Button(bar, text="从备份恢复",
-                   command=self.restore_index).pack(side="right", padx=(0, 6))
-        ttk.Button(bar, text="受管文件",
-                   command=self.show_managed).pack(side="right", padx=(0, 6))
+        self.btn_task_cancel = self._tool_button(
+            inner, "取消这轮", "stop", self.cancel_current_run,
+            style="Stop.TButton", color="danger")
+        self.btn_task_cancel.pack(side="left", padx=(ui_theme.px(page, 6), 0))
+        # P5：备份入口放在这里——它和"需要人工处理的文件"是同一类事（数据安全）。
+        # 文案特意短：这一行右侧要塞三个按钮，窗口 1180 宽时"备份索引与清单"会被裁成"□受"
+        self._tool_button(inner, "备份索引", "folder", self.backup_index).pack(side="right")
+        self._tool_button(inner, "恢复备份", "clock", self.restore_index).pack(
+            side="right", padx=(0, ui_theme.px(page, 8)))
+        self._tool_button(inner, "受管文件", "folder", self.show_managed).pack(
+            side="right", padx=(0, ui_theme.px(page, 8)))
         # 说明文字原来塞在工具栏左段尾巴上，窗口一窄就把按钮挤变形，挪到页脚。
         # 用 side="bottom" 且必须在两个 expand 容器之前 pack：pack 按调用顺序
         # 分配空间，后 pack 的固定高度控件会被 expand 兄弟压成 0~1 像素。
-        self.task_hint_var = tk.StringVar(
-            value="每轮运行、每条剧的状态与阶段都记在这里；任务只描述过程，不替代磁盘上的文件。")
-        ttk.Label(page, textvariable=self.task_hint_var, style="Hint.TLabel").pack(
-            side="bottom", anchor="w", pady=(ui_theme.px(page, 6), 0))
+        foot, self.task_hint_var, self.task_shown_var = ui_w.footer(page)
+        self.task_hint_var.set(
+            "每轮运行、每条剧的状态与阶段都记在这里；任务只描述过程，不替代磁盘上的文件。")
+        foot.pack(side="bottom", fill="x", pady=(ui_theme.px(page, 8), 0))
 
         card, frame = ui_w.section(page, padding=(8, 6))
         card.pack(fill="both", expand=True, pady=(ui_theme.px(page, 8), 0))
@@ -943,7 +1088,7 @@ class App:
             frame, "还没有任务记录", "跑一轮「开始追更」后，每部剧的阶段都会记在这里",
             icon=40, bg=ui_theme.SURFACE)
 
-        self.task_nb = ttk.Notebook(page)
+        self.task_nb = ttk.Notebook(page, style="Sub.TNotebook")
         self.task_nb.pack(fill="both", expand=True, pady=(ui_theme.px(page, 8), 0))
 
         ev_page = ttk.Frame(self.task_nb, padding=(0, 4))
@@ -1090,9 +1235,14 @@ class App:
             counts[str(row.get("status"))] = counts.get(str(row.get("status")), 0) + 1
         if rows:
             bits = "，".join(f"{label(k)} {v}" for k, v in sorted(counts.items()))
-            self.task_hint_var.set(f"最近 {len(rows)} 条任务：{bits}")
+            self.task_hint_var.set(
+                f"最近 {len(rows)} 条任务　·　任务只描述过程，不替代磁盘上的文件")
+            with contextlib.suppress(Exception):
+                self.task_shown_var.set(bits)
         else:
             self.task_hint_var.set("还没有任务记录：跑一次追更（或只检查）就会出现。")
+            with contextlib.suppress(Exception):
+                self.task_shown_var.set("")
         self._toggle_overlay(getattr(self, "task_empty", None), not rows)
         if self._task_sel and self._task_sel in self._task_rows:
             with contextlib.suppress(Exception):
@@ -1451,23 +1601,24 @@ class App:
         self._src_checking: set[str] = set()
         self._src_rows: dict[str, dict] = {}
 
-        bar = ttk.Frame(page)
+        # 顶栏与主界面同一套语言：白底通栏 + 图标按钮，编辑/删除走行右键
+        bar, inner = ui_w.toolbar(page)
         bar.pack(fill="x")
-        ttk.Button(bar, text="新增来源", style="Accent.TButton",
-                   command=self.add_source).pack(side="left")
-        ttk.Button(bar, text="编辑", command=self.edit_source).pack(side="left", padx=(6, 0))
-        ttk.Button(bar, text="删除", command=self.delete_source).pack(side="left", padx=(6, 0))
-        ttk.Button(bar, text="启用 / 停用",
-                   command=self.toggle_source).pack(side="left", padx=(6, 0))
-        ttk.Button(bar, text="立即检查",
-                   command=self.check_source_now).pack(side="left", padx=(6, 0))
-        ttk.Button(bar, text="检查历史",
-                   command=self.show_source_history).pack(side="left", padx=(6, 0))
-        ttk.Button(bar, text="刷新", command=self.refresh_sources).pack(side="right")
+        self._tool_button(inner, "新增来源", "plus", self.add_source,
+                          style="Accent.TButton", color="white").pack(side="left")
+        self._tool_button(inner, "启用 / 停用", "eye", self.toggle_source).pack(
+            side="left", padx=(ui_theme.px(page, 8), 0))
+        self._tool_button(inner, "立即检查", "sparkle", self.check_source_now).pack(
+            side="left", padx=(ui_theme.px(page, 8), 0))
+        self._tool_button(inner, "检查历史", "clock", self.show_source_history).pack(
+            side="left", padx=(ui_theme.px(page, 8), 0))
+        hint = ttk.Label(inner, text="选中一行后右键可编辑 / 移除", style="Hint.TLabel")
+        hint.pack(side="right")
+        ui_w.group_sep(inner, padx=ui_theme.px(page, 8))
+        self._tool_button(inner, "刷新", "scan", self.refresh_sources).pack(side="left")
 
-        self.src_hint_var = tk.StringVar(value="")
-        ttk.Label(page, textvariable=self.src_hint_var, style="Hint.TLabel").pack(
-            side="bottom", anchor="w", pady=(ui_theme.px(page, 6), 0))
+        foot, self.src_hint_var, self.src_shown_var = ui_w.footer(page)
+        foot.pack(side="bottom", fill="x", pady=(ui_theme.px(page, 8), 0))
 
         card, frame = ui_w.section(page, padding=(8, 6))
         card.pack(fill="both", expand=True, pady=(ui_theme.px(page, 8), 0))
@@ -1494,6 +1645,7 @@ class App:
         self.src_tree.tag_configure("off", foreground=ui_theme.INK_DIM)
         self.src_tree.tag_configure("bad", foreground=ui_theme.DANGER)
         self.src_tree.bind("<Double-1>", lambda e: self.edit_source())
+        self._bind_row_menu(self.src_tree, "source")
         # 能力全文放底部提示行：表格里塞不下，选中一行就能看到（不丢信息）
         self.src_tree.bind("<<TreeviewSelect>>", lambda e: self._show_source_caps())
         self.src_empty = ui_w.empty_state(
@@ -1546,6 +1698,8 @@ class App:
             "「立即检查」按配置里的剧名/频道取一次内容，只写索引库；"
             "「检查间隔」设了就按它自动查（要客户端开着）")
         self._toggle_overlay(getattr(self, "src_empty", None), not rows)
+        with contextlib.suppress(Exception):
+            self.nb.set_badge(self.tab_source, str(len(rows)))
 
     def _show_source_caps(self) -> None:
         """把选中来源的能力声明与配置摘要放到提示行（表格里没有能力列了）。"""
@@ -1829,20 +1983,21 @@ class App:
         self._rule_loaded_once = False
         self._rule_rows: list[dict] = []
 
-        bar = ttk.Frame(page)
+        bar, inner = ui_w.toolbar(page)
         bar.pack(fill="x")
-        ttk.Button(bar, text="新增规则", style="Accent.TButton",
-                   command=self.add_rule).pack(side="left")
-        ttk.Button(bar, text="编辑", command=self.edit_rule).pack(side="left", padx=(6, 0))
-        ttk.Button(bar, text="删除", command=self.delete_rule).pack(side="left", padx=(6, 0))
-        ttk.Button(bar, text="启用 / 停用",
-                   command=self.toggle_rule).pack(side="left", padx=(6, 0))
-        ttk.Button(bar, text="测试模式", command=self.test_rules).pack(side="left", padx=(6, 0))
-        ttk.Button(bar, text="刷新", command=self.refresh_rules).pack(side="right")
+        self._tool_button(inner, "新增规则", "plus", self.add_rule,
+                          style="Accent.TButton", color="white").pack(side="left")
+        self._tool_button(inner, "启用 / 停用", "eye", self.toggle_rule).pack(
+            side="left", padx=(ui_theme.px(page, 8), 0))
+        self._tool_button(inner, "测试模式", "sparkle", self.test_rules).pack(
+            side="left", padx=(ui_theme.px(page, 8), 0))
+        hint = ttk.Label(inner, text="选中一行后右键可编辑 / 移除", style="Hint.TLabel")
+        hint.pack(side="right")
+        ui_w.group_sep(inner, padx=ui_theme.px(page, 8))
+        self._tool_button(inner, "刷新", "scan", self.refresh_rules).pack(side="left")
 
-        self.rule_hint_var = tk.StringVar(value="")
-        ttk.Label(page, textvariable=self.rule_hint_var, style="Hint.TLabel").pack(
-            side="bottom", anchor="w", pady=(ui_theme.px(page, 6), 0))
+        foot, self.rule_hint_var, self.rule_shown_var = ui_w.footer(page)
+        foot.pack(side="bottom", fill="x", pady=(ui_theme.px(page, 8), 0))
 
         frame_card, frame = ui_w.section(page, padding=(8, 6))
         frame_card.pack(fill="both", expand=True, pady=(ui_theme.px(page, 8), 0))
@@ -1863,6 +2018,7 @@ class App:
         scroll.pack(side="right", fill="y")
         self.rule_tree.tag_configure("off", foreground=ui_theme.INK_DIM)
         self.rule_tree.bind("<Double-1>", lambda e: self.edit_rule())
+        self._bind_row_menu(self.rule_tree, "rule")
         self.rule_empty = ui_w.empty_state(
             frame, "还没有规则", "点「新增规则」按条件决定命名与落盘位置",
             icon=40, bg=ui_theme.SURFACE)
@@ -1895,9 +2051,15 @@ class App:
             if not rule["enabled"]:
                 tree.item(iid, tags=("off",))
         self.rule_hint_var.set(
-            f"规则 {len(self._rule_rows)} 条。内置规则无条件、动作=建任务，等价于现有行为；"
-            "\n自定义规则先在「测试模式」里验证，暂不影响实际执行")
+            f"规则 {len(self._rule_rows)} 条 · 内置规则无条件、动作=建任务，等价于现有行为；"
+            "自定义规则先在「测试模式」里验证，暂不影响实际执行")
+        builtin_n = sum(1 for r in self._rule_rows if r.get("builtin"))
+        with contextlib.suppress(Exception):
+            self.rule_shown_var.set(
+                f"共 {len(self._rule_rows)} 条 · 内置 {builtin_n} / 自定义 {len(self._rule_rows) - builtin_n}")
         self._toggle_overlay(getattr(self, "rule_empty", None), not self._rule_rows)
+        with contextlib.suppress(Exception):
+            self.nb.set_badge(self.tab_rule, str(len(self._rule_rows)))
 
     def _rule_selected(self) -> tuple[int, dict]:
         tree = getattr(self, "rule_tree", None)
@@ -1982,9 +2144,18 @@ class App:
         self._lib_refresh_job = self.root.after(250, self.refresh_library)
 
     def sort_library(self, col: str) -> None:
-        """点表头换排序：同一列再点一次切升降序，换列从升序开始。"""
+        """点表头换排序：同一列再点一次切升降序，换列从升序开始。
+
+        下拉文字同步过去（`lib_sort_var`），免得表头写着「标题 ▲」、下拉却停在
+        「时长 ↓」——两处各说各话时，用户会以为排序没生效。
+        """
         cur, desc = self._lib_sort
         self._lib_sort = (col, (not desc) if cur == col else False)
+        with contextlib.suppress(Exception):
+            for label, value in LIB_SORT_ITEMS:
+                if value == self._lib_sort:
+                    self.lib_sort_var.set(label)
+                    break
         self.refresh_library()
 
     def _paint_lib_headings(self) -> None:
@@ -1993,6 +2164,7 @@ class App:
         arrow = " ▼" if desc else " ▲"
         for key, (text, width, anchor) in self._lib_cols.items():
             self.lib_tree.heading(key, text=text + (arrow if key == col else ""),
+                                  anchor=anchor,
                                   command=lambda k=key: self.sort_library(k))
 
     def refresh_library(self) -> None:
@@ -2001,6 +2173,7 @@ class App:
         if not tree.winfo_exists():
             return
         tree.delete(*tree.get_children())
+        self._lib_paths.clear()
         try:
             conn = self._lib_conn()
         except Exception as exc:  # noqa: BLE001
@@ -2012,12 +2185,16 @@ class App:
             self._paint_lib_headings()
             groups = lib_media.duplicate_groups(conn)
             for g in groups:
-                paths = str(g.get("paths") or "").split("|")
-                tree.insert("", "end", values=(
-                    g.get("filename") or "", "", g.get("n") or 0, "", "", "",
-                    "疑似重复", paths[0] if paths else ""), tags=("dup",))
+                paths = [p for p in str(g.get("paths") or "").split("|") if p]
+                iid = tree.insert("", "end", values=(
+                    g.get("filename") or "", "", "", g.get("n") or 0, "", "",
+                    "● 疑似重复",
+                    Path(paths[0]).parent.name if paths else ""), tags=("dup",))
+                if paths:
+                    self._lib_paths[iid] = paths[0]
             self.lib_hint_var.set(
-                f"疑似重复 {len(groups)} 组（同名同大小，仅供核对，不会自动删任何文件）")
+                f"疑似重复 {len(groups)} 组 · 同名同大小，仅供核对，不会自动删任何文件")
+            self.lib_shown_var.set(f"共 {len(groups)} 组")
             self._toggle_overlay(getattr(self, "lib_empty", None), not groups)
             return
 
@@ -2042,21 +2219,24 @@ class App:
             sort=LIB_SORT_OF_COLUMN.get(sort_col, sort_col), desc=sort_desc)
         self._paint_lib_headings()
         for r in rows:
-            duration = r.get("duration")
             res = f'{r.get("width")}×{r.get("height")}' if r.get("width") and r.get("height") else ""
-            state = "缺失" if (r.get("missing") or 0) > 0 else "正常"
-            tree.insert("", "end", values=(
-                r.get("title") or "", r.get("season") or 1, r.get("files") or 0,
-                r.get("have_upto") or 0,
-                f"{float(duration) / 60:.1f} 分" if duration else "",
-                res, state, r.get("sample_path") or ""),
-                tags=("missing",) if state == "缺失" else ())
+            missing = (r.get("missing") or 0) > 0
+            sample = str(r.get("sample_path") or "")
+            iid = tree.insert("", "end", values=(
+                r.get("title") or "", r.get("season") or 1,
+                int(r.get("have_upto") or 0), int(r.get("files") or 0),
+                _duration_text(r.get("duration")),
+                res, "● 缺失" if missing else "● 正常",
+                Path(sample).parent.name if sample else ""),
+                tags=("missing",) if missing else ())
+            if sample:
+                self._lib_paths[iid] = sample
         counts = db_lib.table_counts(conn)
-        missing = len(lib_media.missing_files(conn))
+        lack = len(lib_media.missing_files(conn))
         self.lib_hint_var.set(
-            f"资产 {counts.get('asset', 0)} · 文件 {counts.get('file_record', 0)} · 缺失 {missing}"
-            + (f" · 只看 {ext}" if ext else "")
-            + f" · 当前列出 {len(rows)} 条")
+            f"索引 {counts.get('asset', 0)} 部 / {counts.get('file_record', 0)} 个文件"
+            f" · 缺失 {lack}" + (f" · 只看 {ext}" if ext else ""))
+        self.lib_shown_var.set(f"共 {len(rows)} 部 · {self._lib_sort_name()}")
         self._toggle_overlay(getattr(self, "lib_empty", None), not rows)
 
     def scan_library_async(self) -> None:
@@ -2139,8 +2319,7 @@ class App:
         if not sel:
             self.lib_hint_var.set("先在列表里选一条")
             return ""
-        values = self.lib_tree.item(sel[0], "values")
-        return str(values[-1]) if values else ""
+        return str(getattr(self, "_lib_paths", {}).get(sel[0]) or "")
 
     def open_lib_file(self) -> None:
         path = self._lib_selected_path()
@@ -2177,6 +2356,7 @@ class App:
 
     def refresh_table(self) -> None:
         self.tree.delete(*self.tree.get_children())
+        behind_n = 0
         for item in sorted(self.cfg["items"], key=self._sort_key):
             if item.get("kind") == "telegram":
                 kind = "Telegram"
@@ -2201,6 +2381,7 @@ class App:
                 tags.append("off")
             if behind:
                 tags.append("behind")
+                behind_n += 1
             self.tree.insert("", "end", iid=item["id"], values=(
                 "是" if item.get("enabled") else "否",
                 item.get("name") or "",
@@ -2212,6 +2393,14 @@ class App:
                 item.get("last_result") or item.get("note") or "",
             ), tags=tuple(tags))
         self._toggle_overlay(getattr(self, "list_empty", None), not self.cfg["items"])
+        with contextlib.suppress(Exception):
+            self.nb.set_badge(self.tab_list, str(len(self.cfg["items"])))
+            total = len(self.cfg["items"])
+            enabled = sum(1 for i in self.cfg["items"] if i.get("enabled"))
+            self.list_hint_var.set(
+                f"清单 {total} 条 · 启用 {enabled} · 待更新 {behind_n}"
+                "　·　选中一行后右键可编辑 / 移除")
+            self.list_shown_var.set("")
 
     def selected_item(self):
         sel = self.tree.selection()
@@ -2403,10 +2592,9 @@ class App:
         tree.bind("<Button-3>", lambda e, t=tree, k=kind: self._row_menu(e, t, k))
 
     def _row_path(self, tree: ttk.Treeview, iid: str, kind: str) -> str:
-        """这一行对应的成片路径（清单看 merged_file，媒体库看最后一列的样例路径）。"""
+        """这一行对应的成片路径（清单看 merged_file，媒体库查 iid → 路径表）。"""
         if kind == "lib":
-            values = tree.item(iid, "values")
-            return str(values[-1]) if values else ""
+            return str(getattr(self, "_lib_paths", {}).get(iid) or "")
         item = self.selected_item()
         return str((item or {}).get("merged_file") or "")
 
@@ -2437,6 +2625,37 @@ class App:
             menu.add_command(label="从清单移除…", foreground=ui_theme.DANGER,
                              state="disabled" if locked else "normal",
                              command=self.delete_item)
+        elif kind == "source":
+            row = getattr(self, "_src_rows", {}).get(iid) or {}
+            menu.add_command(label=str(row.get("name") or "—"), state="disabled")
+            menu.add_separator()
+            menu.add_command(label="编辑…", command=self.edit_source)
+            menu.add_command(label="立即检查这个来源", command=self.check_source_now)
+            menu.add_command(label="启用 / 停用", command=self.toggle_source)
+            menu.add_command(label="检查历史…", command=self.show_source_history)
+            menu.add_separator()
+            # 内置来源由适配器声明，删不掉（delete_source 里也会再拦一次）：
+            # 菜单项灰着比"点了才弹一句不能删"更省一步
+            builtin_src = row.get("id") in src_adapters.BUILTIN_SOURCE_IDS
+            menu.add_command(label="删除来源…", foreground=ui_theme.DANGER,
+                             state="disabled" if builtin_src else "normal",
+                             command=self.delete_source)
+        elif kind == "rule":
+            rows = getattr(self, "_rule_rows", [])
+            sel = self.rule_tree.selection()
+            rule = {}
+            if sel and rows:
+                with contextlib.suppress(IndexError, ValueError):
+                    rule = rows[self.rule_tree.index(sel[0])]
+            menu.add_command(label=str(rule.get("name") or "—"), state="disabled")
+            menu.add_separator()
+            menu.add_command(label="编辑…", command=self.edit_rule)
+            menu.add_command(label="启用 / 停用", command=self.toggle_rule)
+            menu.add_command(label="在测试模式里试一下", command=self.test_rules)
+            menu.add_separator()
+            menu.add_command(label="删除规则…", foreground=ui_theme.DANGER,
+                             state="disabled" if rule.get("builtin") else "normal",
+                             command=self.delete_rule)
         else:
             menu.add_command(label="打开文件", command=self.open_lib_file)
             menu.add_command(label="在资源管理器中显示", command=self.open_lib_dir)
@@ -2794,11 +3013,11 @@ class App:
         self._sync_buttons(running)
 
         if running:
-            self.badge.configure(text=f"● 运行中 · PID {pid}", foreground=ui_theme.OK)
+            self.badge.configure(text=f"● 运行中 · {pid}", foreground="#9CC3E8")
         elif self.stop_requested_at:
-            self.badge.configure(text="○ 已停止", foreground=ui_theme.INK_DIM)
+            self.badge.configure(text="● 已停止", foreground="#D9B27A")
         else:
-            self.badge.configure(text="○ 空闲", foreground=ui_theme.INK_DIM)
+            self.badge.configure(text="● 空闲", foreground="#8FA2BE")
 
         use_prog = bool(prog.get("total")) and (not running or prog.get("pid") == pid)
         if use_prog:
@@ -2986,12 +3205,25 @@ class App:
         self.btn_run.configure(state=edit_state)
         self.btn_check.configure(state=edit_state)
         self.btn_stop.configure(state="normal" if running else "disabled")
+        with contextlib.suppress(Exception):
+            # 停止按钮禁用时换成灰图标（PhotoImage 不能染色）
+            self.btn_stop.configure(
+                image=self._btn_stop_img_on if running else self._btn_stop_img_off)
         # 运行中清单不能改：右键菜单弹出时会按 running_pid 再判一次，
         # 这里把右侧提示改成对应文案，让人知道为什么菜单里是灰的。
+        self._set_row_hint(running)
+
+    def _set_row_hint(self, running: bool) -> None:
+        """改写工具栏右侧那句提示（三段：文字 + 「右键」键帽 + 文字）。"""
         with contextlib.suppress(Exception):
-            self.row_hint.configure(
-                text="任务正在运行，清单暂时不能改" if running
-                else "选中一行后 右键 可编辑 / 移除")
+            if running:
+                self.row_hint_a.configure(text="任务正在运行，清单暂时不能改")
+                self.row_hint_kbd.pack_forget()
+                self.row_hint_b.configure(text="")
+            else:
+                self.row_hint_a.configure(text="选中一行后")
+                self.row_hint_kbd.pack(side="left", padx=(0, ui_theme.px(self.root, 4)))
+                self.row_hint_b.configure(text="可编辑 / 移除")
 
     # ------------------------------------------------------------------ 日志
     def _tail_log(self, first: bool = False) -> None:
@@ -3135,15 +3367,19 @@ class App:
         if real and real != daily:
             # 设置和计划任务实际跑的时间不一致时把两个都摆出来，别让人以为设置没生效
             daily_text = f"每日 {daily} 自动（实际 {real}）"
+            head_text = f"每日 {daily} · 实际 {real}"
         else:
             daily_text = f"每日 {daily} 自动"
+            head_text = f"每日 {daily} · 已启用" if real else f"每日 {daily} · 未启用"
+        with contextlib.suppress(Exception):
+            self.head_daily_var.set(head_text)
         enabled = sum(1 for i in self.cfg["items"] if i.get("enabled"))
         total = len(self.cfg["items"])
         # 文案按"上次 → 清单/规则 → 定时 → 进度文件"排，括号与冒号一律省掉：
         # 状态栏只有 9pt，字符越少越不会在窄窗下被截断
         self.status_var.set(
-            f"{last_text}　|　清单 {enabled}/{total} · {self._rule_count_text()}"
-            f"　|　{daily_text}　|　进度 progress.json"
+            f"{last_text} · 清单 {enabled}/{total} · {self._rule_count_text()}"
+            f" · {daily_text} · 进度 progress.json"
         )
         self.status_tail_var.set(f"日志 {core.LOG_DIR}")
 
