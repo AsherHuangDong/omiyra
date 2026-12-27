@@ -543,7 +543,13 @@ class App:
         from engine import overview as ov_mod
 
         try:
-            data = ov_mod.summarize(self._task_conn(), self.cfg)
+            conn = self._task_conn()
+            # 内置来源原本只在「来源」页刷新时 ensure，于是新装机先看总览的人会看到
+            # 「还没有片源」，点进「来源」却有三条内置源——同一个库两页说法不一致。
+            # ensure 本身幂等（只补缺的内置行），在总览这里补一次，两页就对上了。
+            with contextlib.suppress(Exception):
+                src_adapters.ensure_builtin_sources(conn)
+            data = ov_mod.summarize(conn, self.cfg)
         except Exception as exc:  # noqa: BLE001
             self.ov["library"][1].set(f"读库失败：{type(exc).__name__}: {exc}")
             return
