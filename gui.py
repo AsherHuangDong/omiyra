@@ -3796,6 +3796,30 @@ class SmartAddDialog:
         self.status.pack(anchor="w", pady=(6, 6))
 
         cols = ("source", "title", "ep", "detail", "score")
+        # 底部这行是固定高度，必须在弹性表格之前 pack：Tk 的 pack 先到先得，
+        # 反过来时 expand 的表格会把这一行压成十几像素，字被上下裁掉半截。
+        self.local_var = tk.BooleanVar(value=False)
+        loc = ttk.Frame(body)
+        loc.pack(side="bottom", fill="x", pady=(10, 0))
+        # 信息在左、开关在右，用 grid 让左边的 label 只拿"剩下的宽度"：
+        # 以前两边都 pack，左侧"成片库里有：<长文件名>"一长就把右边的
+        # 「接着往后续集」整个挤出窗口，只剩半个字露在外面。
+        loc.columnconfigure(0, weight=1)
+        self.local_lbl = ttk.Label(loc, text="还没搜索", style="Hint.TLabel",
+                                   justify="left", wraplength=560)
+        self.local_lbl.grid(row=0, column=0, sticky="w")
+        self.chk_local = ttk.Checkbutton(loc, text="接着往后续集", variable=self.local_var,
+                                         state="disabled")
+        self.chk_local.grid(row=0, column=1, sticky="e", padx=(12, 0))
+
+        def _wrap(_event=None) -> None:
+            """换行宽度按"这一行的实际宽度减掉开关的宽度"来定，文字长就折行而不是被裁。"""
+            avail = loc.winfo_width() - self.chk_local.winfo_reqwidth() - 16
+            if avail > 120:
+                self.local_lbl.configure(wraplength=avail)
+
+        loc.bind("<Configure>", _wrap)
+
         # 树单独放进一层：空态要铺满整块（含表头），挂在树自己身上只能盖中间一小块
         self.tv_box = ttk.Frame(body)
         self.tv_box.pack(fill="both", expand=True)
@@ -3815,28 +3839,6 @@ class SmartAddDialog:
             bg=ui_theme.SURFACE)
         self.tv_empty.place(x=0, y=0, relwidth=1, relheight=1)
         self.tv.configure(show="")      # 还没有行，表头也别亮着
-
-        self.local_var = tk.BooleanVar(value=False)
-        loc = ttk.Frame(body)
-        loc.pack(fill="x", pady=(10, 0))
-        # 信息在左、开关在右，用 grid 让左边的 label 只拿"剩下的宽度"：
-        # 以前两边都 pack，左侧"成片库里有：<长文件名>"一长就把右边的
-        # 「接着往后续集」整个挤出窗口，只剩半个字露在外面。
-        loc.columnconfigure(0, weight=1)
-        self.local_lbl = ttk.Label(loc, text="还没搜索", style="Hint.TLabel",
-                                   justify="left", wraplength=560)
-        self.local_lbl.grid(row=0, column=0, sticky="w")
-        self.chk_local = ttk.Checkbutton(loc, text="接着往后续集", variable=self.local_var,
-                                         state="disabled")
-        self.chk_local.grid(row=0, column=1, sticky="e", padx=(12, 0))
-
-        def _wrap(_event=None) -> None:
-            """换行宽度按"这一行的实际宽度减掉开关的宽度"来定，文字长就折行而不是被裁。"""
-            avail = loc.winfo_width() - self.chk_local.winfo_reqwidth() - 16
-            if avail > 120:
-                self.local_lbl.configure(wraplength=avail)
-
-        loc.bind("<Configure>", _wrap)
 
         self.win.wait_window()
 
