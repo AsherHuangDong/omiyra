@@ -365,6 +365,7 @@ class App:
         self.nb = ttk.Notebook(outer)
         self.nb.pack(fill="both", expand=True)
 
+        self.tab_overview = ttk.Frame(self.nb, padding=(0, 8))
         self.tab_list = ttk.Frame(self.nb, padding=(0, 8))
         self.tab_monitor = ttk.Frame(self.nb, padding=(0, 8))
         self.tab_history = ttk.Frame(self.nb, padding=(0, 8))
@@ -372,6 +373,7 @@ class App:
         self.tab_source = ttk.Frame(self.nb, padding=(0, 8))
         self.tab_rule = ttk.Frame(self.nb, padding=(0, 8))
         self.tab_task = ttk.Frame(self.nb, padding=(0, 8))
+        self.nb.add(self.tab_overview, text="总览")
         self.nb.add(self.tab_list, text="追更清单")
         self.nb.add(self.tab_monitor, text="运行监控")
         self.nb.add(self.tab_history, text="运行历史")
@@ -380,6 +382,7 @@ class App:
         self.nb.add(self.tab_rule, text="规则")
         self.nb.add(self.tab_task, text="任务")
 
+        self._build_overview_tab()
         self._build_list_tab()
         self._build_monitor_tab()
         self._build_history_tab()
@@ -388,10 +391,10 @@ class App:
         self._build_rule_tab()
         self._build_task_tab()
         self._sync_buttons(False)
-        tabs = {"list": self.tab_list, "monitor": self.tab_monitor,
-                "history": self.tab_history, "library": self.tab_library,
-                "source": self.tab_source, "rule": self.tab_rule,
-                "task": self.tab_task}
+        tabs = {"overview": self.tab_overview, "list": self.tab_list,
+                "monitor": self.tab_monitor, "history": self.tab_history,
+                "library": self.tab_library, "source": self.tab_source,
+                "rule": self.tab_rule, "task": self.tab_task}
         self.nb.select(tabs.get(self.initial_tab, self.tab_monitor))
         self.nb.bind("<<NotebookTabChanged>>", self._on_tab_changed)
         self.root.after(1200, self._startup_reconcile)
@@ -415,6 +418,182 @@ class App:
         if merged:
             bits.append(f"合并了 {len(merged)} 条重复条目")
         self.status_var.set("；".join(bits))
+
+    # ---------------------------------------------------------------- 总览页（U1）
+    def _metric_card(self, parent: tk.Misc, title: str):
+        """一个指标小卡：标题 / 大数字 / 一句副文本。
+
+        返回 (卡, 数字StringVar, 副文本StringVar, 副文本Label)。
+        用 StringVar 而不是直接改 Label：刷数字只要 `.set()`，不用每轮重设文案。
+        """
+        T = ui_theme
+        box = tk.Frame(parent, background=T.SURFACE, borderwidth=0,
+                       highlightthickness=1, highlightbackground=T.LINE,
+                       highlightcolor=T.LINE)
+        tk.Label(box, text=title, background=T.SURFACE, foreground=T.INK_MID,
+                 font=(T.FONT_UI, T.SIZE_SMALL), anchor="w").pack(
+            fill="x", padx=T.px(parent, 14), pady=(T.px(parent, 10), 0))
+        value_var = tk.StringVar(value="—")
+        tk.Label(box, textvariable=value_var, background=T.SURFACE,
+                 foreground=T.INK, font=(T.FONT_UI, T.SIZE_H1, "bold"),
+                 anchor="w").pack(fill="x", padx=T.px(parent, 14))
+        sub_var = tk.StringVar(value="")
+        sub = tk.Label(box, textvariable=sub_var, background=T.SURFACE,
+                       foreground=T.INK_DIM, font=(T.FONT_UI, T.SIZE_SMALL),
+                       anchor="w")
+        sub.pack(fill="x", padx=T.px(parent, 14), pady=(0, T.px(parent, 10)))
+        return box, value_var, sub_var, sub
+
+    def _build_overview_tab(self) -> None:
+        """总览：一眼看清"我有什么、在跑什么、哪里出错"。
+
+        PRD 明确"不做复杂数据分析后台"，所以这里只有四张指标卡 + 三张小表，
+        全部数据来自 `engine/overview.py`（只读聚合，不改库）。
+        """
+        T, m = ui_theme, self.m
+        page = self.tab_overview
+        page.columnconfigure(0, weight=1)
+        page.rowconfigure(1, weight=1)
+
+        # ── 一、四张指标卡
+        cards = ttk.Frame(page)
+        cards.grid(row=0, column=0, sticky="we", pady=(0, m.gap))
+        for i in range(4):
+            cards.columnconfigure(i, weight=1, uniform="metric")
+        self.ov = {}
+        for i, (key, title) in enumerate((("library", "媒体库"), ("size", "占用空间"),
+                                          ("watch", "追更清单"), ("task", "任务"))):
+            box, value, sub, sub_label = self._metric_card(cards, title)
+            box.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else m.gap_inline, 0))
+            self.ov[key] = (value, sub, sub_label)
+
+        # ── 二、左"最近入库" / 右"任务与最近活动"
+        mid = ttk.Frame(page)
+        mid.grid(row=1, column=0, sticky="nsew")
+        mid.columnconfigure(0, weight=3, uniform="mid")
+        mid.columnconfigure(1, weight=2, uniform="mid")
+        mid.rowconfigure(0, weight=1)
+
+        left_card, left = ui_w.section(mid, "最近入库")
+        left_card.grid(row=0, column=0, sticky="nsew", padx=(0, m.gap_inline))
+        cols = ("title", "ep", "files", "added")
+        self.ov_recent = ttk.Treeview(left, columns=cols, show="headings",
+                                      selectmode="browse")
+        ui_w.configure_columns(self.ov_recent, {
+            "title": ("剧名", 240, "w"), "ep": ("收录到", 80, "center"),
+            "files": ("文件", 60, "center"), "added": ("入库时间", 130, "w")},
+            stretch=("title",))
+        self.ov_recent.pack(fill="both", expand=True, padx=1, pady=(6, 1))
+        self.ov_recent_empty = ui_w.empty_state(
+            left, "媒体库还是空的", "先去「媒体库」页点「扫描成片库」", icon=36,
+            bg=T.SURFACE)
+        self.ov_recent_empty.place(relx=0.5, rely=0.42, anchor="center")
+
+        right_card, right = ui_w.section(mid, "任务与最近活动")
+        right_card.grid(row=0, column=1, sticky="nsew")
+        self.ov_task_line = tk.StringVar(value="—")
+        tk.Label(right, textvariable=self.ov_task_line, background=T.CANVAS,
+                 foreground=T.INK, font=(T.FONT_UI, T.SIZE_BODY), anchor="w",
+                 justify="left").pack(fill="x", padx=T.px(right, 4), pady=(T.px(right, 2), 6))
+        cols = ("time", "level", "msg")
+        self.ov_activity = ttk.Treeview(right, columns=cols, show="headings",
+                                        selectmode="browse", height=6)
+        ui_w.configure_columns(self.ov_activity, {
+            "time": ("时间", 66, "w"), "level": ("级别", 56, "center"),
+            "msg": ("说明", 260, "w")}, stretch=("msg",))
+        self.ov_activity.pack(fill="both", expand=True, padx=1, pady=(0, 1))
+        self.ov_activity_empty = ui_w.empty_state(
+            right, "还没有自动化活动", "跑一次追更或只检查，这里会出现记录", icon=32,
+            bg=T.SURFACE)
+        self.ov_activity_empty.place(relx=0.5, rely=0.55, anchor="center")
+        ui_w.paint_tree_tags(self.ov_activity)
+
+        # ── 三、来源一行
+        src_card, src = ui_w.section(page, "片源状态")
+        src_card.grid(row=2, column=0, sticky="we", pady=(m.gap, 0))
+        cols = ("name", "adapter", "enabled", "last", "note")
+        self.ov_sources = ttk.Treeview(src, columns=cols, show="headings",
+                                       selectmode="browse", height=4)
+        ui_w.configure_columns(self.ov_sources, {
+            "name": ("名称", 190, "w"), "adapter": ("适配器", 100, "w"),
+            "enabled": ("启用", 50, "center"), "last": ("上次检查", 150, "w"),
+            "note": ("上次结果", 340, "w")}, stretch=("note",))
+        self.ov_sources.pack(fill="x", padx=1, pady=(6, 1))
+        self.ov_src_empty = ui_w.empty_state(
+            src, "还没有片源", "去「来源」页新增一个，或跑一次自动匹配", icon=32,
+            bg=T.SURFACE)
+        self.ov_src_empty.place(relx=0.5, rely=0.5, anchor="center")
+        ui_w.paint_tree_tags(self.ov_sources)
+
+    def refresh_overview(self) -> None:
+        """读一次聚合数据刷新总览。任何异常都只落在本页提示里，不影响其它页。"""
+        from engine import overview as ov_mod
+
+        try:
+            data = ov_mod.summarize(self._task_conn(), self.cfg)
+        except Exception as exc:  # noqa: BLE001
+            self.ov["library"][1].set(f"读库失败：{type(exc).__name__}: {exc}")
+            return
+
+        T = ui_theme
+        lib, tasks, wl = data["library"], data["tasks"], data["watchlist"]
+        self.ov["library"][0].set(f"{lib['assets']} 部 · {lib['files']} 个文件")
+        if lib["missing"]:
+            self.ov["library"][1].set(f"{lib['missing']} 个文件已找不到")
+            self.ov["library"][2].configure(foreground=T.DANGER)
+        else:
+            self.ov["library"][1].set("索引与实际文件一致")
+            self.ov["library"][2].configure(foreground=T.INK_DIM)
+
+        self.ov["size"][0].set(ov_mod.human_bytes(lib["bytes"]))
+        self.ov["size"][1].set("成片与素材目录里已索引的体积")
+
+        self.ov["watch"][0].set(f"{wl['enabled']}/{wl['total']}")
+        self.ov["watch"][1].set(f"其中 {wl['auto_merge']} 部会自动并入成片")
+
+        bad = tasks["failed"]
+        self.ov["task"][0].set(f"{tasks['running']} 在跑 · {tasks['waiting']} 等待")
+        self.ov["task"][1].set(f"{bad} 条失败待处理" if bad else
+                               f"历史完成 {tasks['completed']} 条")
+        self.ov["task"][2].configure(foreground=T.DANGER if bad else T.INK_DIM)
+
+        # 最近入库
+        self.ov_recent.delete(*self.ov_recent.get_children())
+        for row in data["recent_assets"]:
+            self.ov_recent.insert("", "end", values=(
+                row.get("title") or "",
+                f"第 {row.get('have_upto') or 0} 集",
+                row.get("files") or 0,
+                str(row.get("created_at") or "")[:10],
+            ))
+        self._toggle_overlay(self.ov_recent_empty, not data["recent_assets"])
+
+        # 任务一句话 + 最近活动
+        self.ov_task_line.set(
+            f"正在执行 {tasks['running']} · 等待 {tasks['waiting']} · 失败 {bad}"
+            f"　（累计 {tasks['total']} 条任务）")
+        self.ov_activity.delete(*self.ov_activity.get_children())
+        for row in data["activity"]:
+            level = str(row.get("level") or "")
+            tag = {"warn": "warn_row", "error": "bad_row"}.get(level, "")
+            self.ov_activity.insert("", "end", values=(
+                str(row.get("created_at") or "")[11:19],
+                level,
+                row.get("message") or "",
+            ), tags=(tag,) if tag else ())
+        self._toggle_overlay(self.ov_activity_empty, not data["activity"])
+
+        # 片源
+        self.ov_sources.delete(*self.ov_sources.get_children())
+        for row in data["sources"]:
+            note = row["last_error"] or {
+                "ok": "正常", "ready": "正常", "unknown": "还没检查过",
+                "error": "上次检查失败"}.get(row["status"], row["status"] or "—")
+            self.ov_sources.insert("", "end", values=(
+                row["name"], row["adapter_id"], "是" if row["enabled"] else "否",
+                row["last_check_at"].replace("T", " ") or "—", note,
+            ), tags=("bad_row",) if row["last_error"] else ())
+        self._toggle_overlay(self.ov_src_empty, not data["sources"])
 
     # ---------------------------------------------------------------- 清单页
     def _build_list_tab(self) -> None:
@@ -651,7 +830,11 @@ class App:
     def _on_tab_changed(self, _event=None) -> None:
         with contextlib.suppress(Exception):
             sel = self.nb.select()
-            if sel == str(self.tab_library) and not self._lib_loaded_once:
+            if sel == str(self.tab_overview):
+                # 总览每次切进来都刷（数字变化才是它的意义），不做"只第一次"限制
+                self._ov_at = 0.0
+                self.refresh_overview()
+            elif sel == str(self.tab_library) and not self._lib_loaded_once:
                 self._lib_loaded_once = True
                 self.refresh_library()
             elif sel == str(self.tab_source) and not self._src_loaded_once:
@@ -2159,13 +2342,26 @@ class App:
             self._refresh_monitor()
             self._tail_log()
             self._update_status_bar()
-            if self.nb.index("current") == 2:
+            # 按 widget 身份判断，不按顺序号：总览插在第 1 位之后，
+            # 任何"index == N"的写法都会静默指向别的页
+            current = str(self.nb.select())
+            if current == str(self.tab_history):
                 self.refresh_history()
+            elif current == str(self.tab_overview):
+                self._refresh_overview_throttled()
             self._reload_if_changed()
             self._auto_reconcile()
         except Exception:  # noqa: BLE001
             pass
         self.root.after(800, self.poll)
+
+    def _refresh_overview_throttled(self) -> None:
+        """总览要查 6~8 条 SQL，按 800ms 轮询会太频；同一页 5 秒最多刷一次。"""
+        now = time.time()
+        if now - getattr(self, "_ov_at", 0.0) < 5.0:
+            return
+        self._ov_at = now
+        self.refresh_overview()
 
     def _auto_reconcile(self) -> None:
         """定时跟磁盘对账：成片在文件管理器里被改名后，界面上跟着更新。"""
@@ -3916,8 +4112,8 @@ def main() -> None:
 
     parser = argparse.ArgumentParser(description="己间 OMIYRA · 客户端")
     parser.add_argument("--tab", default="monitor",
-                        choices=("list", "monitor", "history", "library", "source",
-                                 "rule", "task"),
+                        choices=("overview", "list", "monitor", "history", "library",
+                                 "source", "rule", "task"),
                         help="打开时显示哪个标签页，默认运行监控")
     parser.add_argument("--diag", action="store_true",
                         help="只打印任务栏身份和路径就退出，用于排查图标/分组问题")

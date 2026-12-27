@@ -37,7 +37,7 @@
 ```text
 视频追更管家/
 ├── app.py                30 行   统一入口；--engine 转发；修 stdout=None
-├── gui.py             3,309 行   Tk 界面（7 标签页 + 6 个对话框/输入框类）
+├── gui.py             4,155 行   Tk 界面（8 标签页 + 9 个对话框/输入框类）
 ├── ui/              3 文件       界面样式层（T1 起）：theme.py（令牌 + apply() + brand_mark()）、
 │                            widgets.py（section/empty_state/paint_tree_tags…）、__init__.py
 ├── updater_core.py    5,146 行   全部业务逻辑（151 个顶层函数/类；P4 插任务打点、P5 改为调用纯模块）
@@ -56,14 +56,17 @@
 │   └── sources/     4 文件：base.py（DiscoveredItem + SourceAdapter + 能力自检）、
 │                            youzi.py（柚子/野果）、telegram.py、__init__.py（注册表）
 ├── domain/          2 文件：task.py（12 态常量 + 转换表 + 校验函数）、__init__.py
-├── engine/          10 文件：rule_engine.py（六条件 + AND/OR + 三动作）、tasks.py（TaskRecorder）、
+├── engine/          12 文件：rule_engine.py（六条件 + AND/OR + 三动作）、tasks.py（TaskRecorder）、
 │                            fileops.py（文件操作判定与启动对账）、scheduler.py（重试/闸门）、
 │                            verify.py（通用校验）、naming.py（命名模板）、paths.py（唯一名 + 安全移动）、
-│                            backup.py（索引库备份恢复）、managed.py（受管文件清单）、__init__.py
-├── tests/           9 文件 294 项：test_phase01(27) / test_seg_cache(15) /
+│                            backup.py（索引库备份恢复）、managed.py（受管文件清单）、
+│                            overview.py（U1 总览页只读聚合：媒体库/任务/活动/来源/清单/规则）、
+│                            preflight.py（环境体检）、__init__.py
+├── tests/          10 文件 314 项：test_phase01(27) / test_seg_cache(15) /
 │                            test_repository(31) / test_p2_migration(25) /
 │                            test_p3_sources_rules(53) / test_p4_tasks(51) /
-│                            test_p4_engine_wiring(4) / test_p5_files(81) / test_p7_gate(7)
+│                            test_p4_engine_wiring(4) / test_p5_files(81) / test_p7_gate(7) /
+│                            test_ui_overview(20)
 ├── .work/           验证脚本与截图（不入库）
 ├── library.db       SQLite 索引（gitignore，删了只丢索引与任务历史）
 ├── backups/         索引库与清单的备份（gitignore，最多 10 份）
