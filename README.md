@@ -180,7 +180,8 @@ exe 版把命令挂在 `--engine` 后面：
 ├─ icon.ico
 ├─ build_exe.ps1           # 一键打包 exe
 ├─ install_daily_task.ps1  # 装桌面快捷方式 + 每日计划任务
-├─ SKILL.md                # 给 AI Agent 用的技能说明
+├─ SKILL.md                # 给 AI Agent 用的速查卡
+├─ ARCHITECTURE.md         # 给 AI Agent 用的完整实现说明（进程/数据/时序/算法）
 ├─ watchlist.json          # 追更清单（不进版本库）
 ├─ state.json / progress.json / runs.json / check_cache.json
 ├─ logs\                   # 每天一个日志 + 回收站清理清单

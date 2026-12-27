@@ -1,0 +1,311 @@
+# 视频追更管家 · 架构与实现
+
+> 给接手这个项目的 Agent 读的完整说明。`SKILL.md` 是速查卡，本文是内里。读完这份，你应该能不读代码就判断"改动会碰到哪一层、有什么坑"。
+
+---
+
+## 0. 三十秒速览
+
+一个 Tkinter 单窗口客户端 + 一个无界面引擎，把三个本地工具串成"每天自动追剧"的流水线：
+
+```
+计划任务(每日) → video_updater.py → run_all()
+  → 对账(磁盘 vs 清单) → 并发检查各源最新集 → 有新集才下载
+  → VideoMerger 把新集**并进**旧成片 → 自检 → 原位替换 → 删旧片与素材 → 清中间件
+```
+
+它和市面上所有"追剧工具"的根本差别：**不产生第二份文件**。新集是并进原来那个 `剧名.mp4` 里的，路径不变、命名不变、点开还是那个文件。所以它不是下载器，是**本地视频库的增量维护器**。
+
+---
+
+## 1. 设计契约（改动前必须守住）
+
+| 不变量 | 落点 | 破坏后果 |
+| --- | --- | --- |
+| 成片位置与命名不变 | `merge_incremental` → `item_output_dir` | 用户的库被打乱，播放器里的记录全失效 |
+| 绝不覆盖更大的旧片 | 合并安全闸（新片不存在/0 字节/比旧片小 → 保留旧片） | 一次网络抽风，整部剧换成半集 |
+| 不碰用户自己的视频 | `_own_output_dirs` / `cleanup_downloaded` 白名单 | 误删用户收藏 |
+| 没有手动清理按钮 | GUI 无"清理垃圾"入口，`_silent_gc` 启动即跑 | 用户明确否过三次 |
+| 弹窗一律居中 | `center_window(win, w, h, parent)` | 用户明确否过 |
+| 引擎写配置不得盖掉界面设置 | `save_config(cfg, keep_disk_settings=True)` | 定时时间被旧值覆写 |
+| 数据只写 exe 旁边 | `TOOL_DIR`（非 `__file__`） | 打包版关掉就丢配置 |
+
+---
+
+## 2. 进程与文件
+
+```
+app.py ──┬─ 无 --engine → gui.main()            界面进程（pythonw / exe）
+         └─ 有 --engine → video_updater.main()  引擎进程（子进程，同一 exe）
+```
+
+- 界面和引擎**永远是两个进程**。界面点"开始追更"→ `core.engine_cmd("--check"|...)` → `subprocess.Popen`。
+- 好处：关窗口不中断追更；引擎崩了界面还在，能读日志报错。
+- 两个进程通过**文件**通信：`progress.json`（引擎写、界面读）、`logs\<日期>.log`（引擎写、界面 tail）、`.running.lock`（`RunLock` + `pid_alive` 判活）。
+- GUI 每 1 秒 `poll()`：读 progress → 刷新进度条/当前条目 → tail 日志 → `_reload_if_changed()`（watchlist 被引擎改了就重载表格）。
+
+| 文件 | 谁写 | 内容 |
+| --- | --- | --- |
+| `watchlist.json` | 界面 + 引擎（引擎侧必须 `keep_disk_settings=True`） | `{version, settings, items[]}` |
+| `state.json` | 引擎 | `last_run`、`last_summary` |
+| `progress.json` | 引擎（`ProgressBoard`，原子替换，0.4s 节流） | pid/mode/dry_run/total/index/done/global_pct/current/stats/items/finished/summary |
+| `runs.json` | 引擎（`append_run_record`） | 每次运行的记录数组，历史页读它 |
+| `check_cache.json` | 引擎 | 每条的 `CheckResult` 快照 + 时间戳，`reuse_check_minutes`（默认 20）内复用 |
+| `.running.lock` | 引擎 | RunLock 的 pid 文件 |
+| `logs\YYYY-MM-DD.log` | `Logger` | 人可读流水；GUI 靠正则从里面解析进度 |
+| `.work\` | 引擎 | 下载分片、临时 ts、合并中间文件、验证脚本 |
+
+---
+
+## 3. 数据模型
+
+### 3.1 `items[]`（一条 = 一部剧的一季）
+
+```python
+{
+ "id": "hex-ms-5位",           # 稳定标识，CLI --item 用它
+ "name": "剧名",                # 也是成片文件名的主体
+ "kind": "youzi" | "telegram", # 走哪条下载/检查链路
+ "enabled": True,              # 只有 enabled 的会被每日任务处理
+ "url": "剧集页地址",           # youzi：站内剧集页（规范化后）
+ "source_id": "站源 id",        # youzi：来自 juhe 目录的站源标识
+ "sources": [{"source_id","url","latest","at"}],  # 同一部剧在其他站源的地址，7 天刷新
+ "season": 1,
+ "merged_file": "D:\\...\\剧名.mp4",  # 当前成片（唯一权威）
+ "have_upto": 42,               # 本地已到第几集（合并后回写）
+ "material_dir": "",            # 素材落点，空则用全局
+ "output_dir": "",              # 成片落点，空则用 merged_file 所在目录
+ "auto_merge": True,            # False 则只下载不合并
+ "match": "",                   # 匹配痕迹/备注
+ "telegram_chat": "@channel",   # kind=telegram 时的频道
+ "last_message_id": 0,          # 频道消息基线（不是集数！）
+ "last_check": "", "last_result": "", "note": ""
+}
+```
+
+### 3.2 `CheckResult`（检查层的统一返回）
+
+```python
+latest:int            # 源上最新集号
+episodes:[EpisodeRef] # index/name/url/locked/episode_id/duration
+title, note, error
+new_messages          # 频道类：本轮新增消息
+latest_msg            # 频道类：最新消息 ID（基线）
+source_id/url/title   # 多源里**本次选中**的那个
+others:[{source_id,latest}]  # 落选的源及其集数
+```
+
+### 3.3 进度语义
+
+`global_pct = (index-1 + current.pct) / total`。`stats` 五桶：`ok / updated / failed / skipped / new_episodes`。界面显示的"第几/共几"全部来自这里，不自己算。
+
+---
+
+## 4. 一次追更的完整时序
+
+`run_all()` 的顺序不能随便改，每一步都在防一类事故：
+
+1. **抢锁**：`RunLock(.running.lock)`，已有活进程直接拒绝（返回码 3）。
+2. **清中间件**：`gc_work_dir(cfg, max_age_hours=0)`——上一轮异常退出留下的分片先清掉。
+3. **磁盘对账**：`dedupe_items` + `reconcile_items`。用户在资源管理器里改名/移动过成片，这里按 `parse_merged_file` 重新解析剧名集数，把清单拉回真实文件。改动后用 `keep_disk_settings=True` 落盘。
+4. **挑活**：只取 `enabled`（或 `--item` 指定）。
+5. **检查缓存分流**：`cached_check_result` 命中（20 分钟内）的直接跳过重查。
+6. **候选源补齐**：`_sources_stale`（>7 天）的条目跑 `refresh_sources`，线程池 `detail_workers` 并发。这是"多源取最新"的数据来源。
+7. **剧集页预读**：条目 ≥4 且 workers>1 时，`prefetch_details` 用 12 路把每条的所有候选剧集页一次性拉进 `_DETAIL_TTL` 缓存，后面检查就是纯内存比对。
+8. **Telegram 批量预搜**：`tg_prefetch_searches`——bbolt 会话库独占，**绝对不能多进程**，只能一个 `tgsearch` 进程内 `-batch -jobs 3` 并发搜完，逐条处理时命中内存缓存（`_TG_SEARCH_MEM`）。
+9. **逐条 `run_item`**（串行，进度可控）：
+   ```
+   检查(缓存/现查) → 判"已是最新" → 算 targets
+   → 试运行(dry_run)则到此为止
+   → 下载(download_catalog / download_telegram)
+   → 合并(merge_incremental) → 安全闸 → 自检 → 原位替换
+   → 回写 have_upto / merged_file → 删旧片(delete_forever) → 删素材
+   ```
+10. **收尾**：`ProgressBoard.finish`、`append_run_record`、`save_state`、`save_config(keep_disk_settings=True)`、`gc_work_dir`。
+
+`run_item` 的关键日志（对应分支，排查时按这几句 grep）：
+
+```
+ ✗ {check.error}                     检查失败
+ 改用 {label}（第 N 集最全）          多源切换
+ 首次检查：已记录基线，不补下历史文件  频道首次
+ 第 N 集频道里没有，本次先补到第 M 集   链断
+ 本次先补 N 集（telegram_max_per_run） 限流
+ 试运行：发现 N 个新视频                dry-run
+ 已是最新：本地第 X 集，站点第 Y 集
+ 新集处于锁定状态，跳过
+ 发现 N 个新集：第 A–B 集
+ 原成片不在了，改用同目录的 X 作为底片
+ 合并：旧成片 + N 个新集
+ 旧成片先留着（{why}），确认没问题再删
+ ✓ 完成：{path}（{size}）
+```
+
+---
+
+## 5. 检查层
+
+### 5.1 聚合影库（kind=youzi）
+
+- `juhe_catalog()`：把 `D:\tools\youzi-dl` 加进 `sys.path`，拿到站源目录（声明式 spec）。
+- `_cached_detail(catalog, source_id, url)`：读剧集详情，`_DETAIL_TTL` 内缓存。
+- `pick_season` / `_season_ok` / `_episodes_of`：季号必须对上，防止把第二季当第一季续。
+- `_sources_stale` / `candidates_of` / `series_targets`：一部的全部候选（主 url + sources[]）。
+- `check_catalog`：在所有候选里挑 `latest` 最大的，其余记进 `others`——这就是"多源取最新"。
+- 判定"有新集"：`latest > have_upto`。锁定集（`locked`）不算。
+
+### 5.2 Telegram（kind=telegram）
+
+- `normalize_chat_ref`：把 `https://t.me/xxx`、`@xxx`、`xxx` 统一成 `@xxx`。
+- 两条路子：`_check_telegram_search`（按剧名 `messages.search` 服务端筛，快）与 `_check_telegram_scan`（拉频道消息自己扫，稳）。
+- `_tg_queries(name)`：把剧名拆成多查询（全名 / 去修饰 / 主标题），提高召回。
+- `_tg_group_hits`：**按正文剧名分组**，同一部剧的多条消息归一组（一个相册/一次连载），不同剧名各自成组 → 这是"多候选"的基础。
+- `_tg_parse_hits`：单组内把消息解析成 `{集号: 视频}`。
+- `_tg_put_ep`：同集多条时择优（精确命中优先、时长/大小更合理者优先）。
+- `_tg_drop_clips`：剔掉"切片/预告/合集"这类不是正片的消息。
+- `_tg_chain_ok`：集号链是否连续，断链就只补到断点前。
+- `_tg_locate` + `_tg_duration` + `_tg_dur_ok`：下载前定位消息，下载后用 ffprobe 时长 ±10% 兜底校验，防下到错集。
+
+### 5.3 缓存分层（性能全靠这层）
+
+| 缓存 | 位置 | 失效 |
+| --- | --- | --- |
+| 剧集详情 | 进程内 `_DETAIL_TTL` | 每轮 `clear_detail_cache()` |
+| 频道搜索结果 | 进程内 `_TG_SEARCH_MEM` | 每轮开跑 `_TG_CHECK_MEM.clear()` |
+| 检查结论 | `check_cache.json` | 20 分钟（`reuse_check_minutes`） |
+
+---
+
+## 6. 匹配算法（决定"搜不搜得到、连不连得上"）
+
+```
+normalize_title      全角/空白/符号归一，去掉「第X季」「合集」等噪声
+split_title_tag      拆出「主标题 + 副标题/标签」
+_same_series_score   同一部剧的字面分（主副标题互认、分卷保护）
+name_similarity      通用相似度（loose 模式放宽）
+score_title          站内候选打分（needle vs hay）
+match_queries        生成搜索用的多组关键词
+```
+
+纪律：**季号必须一致**；主标题一致但季号不同 → 判为不同条目；`loose` 只用于"找漏掉的重复条目"，从不用于"决定下载哪一集"。这些规则是为了防两类真实事故：把第二季并进第一季、把"XXX 之 YYY"当成另一部剧。
+
+---
+
+## 7. 下载层
+
+| 链路 | 入口 | 机制 |
+| --- | --- | --- |
+| 聚合影库 | `download_catalog` → `download_by_spec` | 站源 spec 描述直链/HLS，`hls_download_to` 自实现拉流：分片并发 `episode_jobs`、AES-128 分片解密（`_unpad_aes` 自实现，不依赖第三方库）、失败重试 `_http_get(tries=4)`、进度按 `_scaled_progress` 映射到全局 |
+| 野果/直链 | `download_youzi` | 直链下载 + 重试 |
+| Telegram | `download_telegram` → `tdl` 子进程 | `_tg_locate` 取到消息 → `run_tdl` 下载 → 时长校验 → 重建为「剧名-集数」命名 |
+
+下载产物一律先落 `.work\` 或素材目录，校验通过才参与合并；合并完 `cleanup_downloaded` 清理。
+
+---
+
+## 8. 合并层（最危险的一段）
+
+`merge_incremental(old_file, new_files, item, ...)`：
+
+1. 定底片：`merged_file` 存在就用它；不存在则 `_old_movie_really_superseded` 在同目录找可替代的底片；都没有就是纯新建。
+2. 生成顺序：旧片在前，新集按集号升序在后；`VideoMerger` 的 `merge_core` 负责无损拼接（`ffmpeg concat` + 统一宽高比/编码参数）。
+3. **安全闸**（顺序即优先级）：
+   - 新文件不存在 / 0 字节 → 放弃，保留旧片；
+   - 新成片体积 < 旧片 → 放弃并记日志（`_old_movie_really_superseded` 会给出 `why`）；
+   - 通过后才原子替换到 `item_output_dir`。
+4. 自检：时长 ≈ 旧 + 新（容差内），集数 = `have_upto + len(new)`。
+5. 收尾：`_drop_old_files`（`trash_mode=delete` → `delete_forever`，**不进回收站**）、`cleanup_downloaded`。
+
+---
+
+## 9. 垃圾回收层（用户最在意的一块）
+
+| 函数 | 干什么 | 触发 |
+| --- | --- | --- |
+| `gc_work_dir(max_age_hours)` | 清 `.work\` 里超龄中间件；`0` = 全清 | 每轮开跑 / 收尾 / 界面启动 |
+| `gc_logs` | 日志保留 `log_keep_days`（30）天；回收站清单只留 100 份 | 每轮 |
+| `delete_forever` | 直接永久删（`shutil.rmtree`/`unlink`），失败降级只读重试 | 删旧片、删素材 |
+| `scan_recycle_bin` | 遍历各盘 `$Recycle.Bin`，读 `$I` 元数据拿原始路径；**保留视频扩展名**，其余列出；`purge_own_videos=True` 时连"自己产物目录里的视频"一起删 | 每次清理 |
+| `purge_recycle_bin(dry_run)` | 按上面的清单执行删除；普通权限删不动会 `PermissionError` | `--purge-bin` |
+| `purge_task_exists` | `schtasks /Query /FO CSV /NH` **全表**找名字（不能按 `/TN` 点名查，SYSTEM 任务会"拒绝访问"误判不存在），结果进程内缓存 60s | 判断要不要注册 |
+| `run_purge_task` | `schtasks /Run /TN`，`min_gap` 防抖 300s | 界面每次静默清理时顺手踢一脚 |
+| `register_purge_task` | 注册每小时任务，**当前账号 + `/RL HIGHEST`**（不是 SYSTEM），这样任务提权运行、普通进程也能 Run | `--install-purge-task` |
+
+为什么必须提权：`$Recycle.Bin` 下条目的 DACL 只给属主/管理员，普通进程删会假成功或 `PermissionError`。所以"清回收站"这件事永远交给最高权限后台任务，程序自己只做统计和触发。
+
+---
+
+## 10. 并发模型
+
+| 位置 | 并发度 | 约束 |
+| --- | --- | --- |
+| 剧集页预读 `prefetch_details` | `detail_workers`=12 | 只在条目 ≥4 时开，纯 HTTP |
+| 候选源补齐 `refresh_sources` | `detail_workers` | 同上 |
+| 分片下载 `hls_download_to` | `episode_jobs`=8 | 按分片 |
+| 条目级检查 | 实际串行 | 要进度可读、要写同一份 config |
+| Telegram 搜索 | 进程内 `-batch -jobs 3` | **不可多进程**（bbolt 独占） |
+
+为什么条目级不并行：每条都要回写 `have_upto`/`merged_file` 到同一份 `watchlist.json`，并发生成写冲突；而且下载带宽是共享的，多开只增加失败率。真正的加速手段是**缓存 + 预读**（130 部从 72s 降到 ~30s 就是这么来的），不是多线程堆并发。
+
+---
+
+## 11. 定时任务
+
+- 每日：`install_daily_task.ps1` / `gui.register_task`（`schtasks /Create`，`/RL HIGHEST`，命令走 `engine_cmd()`）。
+- 覆盖失败（已有任务权限更高）→ `_register_task_elevated`：写 `.work\set_daily_time.ps1`，`Start-Process pwsh -Verb RunAs` 提权重建。
+- 读回：`query_task_time` 解析 `schtasks /Query /TN ... /FO LIST /V` 的「开始时间」，`setup_daily` 成功后必须回读确认，不一致弹警告；状态栏 `_update_status_bar` 会同时显示"设定值 / 任务实际值"。
+- 历史 bug：引擎收尾整份写回 `settings` 把界面刚改的时间盖回 09:00 —— 已用 `keep_disk_settings=True` 根治，别改回去。
+
+---
+
+## 12. 打包与可迁移
+
+```python
+FROZEN   = bool(getattr(sys, "frozen", False))
+APP_EXE  = exe 路径（frozen）
+TOOL_DIR = exe 所在目录（frozen）/ 脚本目录（源码）   # 一切数据写这里
+RES_DIR  = _MEIPASS（frozen）/ TOOL_DIR               # 只读资源（icon）
+```
+
+- `engine_cmd(*args)`：frozen → `[exe, "--engine", *args]`；源码 → `[pythonw, video_updater.py, *args]`（找不到 pythonw 退回 python）。
+- `_first_existing(candidates, env_key)` / `_which(name)`：按「环境变量 → 同级 → vendor → 常见盘 → 原机路径」探测四个外部依赖。
+  - `VIDEO_UPDATER_JUHE_DIR`、`VIDEO_UPDATER_VIDEOMERGER_DIR`、`VIDEO_UPDATER_TDL_EXE`、`VIDEO_UPDATER_TGSEARCH_EXE`、`VIDEO_UPDATER_PYTHON`
+- 打包：`build_exe.ps1`，`--onefile --windowed --icon <绝对路径> --add-data "<绝对路径>;."`。**必须用 `pwsh` 跑**（powershell 5.1 读 UTF-8 中文会语法错）。
+- onefile 会 fork 引导进程：`Start-Process` 拿到的进程 `MainWindowHandle=0`，真实窗口在子进程里，按进程名枚举。
+
+---
+
+## 13. 已知边界
+
+- 只认「剧名 + 集数区间」这种成片命名（`parse_merged_file`）；命名被改成别的格式就靠 `note` 手动维护。
+- 不处理付费/会员内容，站源失效只能换源。
+- 单机单用户，无账号体系；`watchlist.json` 是唯一真相，没有数据库。
+- Telegram 会话库单实例，同时开两个下载器会互相超时。
+- 回收站清理依赖后台任务；任务被用户在任务计划程序里删掉就退回"只能统计"。
+
+---
+
+## 14. 调试手法
+
+- 只查不动：`--check --item <id>`；看日志里那几句关键行（见 §4）。
+- 验配置没被盖：`.work\test_daily_time.py` 那套思路——带旧 cfg 写回，读回磁盘比对。
+- 验 Telegram 命中：`.work\probe_tg.py` 直接调 `tgsearch -out json` 存盘看原始命中。
+- 截图：Tk 驱动 + `ImageGrab` 抓指定窗口，存 `.work\shot_*.png`。
+- 改完必做：`python -m py_compile updater_core.py gui.py app.py video_updater.py`，重启客户端（杀 `pythonw.exe` 里含 `gui.py` 的进程）。
+
+---
+
+## 15. 关键常量
+
+| 常量 | 默认 | 含义 |
+| --- | --- | --- |
+| `check_workers` | 4 | 检查层并发 |
+| `detail_workers` | 12 | 剧集页预读并发 |
+| `episode_jobs` | 8 | 分片下载并发 |
+| `reuse_check_minutes` | 20 | 检查结论复用窗口 |
+| `telegram_max_per_run` | 5 | 单次最多补几集（限流） |
+| `telegram_search_limit` / `timeout` | 100 / 60s | 搜索深度与超时 |
+| `gc_keep_hours` | 2 | `.work` 保留时长 |
+| `log_keep_days` | 30 | 日志保留 |
+| `trash_mode` | `delete` | 旧片直接永久删，不进回收站 |
+| `purge_recycle_bin` | True | 是否参与回收站清理 |
