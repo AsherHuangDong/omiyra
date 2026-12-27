@@ -118,10 +118,11 @@ def write_aumid(lnk: str, aumid: str) -> None:
     pv.value = mem
     try:
         hr = set_value(store, byref(PKEY_AppUserModel_ID), byref(pv))
-        if hr != 0:
+        # S_FALSE(1) 表示"值本来就是这个"，属于成功，不能当失败（重复迁移会踩到）
+        if hr != 0 and hr != 1:
             raise OSError(f"写入 AUMID 失败 hr=0x{hr & 0xFFFFFFFF:08x}")
         hr = commit(store)
-        if hr != 0:
+        if hr != 0 and hr != 1:
             raise OSError(f"保存快捷方式失败 hr=0x{hr & 0xFFFFFFFF:08x}")
     finally:
         _clear_pv(pv)

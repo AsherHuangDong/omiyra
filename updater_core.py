@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""视频追更管家 · 核心引擎
+"""己间 OMIYRA · 核心引擎
 
 把三个本地工具串成一条每天可自动执行的追更链路：
 
@@ -37,6 +37,8 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Iterable, Optional
+
+import brand
 
 from shared import errors as errcodes
 from shared.schema import PROGRESS_SCHEMA_VERSION
@@ -323,7 +325,7 @@ def engine_cmd(*args: str) -> list[str]:
     """拼出「跑引擎命令行」的子进程命令。
 
     源码运行：`pythonw video_updater.py <args>`（用 pythonw 不闪黑框）；
-    exe 运行：`视频追更管家.exe --engine <args>`（exe 自己就是解释器 + 脚本）。
+    exe 运行：`OMIYRA.exe --engine <args>`（exe 自己就是解释器 + 脚本）。
     """
     if FROZEN:
         return [str(APP_EXE), "--engine", *args]
@@ -699,8 +701,11 @@ def default_config() -> dict:
     return {
         "version": 1,
         "settings": {
-            "material_dir": r"C:\Users\黄东\Downloads\Telegram Desktop",
-            "library_dir": r"F:\girls",
+            # 这两个目录以前写死成开发机上的 F:\girls 和 Telegram 下载目录。
+            # 换台机器就会指向一个不存在的盘（严重的会扫错目录），所以改成"用户目录下的常见位置"：
+            # 新机第一次打开时由首启向导确认，老机器已存过的值不会被覆盖（load_config 用 setdefault）。
+            "material_dir": str(Path.home() / "Downloads"),
+            "library_dir": str(Path.home() / "Videos"),
             "daily_time": "09:00",
             "ffmpeg": str(ffmpeg or ""),
             "ffprobe": str(ffprobe or ""),
@@ -3616,7 +3621,7 @@ def run_elevated_purge() -> tuple[bool, str]:
     return True, "已用管理员身份开始清理"
 
 
-PURGE_TASK_NAME = "视频追更管家-回收站自动清理"
+PURGE_TASK_NAME = brand.PURGE_TASK_NAME
 
 
 def _no_window() -> int:

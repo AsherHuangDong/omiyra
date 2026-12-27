@@ -13,6 +13,15 @@ build/
 dist/*.json
 dist/*.log
 *.spec
+# onedir 产物整个目录不入库：里面是 45 MB 的 Python 运行时 + 一份数据副本
+dist/OMIYRA/
+
+# 诊断产物（每台机器各不相同，永远别提交）
+inspect.json
+preflight.txt
+diag.txt
+aumid.log
+wizard_error.txt
 
 # Python
 __pycache__/

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""视频追更管家 · 客户端
+"""己间 OMIYRA · 客户端
 
 两件事：
 1. 维护追更清单（哪些剧、片源在哪、已经追到第几集）；
@@ -27,6 +27,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 import updater_core as core
+import brand
 import storage.repository as repo
 import storage.database as db_lib
 import storage.library as lib_media
@@ -36,11 +37,11 @@ import adapters.sources as src_adapters
 from adapters.sources import base as src_base
 from engine import rule_engine as rules_eng
 
-APP_TITLE = "视频追更管家"
-TASK_NAME = "视频追更管家"
+APP_TITLE = brand.APP_NAME
+TASK_NAME = brand.TASK_NAME
 # 任务栏按 AUMID 分组：这个值要和桌面快捷方式的 System.AppUserModel.ID 一致，
 # 否则窗口会被并到「pythonw」那一组里，和聚合影库、视频无损合并混在一起。
-AUMID = "HuangDong.VideoUpdater"
+AUMID = brand.TASKBAR_ID
 
 # 片源 id → 界面显示名（聚合影库里启用哪个源就显示哪个）
 SRC_NAMES = {"youzi": "柚子短剧", "yeguo": "野果短剧"}
@@ -195,12 +196,18 @@ class App:
         root.title(APP_TITLE)
         center_window(root, 1180, 820)
         root.minsize(1000, 660)
-        icon = core.RES_DIR / "icon.ico"
-        if icon.exists():
-            try:
-                root.iconbitmap(str(icon))
-            except Exception:
-                pass
+        # 图标：新品牌图标优先，旧 icon.ico 只作回落（源码运行时的目录布局与打包后不同）
+        for cand in (core.RES_DIR / "assets" / "omiyra.ico",
+                     core.RES_DIR / "omiyra.ico",
+                     core.TOOL_DIR / "assets" / "omiyra.ico",
+                     core.RES_DIR / "icon.ico",
+                     core.TOOL_DIR / "icon.ico"):
+            if cand.exists():
+                try:
+                    root.iconbitmap(str(cand))
+                except Exception:
+                    continue
+                break
 
         self._build_style()
         self._build_ui()
@@ -212,7 +219,11 @@ class App:
         # P4：等窗口先画出来再对账，避免启动瞬间把主线程卡在数据库上
         root.after(500, self.reconcile_fileops)
 
-        if not self.cfg["items"]:
+        # 首启向导与环境自检：向导只在第一次开，以后想再看走「设置每日定时」旁边不需要；
+        # 环境体检本身随时能跑（OMIYRA.exe --preflight），所以这里不重复提示。
+        if not self.cfg["settings"].get("wizard_done"):
+            root.after(350, lambda: WelcomeWizard(self))
+        elif not self.cfg["items"]:
             root.after(400, self.first_run)
 
     # ------------------------------------------------------------------ 样式
@@ -2812,6 +2823,128 @@ class SmartAddDialog:
         self.win.destroy()
 
 
+class WelcomeWizard:
+    """首次启动的环境向导。
+
+    只解决一件事：把「这套东西要放哪」一次说清，并把成片目录、素材目录定下来。
+    它不阻断启动——缺工具照样能进主界面干活，只是表里标出来、并写明怎么补。
+    关闭本窗口不会反复弹：无论点「完成」还是直接关，都记下 wizard_done。
+    """
+
+    def __init__(self, app: "App") -> None:
+        self.app = app
+        self.win = tk.Toplevel(app.root)
+        self.win.title(f"开始使用 · {brand.APP_NAME}")
+        self.win.transient(app.root)
+        center_window(self.win, 780, 600, app.root)
+        frame = ttk.Frame(self.win, padding=18)
+        frame.pack(fill="both", expand=True)
+
+        ttk.Label(frame, text=f"欢迎使用{brand.APP_NAME}", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(frame, text=f"{brand.SLOGAN} 这台机器上要用的东西，先对一遍。",
+                  style="Sub.TLabel").pack(anchor="w", pady=(4, 12))
+
+        cols = ("state", "path")
+        table = ttk.Frame(frame)
+        table.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(table, columns=cols, show="tree headings", height=8)
+        self.tree.heading("#0", text="要用的东西")
+        self.tree.heading("state", text="状态")
+        self.tree.heading("path", text="现在指到哪")
+        self.tree.column("#0", width=180, stretch=False)
+        self.tree.column("state", width=80, stretch=False)
+        self.tree.column("path", width=440)
+        self.tree.tag_configure("bad", foreground="#b91c1c")
+        self.tree.tag_configure("ok", foreground="#15803d")
+        sb = ttk.Scrollbar(table, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+        self.sum_var = tk.StringVar()
+        ttk.Label(frame, textvariable=self.sum_var, style="Hint.TLabel").pack(
+            anchor="w", pady=(6, 10))
+
+        dirs = ttk.Frame(frame)
+        dirs.pack(fill="x")
+        ttk.Label(dirs, text="成片目录", width=8).grid(row=0, column=0, sticky="w")
+        self.lib_var = tk.StringVar(value=app.cfg["settings"].get("library_dir", ""))
+        ttk.Entry(dirs, textvariable=self.lib_var, width=58).grid(row=0, column=1, sticky="we")
+        ttk.Button(dirs, text="选择", width=6,
+                   command=lambda: self._pick(self.lib_var)).grid(row=0, column=2, padx=(6, 0))
+        ttk.Label(dirs, text="素材目录", width=8).grid(row=1, column=0, sticky="w", pady=(6, 0))
+        self.mat_var = tk.StringVar(value=app.cfg["settings"].get("material_dir", ""))
+        ttk.Entry(dirs, textvariable=self.mat_var, width=58).grid(row=1, column=1, sticky="we", pady=(6, 0))
+        ttk.Button(dirs, text="选择", width=6,
+                   command=lambda: self._pick(self.mat_var)).grid(row=1, column=2, padx=(6, 0), pady=(6, 0))
+        dirs.columnconfigure(1, weight=1)
+
+        ttk.Label(frame, text="缺的东西不必现在补齐：点「重新检查」看清单，"
+                              "按每行「←」后面的说明放到位再来一遍即可。",
+                  style="Hint.TLabel", wraplength=740).pack(anchor="w", pady=(10, 0))
+
+        row = ttk.Frame(frame)
+        row.pack(fill="x", pady=(12, 0))
+        ttk.Button(row, text="重新检查", command=self._refresh).pack(side="left")
+        ttk.Button(row, text="完成", style="Accent.TButton",
+                   command=lambda: self._finish(then_scan=True)).pack(side="right")
+        self.win.protocol("WM_DELETE_WINDOW", lambda: self._finish(then_scan=False))
+        self.win.grab_set()
+        self._refresh()
+
+    def _pick(self, var: tk.StringVar) -> None:
+        got = filedialog.askdirectory(parent=self.win, initialdir=var.get() or str(Path.home()))
+        if got:
+            var.set(got)
+
+    def _refresh(self) -> None:
+        from engine import preflight
+
+        try:
+            rows = preflight.probe(self.app.cfg)
+            summary = preflight.summary(self.app.cfg)
+        except Exception as exc:  # noqa: BLE001
+            # windowed 下没有 stderr，体检本身出问题必须留个文件，否则就是"窗口一片空白"
+            try:
+                (core.TOOL_DIR / "wizard_error.txt").write_text(
+                    f"{type(exc).__name__}: {exc}", encoding="utf-8")
+            except Exception:
+                pass
+            self.tree.delete(*self.tree.get_children())
+            self.sum_var.set(f"体检没跑起来：{type(exc).__name__}: {exc}")
+            return
+
+        self.tree.delete(*self.tree.get_children())
+        for r in rows:
+            if r["exists"]:
+                state, tag, extra = "已找到", "ok", ""
+            elif r["required"]:
+                state, tag, extra = "缺（必需）", "bad", f"  ← {r['hint']}"
+            else:
+                state, tag, extra = "缺（可选）", "", f"  ← {r['hint']}"
+            self.tree.insert("", "end", text=r["label"],
+                             values=(state, (r["path"] or "（未配置）") + extra), tags=(tag,))
+        self.sum_var.set(summary)
+
+    def _finish(self, then_scan: bool = False) -> None:
+        s = self.app.cfg["settings"]
+        for key, var in (("library_dir", self.lib_var), ("material_dir", self.mat_var)):
+            val = (var.get() or "").strip()
+            if val:
+                s[key] = val
+        s["wizard_done"] = True
+        try:
+            repo.save_config(self.app.cfg)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showwarning(brand.APP_NAME, f"目录没保存下来：{exc}", parent=self.win)
+        self.app.library_var.set(s.get("library_dir", ""))
+        self.app.material_var.set(s.get("material_dir", ""))
+        self.win.destroy()
+        # 只有点「完成」才接着问"要不要扫描成片库"；直接关掉窗口就不打扰
+        if then_scan and not self.app.cfg["items"]:
+            self.app.root.after(200, self.app.first_run)
+
+
 class SimpleAsk:
     """一个极简输入框，避免依赖 simpledialog 的字体问题。"""
 
@@ -2847,7 +2980,7 @@ def re_time(text: str) -> bool:
 
 # ---------------------------------------------------------------------- 计划任务
 def query_task_time() -> str:
-    """计划任务「视频追更管家」实际每天几点跑（读不到返回空串）。"""
+    """计划任务「OMIYRA」实际每天几点跑（读不到返回空串）。"""
     if os.name != "nt":
         return ""
     try:
@@ -3283,25 +3416,36 @@ class RuleTestDialog:
 def main() -> None:
     import argparse
 
-    parser = argparse.ArgumentParser(description="视频追更管家 · 客户端")
+    parser = argparse.ArgumentParser(description="己间 OMIYRA · 客户端")
     parser.add_argument("--tab", default="monitor",
                         choices=("list", "monitor", "history", "library", "source",
                                  "rule", "task"),
                         help="打开时显示哪个标签页，默认运行监控")
     parser.add_argument("--diag", action="store_true",
                         help="只打印任务栏身份和路径就退出，用于排查图标/分组问题")
+    parser.add_argument("--wizard", action="store_true",
+                        help="强制打开首次启动向导（不看是否已经看过）")
     args, _unknown = parser.parse_known_args()
 
     enable_aumid()
     if args.diag:
         print(f"AUMID={current_aumid()}")
+        print(f"frozen={core.FROZEN}")
+        print(f"APP_EXE={core.APP_EXE}")
         print(f"TOOL_DIR={core.TOOL_DIR}")
-        print(f"icon={(core.TOOL_DIR / 'icon.ico').exists()}")
+        print(f"RES_DIR={core.RES_DIR}")
+        print(f"CONFIG_FILE={core.CONFIG_FILE} exists={core.CONFIG_FILE.exists()}")
+        print(f"LOG_DIR={core.LOG_DIR} exists={core.LOG_DIR.exists()}")
+        print(f"icon.ico={(core.TOOL_DIR / 'icon.ico').exists()}")
+        print(f"assets/omiyra.ico={(core.TOOL_DIR / 'assets' / 'omiyra.ico').exists()} "
+              f"{(core.RES_DIR / 'assets' / 'omiyra.ico').exists()}")
         return
 
     enable_dpi()
     root = tk.Tk()
-    App(root, initial_tab=args.tab)
+    app = App(root, initial_tab=args.tab)
+    if args.wizard:
+        root.after(200, lambda: WelcomeWizard(app))
     root.mainloop()
 
 

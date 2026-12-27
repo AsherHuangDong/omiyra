@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""视频追更管家 · 命令行入口
+"""己间 OMIYRA · 命令行入口
 
 用法：
     python video_updater.py                # 检查并追更（计划任务用的就是这条）
@@ -152,7 +152,7 @@ def cmd_managed(log, forget: bool = False) -> int:
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="视频追更管家：每天检查新集，下载并合并回原目录")
+    parser = argparse.ArgumentParser(description="己间 OMIYRA：每天检查新集，下载并合并回原目录")
     parser.add_argument("--check", action="store_true", help="只检查，不下载不合并")
     parser.add_argument("--init", action="store_true", help="扫描成片库生成追更清单")
     parser.add_argument("--match", action="store_true", help="自动匹配剧集页链接")
