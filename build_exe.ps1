@@ -32,12 +32,16 @@ if (-not (Test-Path $icon)) {
 $verFile = Join-Path $here 'packaging\version_info.txt'
 if (-not (Test-Path $verFile)) { throw "缺版本资源文件：$verFile" }
 
+# assets 整目录打进去：界面标题、空状态用 omiyra-256.png 缩放画品牌标记，
+# 只打 ico 的话 exe 里 brand_mark() 找不到 PNG，会退回 Canvas 现画（44px 就糊成碎块）
+$assets = Join-Path $here 'assets'
+
 & $py -m PyInstaller app.py `
     --name 'OMIYRA' `
     --onedir `
     --windowed `
     --icon $icon `
-    --add-data "$icon;assets" `
+    --add-data "$assets;assets" `
     --version-file $verFile `
     --distpath 'dist' `
     --workpath '.work\pyi' `

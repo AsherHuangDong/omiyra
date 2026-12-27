@@ -2533,8 +2533,11 @@ class App:
         为什么分两段：日志目录是个长路径，和前面四项挤在一行时，窗口一窄
         就把「上次运行」挤出去。右段独立贴右，窄窗时先牺牲右段。
         """
-        last_run = self.state.get("last_run") or "从未运行"
-        summary = self.state.get("last_summary") or "-"
+        last_run = (self.state.get("last_run") or "").strip()
+        summary = (self.state.get("last_summary") or "").strip()
+        # 从没跑过时不要出现"上次 从未运行 · -"这种半句话
+        last_text = f"上次 {last_run} · {summary}" if last_run and summary else (
+            f"上次 {last_run}" if last_run else "本机还没跑过，首次点「只检查」")
         daily = self.cfg["settings"].get("daily_time") or "09:00"
         real = query_task_time()
         if real and real != daily:
@@ -2547,7 +2550,7 @@ class App:
         # 文案按"上次 → 清单/规则 → 定时 → 进度文件"排，括号与冒号一律省掉：
         # 状态栏只有 9pt，字符越少越不会在窄窗下被截断
         self.status_var.set(
-            f"上次 {last_run} · {summary}　|　清单 {enabled}/{total} · {self._rule_count_text()}"
+            f"{last_text}　|　清单 {enabled}/{total} · {self._rule_count_text()}"
             f"　|　{daily_text}　|　进度 progress.json"
         )
         self.status_tail_var.set(f"日志 {core.LOG_DIR}")

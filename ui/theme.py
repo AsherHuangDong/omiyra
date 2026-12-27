@@ -141,18 +141,23 @@ def fit_scaling(root: tk.Misc) -> None:
         root.tk.call("tk", "scaling", want)
 
 
-def asset_dir() -> Path | None:
-    """品牌资源目录：优先跟工具箱目录走，最后才回落源码相对路径。"""
+def _asset_dirs() -> list[Path]:
+    """品牌资源的候选目录（存在的全部，按优先级排）。"""
+    dirs: list[Path] = []
     try:
         import updater_core as core
 
-        for cand in (core.RES_DIR / "assets", core.TOOL_DIR / "assets"):
-            if cand.is_dir():
-                return cand
+        dirs.extend([core.RES_DIR / "assets", core.TOOL_DIR / "assets"])
     except Exception:  # noqa: BLE001
         pass
-    cand = Path(__file__).resolve().parent.parent / "assets"
-    return cand if cand.is_dir() else None
+    dirs.append(Path(__file__).resolve().parent.parent / "assets")
+    return [d for d in dirs if d.is_dir()]
+
+
+def asset_dir() -> Path | None:
+    """品牌资源目录：优先跟工具箱目录走，最后才回落源码相对路径。"""
+    dirs = _asset_dirs()
+    return dirs[0] if dirs else None
 
 
 _MARK_CACHE: dict[tuple[str, int], tk.PhotoImage] = {}
@@ -163,15 +168,20 @@ def brand_mark(root: tk.Misc, size: int = 32) -> tk.PhotoImage | None:
 
     `omiyra-256.png` 是深墨黑底 + 暖白角线的那张（即应用图标本体）：
     放在标题行左侧当 app mark，任何壁纸/浅底上都清晰。
+
+    按"哪个目录真的有这张 PNG"来选：只认第一个存在的目录会在打包版踩坑——
+    `_internal\\assets` 里可能只有 ico（旧构建），真正的 PNG 在同级 `assets`。
     """
     key = ("mark", size)
     if key in _MARK_CACHE:
         return _MARK_CACHE[key]
-    folder = asset_dir()
-    if folder is None:
-        return None
-    path = folder / "omiyra-256.png"
-    if not path.exists():
+    path = None
+    for folder in _asset_dirs():
+        cand = folder / "omiyra-256.png"
+        if cand.exists():
+            path = cand
+            break
+    if path is None:
         return None
     try:
         img = tk.PhotoImage(master=root, file=str(path))
