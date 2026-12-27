@@ -95,7 +95,7 @@
 ### 方式二：源码运行
 
 ```powershell
-git clone https://github.com/AsherHuangDong/video-updater.git
+git clone https://github.com/AsherHuangDong/omiyra.git
 cd video-updater
 python gui.py            # 打开界面
 python video_updater.py --status   # 命令行看清单

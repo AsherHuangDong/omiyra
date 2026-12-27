@@ -20,7 +20,7 @@ description: 使用与维护「视频追更管家」——按剧名每天自动�
 
 ## 固定环境（动手前先 `Test-Path` 核对）
 
-- 工程根：`C:\Users\黄东\Doubao\chats\2026-12-26\new-chat-1\视频追更管家`（对外发布仓库 `AsherHuangDong/video-updater`）
+- 工程根：`C:\Users\黄东\Doubao\chats\2026-12-26\new-chat-1\视频追更管家`（对外发布仓库 `AsherHuangDong/omiyra`）
 - Python：`C:\Users\黄东\AppData\Local\Programs\Python\Python312\python.exe`（GUI 用 `pythonw.exe`）
 - 入口三件：`app.py`（打包入口）、`gui.py`（界面）、`video_updater.py`（命令行）、`updater_core.py`（引擎）
 - 打包产物：`dist\视频追更管家.exe`（`build_exe.ps1` 生成，约 20 MB，`--onefile --windowed`）
