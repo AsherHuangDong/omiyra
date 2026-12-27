@@ -1113,6 +1113,7 @@ class App:
         foot, self.task_hint_var, self.task_shown_var = ui_w.footer(page)
         self.task_hint_var.set(
             "每轮运行、每条剧的状态与阶段都记在这里；任务只描述过程，不替代磁盘上的文件。")
+        self._audit_line = ""      # 最近一次体检的结论，任务库刷新时优先显示它
         foot.pack(side="bottom", fill="x", pady=(ui_theme.px(page, 8), 0))
 
         card, frame = ui_w.section(page, padding=(8, 6))
@@ -1286,7 +1287,8 @@ class App:
             messagebox.showerror(APP_TITLE, f"体检失败：{err}", parent=self.root)
             return
         line = audit_engine.summary_text(res)
-        self.task_hint_var.set(f"{line} · 报告已存到 logs\\{Path(path).name}")
+        self._audit_line = f"{line} · 报告已存到 logs\\{Path(path).name}"
+        self.task_hint_var.set(self._audit_line)
         # 按类别列个计数，点开就能判断要不要动手
         counts: dict[str, int] = {}
         for p in res["problems"]:
@@ -1350,14 +1352,23 @@ class App:
             counts[str(row.get("status"))] = counts.get(str(row.get("status")), 0) + 1
         if rows:
             bits = "，".join(f"{label(k)} {v}" for k, v in sorted(counts.items()))
-            self.task_hint_var.set(
-                f"最近 {len(rows)} 条任务　·　任务只描述过程，不替代磁盘上的文件")
             with contextlib.suppress(Exception):
                 self.task_shown_var.set(bits)
         else:
-            self.task_hint_var.set("还没有任务记录：跑一次追更（或只检查）就会出现。")
             with contextlib.suppress(Exception):
                 self.task_shown_var.set("")
+        # 状态栏那一句话是共用的：任务库每隔几秒刷新一次，会把刚跑完的体检结论直接顶掉
+        # （实测：点完「库体检」，状态栏闪一下就变回「最近 N 条任务」）。
+        # 体检结论比"最近 N 条任务"更该占着，刷新到它时优先写它；体检进行中也不抢。
+        if getattr(self, "_auditing", False):
+            pass
+        elif getattr(self, "_audit_line", ""):
+            self.task_hint_var.set(self._audit_line)
+        elif rows:
+            self.task_hint_var.set(
+                f"最近 {len(rows)} 条任务　·　任务只描述过程，不替代磁盘上的文件")
+        else:
+            self.task_hint_var.set("还没有任务记录：跑一次追更（或只检查）就会出现。")
         self._toggle_overlay(getattr(self, "task_empty", None), not rows)
         if self._task_sel and self._task_sel in self._task_rows:
             with contextlib.suppress(Exception):

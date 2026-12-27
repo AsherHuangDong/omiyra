@@ -12,6 +12,7 @@ v1.8.7 修的季号错绑就是其中一种；这里把所有同族的失配一�
 """
 from __future__ import annotations
 
+import os
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
@@ -20,6 +21,25 @@ import updater_core as core
 from engine import verify as verify_mod
 
 MB = 1024 * 1024
+
+# 成片库里算"视频"的扩展名（孤儿扫描用；跟清单引用做集合差，不靠文件名解析）
+VIDEO_EXT = {".mp4", ".mkv", ".ts", ".m2ts", ".avi", ".flv", ".wmv", ".mov", ".m4v", ".rmvb", ".webm"}
+
+
+def _norm(p) -> str:
+    """路径比对用的键：统一反斜杠、统一小写（清单里正反斜杠混写过）。"""
+    return str(Path(p)).replace("/", "\\").lower()
+
+
+def _iter_videos(root: Path):
+    """递归列出成片库里的视频文件，跳过隐藏目录与回收站。"""
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames
+                       if not d.startswith(".")
+                       and d.lower() not in ("$recycle.bin", "system volume information")]
+        for fn in filenames:
+            if os.path.splitext(fn)[1].lower() in VIDEO_EXT:
+                yield Path(dirpath) / fn
 
 # 类别顺序 = 报告里出现的顺序，从"最该先修"到"只是提示"
 ORDER = ["成片失联", "季号不符", "集数不符", "有集数没成片", "名字对不上",
@@ -88,7 +108,7 @@ def audit(cfg: dict, probe: bool = True, label: str = "") -> dict:
             continue
 
         path = Path(raw)
-        referenced[str(path).lower()].append(str(item.get("name")))
+        referenced[_norm(path)].append(str(item.get("name")))
 
         if not path.exists():
             add("成片失联", item, f"文件不在了：{raw}")
@@ -157,12 +177,24 @@ def audit(cfg: dict, probe: bool = True, label: str = "") -> dict:
             })
 
     # 成片库里躺着、但没有任何条目引用的文件
+    # 口径是「磁盘上真实存在的视频 − 清单引用到的路径」，不能只靠 scan_library 的解析结果：
+    # 它只认「剧名+起止集」这种名字，名字里没集数、或改名成别的名字的文件会被整条漏掉
+    # （实测：F:\girls 下 2 个没人认领的大视频，旧口径只报出 1 个）。
     orphans: list[str] = []
     if lib_dir and lib_dir.is_dir():
-        for row in core.scan_library(lib_dir):
-            p = Path(row["path"])
-            if str(p).lower() not in referenced:
+        parsed: dict[str, dict] = {}
+        try:
+            parsed = {_norm(r["path"]): r for r in core.scan_library(lib_dir)}
+        except Exception:      # noqa: BLE001 —— 解析不出来也要把"没人认领"说出来
+            parsed = {}
+        for p in _iter_videos(lib_dir):
+            if _norm(p) in referenced:
+                continue
+            row = parsed.get(_norm(p))
+            if row:
                 orphans.append(f"{p.name}（{row['start']}–{row['end']} 集，第 {row['season']} 季）")
+            else:
+                orphans.append(f"{p.name}（在 {p.parent.name} 下，文件名里读不出集数）")
 
     return {
         "root": str(label or core.TOOL_DIR),
