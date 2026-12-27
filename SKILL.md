@@ -60,6 +60,7 @@ description: 使用与维护「视频追更管家」——按剧名每天自动�
   - 解析：`_tg_group_hits`（按正文剧名分组，多候选）、`_tg_parse_hits`（合并集数表）、`_tg_drop_clips`（剔片段）
   - 下载合并：`run_item` → 下载 → `merge_with_videomerger` → 自检 → 原位替换
   - 垃圾回收：`gc_work_dir(max_age_hours=0)`、`gc_logs`、`delete_forever`、`scan_recycle_bin` / `purge_recycle_bin` / `purge_task_exists` / `run_purge_task` / `register_purge_task`
+- `engine/episodes.py`（v1.10.0 集级账本）：`write` / `load` / `missing` / `summary` / `rows_from_segments` / `record_merge` / `estimate_from_duration` / `rebuild_from_logs`。`episode` 表（schema v7，只增不改）；界面是清单页右键「看集表…」（`EpisodeLedgerDialog`）
 - `gui.py`：`App`（三标签页）、`SmartAddDialog`（一个剧名 + 资源库）、`center_window()`、`_silent_gc()`（启动静默清理）、`setup_daily()` / `register_task()` / `query_task_time()`
 - `app.py`：`--engine` 转发到 `video_updater.main()`，并把 `None` 的 stdout/stderr 接到 devnull
 

@@ -27,19 +27,21 @@ work = Path(tempfile.mkdtemp(prefix="omiyra-srchist-"))
 dbp = work / "library.db"
 conn = db.open_db(dbp)
 
-check("schema 版本是 6", db.schema_version(conn) == 6, str(db.schema_version(conn)))
+check("schema 版本是最新", db.schema_version(conn) == db.SCHEMA_VERSION,
+      str(db.schema_version(conn)))
 check("source_check 表存在", db.table_counts(conn).get("source_check") == 0,
       str(db.table_counts(conn)))
 
 # --- 老库（v5）升级 ---
 conn.execute("DROP TABLE source_check")
-conn.execute("DELETE FROM schema_migrations WHERE version=6")
+conn.execute("DROP TABLE IF EXISTS episode")
+conn.execute("DELETE FROM schema_migrations WHERE version >= 6")
 conn.commit()
 check("退回 v5（模拟老库）", db.schema_version(conn) == 5, str(db.schema_version(conn)))
 v = db.init_db(conn)
-check("升级后回到 6", v == 6, str(v))
+check("升级后回到最新", v == db.SCHEMA_VERSION, str(v))
 check("升级后表建好了", db.table_counts(conn).get("source_check") == 0)
-check("再 init 一次幂等", db.init_db(conn) == 6)
+check("再 init 一次幂等", db.init_db(conn) == db.SCHEMA_VERSION)
 
 # --- 造两个来源 ---
 db.upsert_source(conn, {"id": "youzi", "adapter_id": "youzi", "name": "柚子短剧",

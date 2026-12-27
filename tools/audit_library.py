@@ -6,7 +6,8 @@
     python tools\\audit_library.py --root <目录>     # 体检指定数据目录
     python tools\\audit_library.py --out 报告.md     # 指定输出
     python tools\\audit_library.py --no-probe        # 跳过 ffprobe 时长体检
-只读：不改清单、不动视频、不写库。
+    python tools\\audit_library.py --rebuild-ledger  # 先用合并日志回填集级账本，再体检
+只读：不改清单、不动视频、不写库（--rebuild-ledger 例外：它只写 `episode` 表）。
 """
 from __future__ import annotations
 
@@ -37,9 +38,24 @@ def main(argv=None) -> int:
     ap.add_argument("--root", default=str(DEFAULT_ROOT), help="数据目录（默认是已安装的那份）")
     ap.add_argument("--out", default="", help="报告输出路径（默认 tools/library-audit-日期.md）")
     ap.add_argument("--no-probe", action="store_true", help="跳过 ffprobe 时长体检（快，但看不出缺段）")
+    ap.add_argument("--rebuild-ledger", action="store_true",
+                    help="先用这个数据目录里的 logs\\ 回填集级账本，再体检")
     args = ap.parse_args(argv)
 
     root = Path(args.root)
+    if args.rebuild_ledger:
+        # 账本在索引库里；让它跟着这次体检的数据目录走（别人的库不该被写）
+        os.environ["OMIYRA_DB"] = str(root / "library.db")
+        cfg0 = load_cfg(root)
+        names = {str(i.get("name")): str(i.get("id")) for i in (cfg0.get("items") or []) if i.get("id")}
+        from engine import episodes as ep_mod
+        res_led = ep_mod.rebuild_from_logs(root / "logs", names)
+        print(f"集级账本回填：{res_led['items']} 条，共 {res_led['episodes']} 行"
+              + (f"，时长对不上 {len(res_led['drift'])} 条" if res_led.get("drift") else ""))
+        for line in (res_led.get("drift") or [])[:5]:
+            print(f"  ! {line}")
+        print()
+
     res = audit_mod.audit(load_cfg(root), probe=not args.no_probe, label=str(root))
     text = audit_mod.render(res)
     out = Path(args.out) if args.out else (

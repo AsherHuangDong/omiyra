@@ -3417,6 +3417,40 @@ def merge_incremental(old_file: Optional[Path], new_files: list[Path], item: dic
             m = re.match(r"(\d+)\s*-\s*(\d+)", core_parts[1])
             if m:
                 start, end = int(m.group(1)), int(m.group(2))
+
+        # 集级账本：这一刻手里有每段的真实时长，是唯一能把"缺哪一集"记准的时机。
+        # 旧成片有账本就沿用（只补新集），没有就按集数均分占位（标 estimate，不当真）。
+        with contextlib.suppress(Exception):
+            from engine import episodes as ep_engine
+            by_old = bool(old_file is not None and old_file.exists())
+            have = int(item.get("have_upto") or 0)
+            segments: list[dict] = []
+            if by_old:
+                old_rows = ep_engine.load(str(item.get("id") or ""))
+                if old_rows:
+                    segments.extend(old_rows)
+                elif have > 0 and durations:
+                    each_old = float(durations[0]) / have
+                    for no in range(1, have + 1):
+                        segments.append({"episode_no": no, "duration": round(each_old, 3),
+                                         "source": "estimate", "verified": 0,
+                                         "note": "旧成片按集数均分"})
+            for idx, path in enumerate(new_files):
+                info = core.parse_episode_number(path.stem)
+                no = getattr(info, "number", None)
+                if not no:
+                    continue
+                pos = (1 if by_old else 0) + idx
+                if pos >= len(current_infos):
+                    break
+                dur = current_infos[pos].video_duration or current_infos[pos].duration
+                segments = [s for s in segments if int(s["episode_no"]) != int(no)]
+                segments.append({"episode_no": int(no), "duration": dur,
+                                 "source": "merge", "verified": 1})
+            if segments and item.get("id"):
+                rows = ep_engine.rows_from_segments(final_path, sorted(segments, key=lambda s: int(s["episode_no"])))
+                wrote = ep_engine.write(str(item["id"]), rows)
+                log(f"  集级账本：记下 {wrote} 集（可用于定位缺集）")
         return final_path, int(start), int(end)
     finally:
         for temp in temps:

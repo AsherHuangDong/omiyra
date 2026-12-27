@@ -18,6 +18,7 @@ from datetime import datetime
 from pathlib import Path
 
 import updater_core as core
+from engine import episodes
 from engine import verify as verify_mod
 
 MB = 1024 * 1024
@@ -42,7 +43,7 @@ def _iter_videos(root: Path):
                 yield Path(dirpath) / fn
 
 # 类别顺序 = 报告里出现的顺序，从"最该先修"到"只是提示"
-ORDER = ["成片失联", "季号不符", "集数不符", "有集数没成片", "名字对不上",
+ORDER = ["成片失联", "季号不符", "集数不符", "有集数没成片", "集表缺集", "名字对不上",
          "每集太小", "每集太短", "名字读不出集数", "时长读不出",
          "多重绑定", "输出目录不一致", "成片从中途开始"]
 
@@ -51,6 +52,7 @@ TITLES = {
     "季号不符": "季号不符（条目和成片不是同一季）",
     "集数不符": "集数不符（记着的集数和文件名对不上）",
     "有集数没成片": "有集数没成片（记着进度却没有路径）",
+    "集表缺集": "集表缺集（水位说追到了，账本里这几集没有）",
     "名字对不上": "名字对不上（可能绑到了别的剧）",
     "每集太小": "每集太小（集数在，内容像缺段）",
     "每集太短": "每集太短（平均一集不到 45 秒，多半没并全）",
@@ -86,6 +88,11 @@ def audit(cfg: dict, probe: bool = True, label: str = "") -> dict:
     problems: list[dict] = []
     referenced: dict[str, list[str]] = defaultdict(list)
     durations: list[dict] = []
+    ledgers: dict[str, list[dict]] = {}
+    try:
+        ledgers = episodes.load_many([str(i.get("id")) for i in items if i.get("id")])
+    except Exception:      # noqa: BLE001 —— 老库没迁移时当作"没有账本"
+        ledgers = {}
 
     def add(kind: str, item: dict, detail: str, level: str = "warn") -> None:
         problems.append({
@@ -129,6 +136,23 @@ def audit(cfg: dict, probe: bool = True, label: str = "") -> dict:
             add("成片从中途开始", item,
                 f"文件名是 {parsed['start']}–{parsed['end']} 集，前 {parsed['start'] - 1} 集不在这个文件里",
                 level="info")
+
+        # 集级账本：水位说"到第 N 集"，账本说"1..N 里具体缺哪几集"
+        rows = ledgers.get(str(item.get("id") or "")) or []
+        if rows:
+            lack = episodes.missing(rows, have)
+            if lack:
+                last = max(int(r["episode_no"]) for r in rows)
+                middle = [n for n in lack if n < last]
+                if middle:
+                    add("集表缺集", item,
+                        f"中间缺号：账本里没有第 {'、'.join(str(n) for n in middle[:12])} 集"
+                        + ("…" if len(middle) > 12 else "") + f"（账本到第 {last} 集）")
+                else:
+                    # 缺的都在账本末集之后：多半是最后一轮合并的日志没记全，不当硬性问题
+                    add("集表缺集", item,
+                        f"账本只到第 {last} 集，清单记到第 {have} 集（末段日志可能没记全，"
+                        f"重跑一次合并就会记上）", level="info")
 
         out_dir = str(item.get("output_dir") or "").strip()
         if out_dir and Path(out_dir) != path.parent:
@@ -196,8 +220,16 @@ def audit(cfg: dict, probe: bool = True, label: str = "") -> dict:
             else:
                 orphans.append(f"{p.name}（在 {p.parent.name} 下，文件名里读不出集数）")
 
+    # 集级账本的覆盖情况（不是问题，只是"这条账本有多可信"的说明）
+    ledger_built = sum(1 for key in ledgers if ledgers.get(key))
+    ledger_verified = sum(1 for key, rows in ledgers.items()
+                          if rows and all(int(r.get("verified") or 0) for r in rows))
+    ledger_missing = sum(1 for p in problems if p["kind"] == "集表缺集")
+
     return {
         "root": str(label or core.TOOL_DIR),
+        "ledger": {"built": ledger_built, "verified": ledger_verified,
+                   "missing": ledger_missing, "items": len(items)},
         "generated": f"{datetime.now():%Y-%m-%d %H:%M:%S}",
         "probed": bool(ffprobe),
         "total": len(items),
@@ -212,16 +244,31 @@ def audit(cfg: dict, probe: bool = True, label: str = "") -> dict:
 
 def summary_text(res: dict) -> str:
     """一行结论，界面上先看这个。"""
-    hard = sum(1 for p in res["problems"] if p["kind"] not in INFO_KINDS)
+    hard = sum(1 for p in res["problems"] if p.get("level") != "info")
     soft = len(res["problems"]) - hard
     parts = [f"体检了 {res['total']} 条：硬性问题 {hard} 处"]
     if soft:
         parts.append(f"提示 {soft} 处")
     if res["orphans"]:
         parts.append(f"没人认领的成片 {len(res['orphans'])} 个")
+    ledger = res.get("ledger") or {}
+    if ledger.get("missing"):
+        parts.append(f"账本缺集 {ledger['missing']} 条")
     if not hard and not soft and not res["orphans"]:
         parts.append("清单和磁盘对得上")
     return "，".join(parts)
+
+
+def _ledger_line(res: dict) -> str:
+    ledger = res.get("ledger") or {}
+    built = int(ledger.get("built") or 0)
+    total = int(ledger.get("items") or 0)
+    if not total:
+        return ""
+    if not built:
+        return f"集级账本：{total} 条都还没有（跑一轮追更或从日志回填后就能定位缺集）"
+    return (f"集级账本：{built}/{total} 条已建，其中 {int(ledger.get('verified') or 0)} 条每集都精确；"
+            f"其余是按集数均分 / 从日志回溯的估算")
 
 
 def render(res: dict) -> str:
@@ -237,12 +284,13 @@ def render(res: dict) -> str:
         f"- 清单条目：{res['total']} 条（启用 {res['enabled']}），其中 {res['with_file']} 条记着成片路径",
         f"- 成片库目录：`{res['library_dir']}`" if res["library_dir"] else "- 成片库目录：未设置",
         f"- 时长体检：{'已逐条读时长' if res['probed'] else '跳过（--no-probe）'}",
+        *([f"- {line}" for line in [_ledger_line(res)] if line]),
         "",
         "## 结论",
         "",
     ]
 
-    hard = sum(len(v) for k, v in kinds.items() if k not in INFO_KINDS)
+    hard = sum(1 for p in res["problems"] if p.get("level") != "info")
     if not res["problems"] and not res["orphans"]:
         lines.append("清单和磁盘对得上，没有发现失配。")
     else:

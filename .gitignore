@@ -37,3 +37,7 @@ dist/*.exe
 library.db
 library.db-wal
 library.db-shm
+
+# 开发副本与设计原型（含本机真实清单 / 未发布的稿子）
+watchlist.dev*
+ui-design-runs/

@@ -52,7 +52,7 @@ def default_db_path() -> Path:
 
 DB_PATH = default_db_path()
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 # 一次事务里最多等 5 秒锁，超时抛 sqlite3.OperationalError（调用方决定是否重试）
 BUSY_TIMEOUT_MS = 5000
@@ -264,9 +264,36 @@ CREATE INDEX IF NOT EXISTS idx_source_check_source ON source_check(source_id, ch
 CREATE INDEX IF NOT EXISTS idx_source_check_time ON source_check(checked_at);
 """
 
+# 集级账本：把一个成片文件里的每一集拆成一条记录。
+#
+# 为什么需要：`have_upto=15` 只说"追到第 15 集"，不说明 1–15 是否真在同一个文件里、
+# 中间有没有缺号。有了账本，"缺第 7 集"才是可执行的事实，合并也才能只替换缺的那段。
+#
+# 不挂外键：清单（watchlist.json）与 asset 表的同步有时序差，实测有 1 条清单 id 在
+# asset 里还没有；挂外键会让这一条的账本写不进去。
+_MIGRATION_7 = """
+CREATE TABLE IF NOT EXISTS episode (
+    id         INTEGER PRIMARY KEY,
+    asset_id   TEXT NOT NULL,
+    file_path  TEXT,
+    episode_no INTEGER NOT NULL,
+    start_sec  REAL,
+    end_sec    REAL,
+    duration   REAL,
+    source     TEXT NOT NULL DEFAULT 'merge',
+    verified   INTEGER NOT NULL DEFAULT 0,
+    note       TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_episode_asset_no ON episode(asset_id, episode_no);
+CREATE INDEX IF NOT EXISTS idx_episode_asset ON episode(asset_id);
+"""
+
 MIGRATIONS: tuple[tuple[int, str], ...] = ((1, _MIGRATION_1), (2, _MIGRATION_2),
                                           (3, _MIGRATION_3), (4, _MIGRATION_4),
-                                          (5, _MIGRATION_5), (6, _MIGRATION_6))
+                                          (5, _MIGRATION_5), (6, _MIGRATION_6),
+                                          (7, _MIGRATION_7))
 _ASSET_SQL = """
     INSERT INTO asset(id, title, season, media_type, kind, have_upto, enabled,
                       source_id, source_item_id, status, meta_json, created_at, updated_at)

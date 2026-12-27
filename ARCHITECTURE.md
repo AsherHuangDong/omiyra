@@ -237,6 +237,29 @@ match_queries        生成搜索用的多组关键词
 
 **替换语义（Phase 0.1 修正）**：`merge_incremental` 现在是「自检通过 → 直接 `os.replace(building, final_path)`」，不再先 `final_path.unlink()`。旧的"先删后替换"会开出「旧文件已删、新文件未落位」的窗口，此刻崩溃/断电就只剩 building，而 `finally` 还会把 building 一起清掉。注意 `os.replace` 本身在 NTFS 上是原子覆盖，多一次 `unlink` 没有任何收益。
 
+### 8.1 集级账本（v1.10.0 · `engine/episodes.py`）
+
+`have_upto` 是水位，"追到第 15 集"不等于"1–15 都在、中间没有缺号"。账本是 `episode` 表
+（schema v7，**只增不改**，不挂外键——清单里存在 `asset` 表还没有的 id），一行 = 一集：
+`episode_no / start_sec / end_sec / duration / source / verified / note / file_path`，
+唯一索引 `(asset_id, episode_no)`。
+
+三级证据（写进 `source`，界面据此标浅色）：
+
+| source | 怎么来的 | verified | 可信度 |
+| --- | --- | --- | --- |
+| `merge` | `merge_incremental` 收尾时逐段落账（时长取每段自己的 ffprobe） | 1 | 最高 |
+| `log` | `rebuild_from_logs` 解 `logs/*.log` 的段行回溯（新段精确，旧成片按集数均分） | 0 | 估算 |
+| `estimate` | `estimate_from_duration` 拿成片总时长按集数均分 | 0 | 只说明有几集 |
+
+回溯算法的要点：每轮段列表第一个通常是**旧成片**（解析出的集号即旧成片集数）——
+首轮没有账本只能均分占位，之后各轮沿用已有账本、只追加新段；每轮顺手做一次对账
+（账本累计时长 vs 该轮旧成片时长，偏差 >3% 记 `drift`）。实测 36 条 505 行、漂移 0 条。
+
+消费方：清单页右键「看集表…」（`EpisodeLedgerDialog`，含「按集数估算…」）与
+`engine/audit.py` 的「集表缺集」检查——缺号在账本末集之前 → 硬性 warn；缺号都在末集之后
+→ info（多半最后一轮日志没记全）。`tools/audit_library.py --rebuild-ledger` 可先回填再体检。
+
 ---
 
 ## 9. 垃圾回收层（用户最在意的一块）

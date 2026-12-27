@@ -40,6 +40,8 @@ from engine import recovery as recovery_mod
 from engine import sources_due as due_mod
 from engine import source_events as src_events
 from engine import audit as audit_engine
+from engine import episodes as ep_engine
+from engine import verify as verify_mod
 # 界面层：颜色/字号/间距令牌与全部 ttk 样式都收在 ui.theme 里（A 方案·渐进换皮）
 from ui import theme as ui_theme
 from ui import widgets as ui_w
@@ -1942,6 +1944,14 @@ class App:
                 conn.close()
         self.refresh_sources()
 
+    def show_episode_ledger(self) -> None:
+        """选中条目的集表：每集在成片里的位置、来源、是否逐集校验过。"""
+        item = self.selected_item() or {}
+        if not item:
+            messagebox.showinfo(APP_TITLE, "先在清单里选一条", parent=self.root)
+            return
+        EpisodeLedgerDialog(self, item)
+
     def show_source_history(self) -> None:
         """选中来源的检查流水；一行都没选就列出全部来源（按时间倒序）。"""
         sel = self.src_tree.selection()
@@ -2745,6 +2755,7 @@ class App:
             item = self.selected_item() or {}
             menu.add_command(label=str(item.get("name") or "—"), state="disabled")
             menu.add_separator()
+            menu.add_command(label="看集表…", command=self.show_episode_ledger)
             menu.add_command(label="编辑…", state="disabled" if locked else "normal",
                              command=self.edit_item)
             menu.add_command(label="在资源管理器中显示",
@@ -4151,6 +4162,126 @@ class SmartAddDialog:
     def _close(self) -> None:
         self.alive = False
         self.win.destroy()
+
+
+class EpisodeLedgerDialog:
+    """集表：这条剧的每一集在成片里的位置。
+
+    水位（第 N 集）回答"追到哪了"，这张表回答"1..N 里到底缺不缺、每集多长"。
+    来源分三级：合并时记账（最准）、从日志回溯、按集数均分（只当参考）。
+    """
+
+    SOURCE_TEXT = {"merge": "合并记账", "log": "日志回溯", "estimate": "按集数均分"}
+
+    def __init__(self, app: "App", item: dict) -> None:
+        self.app = app
+        self.item = item
+        self.asset_id = str(item.get("id") or "")
+        path = Path(str(item.get("merged_file") or ""))
+
+        self.win = tk.Toplevel(app.root)
+        self.win.title(f"集表 · {item.get('name') or '—'}")
+        self.win.transient(app.root)
+        center_window(self.win, 720, 520, app.root)
+        ui_theme.style_dialog(self.win)
+
+        head = ttk.Frame(self.win, padding=(12, 10))
+        head.pack(fill="x")
+        self.head_var = tk.StringVar()
+        ttk.Label(head, textvariable=self.head_var, style="Hint.TLabel").pack(anchor="w")
+        ttk.Label(head, text=f"成片：{path.name}",
+                  style="Hint.TLabel").pack(anchor="w", pady=(2, 0))
+
+        footer = ttk.Frame(self.win, padding=(12, 10))
+        footer.pack(side="bottom", fill="x")
+        ttk.Button(footer, text="刷新", command=self.refresh).pack(side="left")
+        self.btn_estimate = ttk.Button(footer, text="按集数估算…", command=self.estimate)
+        self.btn_estimate.pack(side="left", padx=(8, 0))
+        ttk.Button(footer, text="关闭", command=self.win.destroy).pack(side="right")
+
+        frame = ttk.Frame(self.win, padding=(12, 0))
+        frame.pack(fill="both", expand=True)
+        columns = ("no", "dur", "start", "end", "source", "verified", "note")
+        self.tree = ttk.Treeview(frame, columns=columns, show="headings", height=14)
+        for key, (text, width, anchor) in {
+            "no": ("集", 46, "center"),
+            "dur": ("时长", 82, "center"),
+            "start": ("起点", 78, "center"),
+            "end": ("终点", 78, "center"),
+            "source": ("来源", 84, "center"),
+            "verified": ("逐集校验", 70, "center"),
+            "note": ("备注", 200, "w"),
+        }.items():
+            self.tree.heading(key, text=text)
+            self.tree.column(key, width=width, anchor=anchor, stretch=(key == "note"))
+        bar = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=bar.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        bar.pack(side="right", fill="y")
+        self.tree.tag_configure("weak", foreground=ui_theme.INK_DIM)
+        self.empty = ui_w.empty_state(
+            frame, "这条还没有集表", "跑一轮追更时会自动记下来；"
+                                     "也可以先按集数估算一个（只说明有几集，不说明每集边界）",
+            icon=32, bg=ui_theme.SURFACE)
+
+        self.refresh()
+
+    def refresh(self) -> None:
+        rows = ep_engine.load(self.asset_id)
+        self.tree.delete(*self.tree.get_children())
+        have = int(self.item.get("have_upto") or 0)
+        if not rows:
+            self.empty.place(relx=0.5, rely=0.45, anchor="center")
+            self.head_var.set(f"水位：第 {have} 集 · 还没有集表")
+            self.btn_estimate.configure(state="normal")
+            return
+        self.empty.place_forget()
+        for r in rows:
+            dur = r.get("duration")
+            weak = str(r.get("source") or "") != "merge" or not int(r.get("verified") or 0)
+            self.tree.insert("", "end", values=(
+                r.get("episode_no"),
+                core.human_duration(dur) if dur else "—",
+                core.human_duration(r.get("start_sec")) if r.get("start_sec") is not None else "—",
+                core.human_duration(r.get("end_sec")) if r.get("end_sec") is not None else "—",
+                self.SOURCE_TEXT.get(str(r.get("source") or ""), str(r.get("source") or "")),
+                "是" if int(r.get("verified") or 0) else "否",
+                r.get("note") or "",
+            ), tags=("weak",) if weak else ())
+        info = ep_engine.summary(rows)
+        lack = ep_engine.missing(rows, have)
+        tail = f"；1..{have} 里缺第 {'、'.join(str(n) for n in lack[:10])} 集" if lack else \
+            ("；1..%d 没有缺号" % have if have else "")
+        self.head_var.set(
+            f"水位：第 {have} 集 · 账本 {info['count']} 集（{info['first']}–{info['last']}）"
+            f"，总长 {core.human_duration(info['duration'])}"
+            f"，逐集校验 {info['verified']} 条{tail}")
+        self.btn_estimate.configure(state="normal" if info["verified"] < info["count"] else "disabled")
+
+    def estimate(self) -> None:
+        """按集数把成片总时长均分，先给一条能用的账本（明确标成估算）。"""
+        path = Path(str(self.item.get("merged_file") or ""))
+        have = int(self.item.get("have_upto") or 0)
+        if not path.is_file():
+            messagebox.showwarning(APP_TITLE, f"成片不在了，没法量时长：\n{path}", parent=self.win)
+            return
+        if have <= 0:
+            messagebox.showinfo(APP_TITLE, "这条还没记到第几集，先确认水位再估算", parent=self.win)
+            return
+        try:
+            ffprobe = str(core.ffmpeg_paths(self.app.cfg)[1] or "")
+        except Exception:      # noqa: BLE001
+            ffprobe = ""
+        dur, err = verify_mod.probe_duration(path, ffprobe)
+        if not dur:
+            messagebox.showwarning(APP_TITLE, f"读不出时长：{err}", parent=self.win)
+            return
+        n = ep_engine.estimate_from_duration(self.asset_id, path, dur, have)
+        if n:
+            self.app.status_var.set(
+                f"已按集数估算「{self.item.get('name')}」：{n} 集，每集约 "
+                f"{core.human_duration(dur / have)}（估算，不是逐集校验）")
+        self.refresh()
 
 
 class SourceHistoryDialog:
