@@ -20,15 +20,15 @@
 
 ## 1. 阶段总览
 
-| 阶段 | 名称 | 目标一句话 | 用户可见变化 | 风险等级 |
-| --- | --- | --- | --- | --- |
-| P0 | 审查（已完成） | 摸清现状 | 无 | — |
-| P1 | 地基与一致性 | 让"改代码"这件事本身安全 | 无（界面不变） | 低 |
-| P2 | 媒体库 | 让"资产"成为一等公民 | 新增媒体库页 | 中 |
-| P3 | 来源与规则 | 让"来源"和"规则"可配置 | 新增来源页、规则页 | 中高 |
-| P4 | 任务与恢复 | 让每次获取都成为可追踪任务 | 任务页改造、重启对账 | 高 |
-| P5 | 文件安全与校验 | 让崩溃不再等于丢文件 | 无（后台加固） | 高 |
-| P6 | 发布 | 形成可安装可交付的产品 | 安装包、品牌、关于页 | 中 |
+| 阶段 | 名称 | 目标一句话 | 用户可见变化 | 风险等级 | 状态（2026-12-27） |
+| --- | --- | --- | --- | --- | --- |
+| P0 | 审查（已完成） | 摸清现状 | 无 | — | 已交付 `1696e6f` |
+| P1 | 地基与一致性 | 让"改代码"这件事本身安全 | 无（界面不变） | 低 | 已交付 `735662d`，tag `v0.1.0-foundation` |
+| P2 | 媒体库 | 让"资产"成为一等公民 | 新增媒体库页 | 中 | 已交付 `681a940`，tag `v0.2.0-library` |
+| P3 | 来源与规则 | 让"来源"和"规则"可配置 | 新增来源页、规则页 | 中高 | 已交付 `6d7d9da`，tag `v0.3.0-sources-rules` |
+| P4 | 任务与恢复 | 让每次获取都成为可追踪任务 | 新增任务页、重启对账 | 高 | 已交付，tag `v0.4.0-tasks` |
+| P5 | 文件安全与校验 | 让崩溃不再等于丢文件 | 无（后台加固） | 高 | 待用户确认后开始 |
+| P6 | 发布 | 形成可安装可交付的产品 | 安装包、品牌、关于页 | 中 | 未开始 |
 
 P2–P4 的界面增补按阶段增量做（每阶段只加该阶段对应的一页），**不单独安排一次性 UI 重构**，避免"界面先行、数据空壳"。
 
@@ -204,6 +204,40 @@ P2–P4 的界面增补按阶段增量做（每阶段只加该阶段对应的一
 ## 5. P4 任务与恢复（Phase 4）
 
 **目标**：把"一次 run_all"升级为"每部/每集都是任务"，并能在重启后对账。
+
+### 落地情况（2026-12-27，已交付）
+
+| 任务 | 状态 | 证据 |
+| --- | --- | --- |
+| T4.1 状态机与任务表 | 已实现 | `domain/task.py`：12 态常量、`TRANSITIONS` 表、`SUPPORTED_STATUSES`（**故意不含 PAUSING/PAUSED**，因为 HLS 与 tdl 都不支持暂停，界面上不显示假按钮）、`ensure_transition/next_statuses/label`。`storage/database.py` 升 **v3**：`task`（含 `item_id` 便于按剧反查）、`task_event`（`UNIQUE(task_id,seq)`）、`file_operation`、`activity_log` + 6 个索引，全部 CRUD 与 `MIGRATIONS=(1,2,3)` 就位 |
+| T4.2 调度与重试 | 已实现 | `engine/scheduler.py`：`retry_plan`（30/60/120…上限 600 秒）、`due`、`SourceGate`（同来源不并发）、`RunGate`（进程内锁 + 复用 `core.RunLock` 的 `.running.lock`）、`run_guarded`。**每日 09:00 仍由 Windows 计划任务负责**，进程内不做第二个定时器 |
+| T4.3 任务页 | 已实现（只读 + 取消入口在库层） | `gui.py` 第 7 标签「任务」：任务列表（状态/范围/标题/进度/开始/说明，失败红、需人工橙、完成绿）+ 子标签「阶段事件」「活动日志」+「需要人工处理的文件」；切到该页时 2.5 秒自刷新。**没有假暂停按钮**，重试/取消按钮本阶段未上界面（库里已有 `request_cancel` / `cancel_requested` 能力） |
+| T4.4 文件操作记录 | 已实现 | `engine/fileops.py`：六态常量、`judge()` 六种磁盘组合、`reconcile()`（**只判不改，绝不删移文件**）、`pending_recovery()`；`gui.py` 启动 500ms 后自动对账，有需人工项则弹窗列文件名与依据 |
+| T4.5 合并接入操作记录 | 已实现 | `merge_incremental` 在 `os.replace` 前 `begin_fileop(replace, temp=.xxx.building.mp4, target=成片)`，替换成功 `TARGET_VERIFIED → COMPLETED`，替换抛错写 `FAILED` 并原样上抛。真机小样验证：记录里目标/临时/状态/期望字节数齐全，人为改回 `IN_PROGRESS` 后启动对账能判为"已完成" |
+| T4.6 事件与活动日志 | 已实现 | `engine/tasks.py::TaskRecorder`：`create_run/create_item/event/step/progress/fail/finish/request_cancel/begin_fileop/update_fileop/activity/open_tasks/events`；**所有写库过 `_guard`，记录失败只累加 `errors` 并吐一行文本，绝不影响追更**；非法状态转换写 `status_violation` 事件 + 警告，但**仍按真实结果落库**（可审计、不阻断）。一轮 = 一个 run 任务，每部 = 子任务，条目事件走 `checking → downloading → merge_start/merge_done → finished` |
+| 引擎接线 | 已实现 | `updater_core.run_all(..., recorder=None)`：处理完条目集合后建 run 任务并 `PENDING → PREPARING`；`_one()` 里建 item 任务并登记 `item_id → task`；串行循环在**条目边界**检查取消；`finally` 里按 summary 有无写 `COMPLETED / CANCELLED / FAILED(RUN_CRASHED)`；`run_item._finish()` 统一收口（`error → FAILED`、`skip → NEEDS_ATTENTION`、其余 `COMPLETED`）；进度回调节流（0.5 秒或 2% 才写一次库） |
+| 入口切到调度器 | 已实现 | `video_updater.py` 的主流程改为 `scheduler.run_guarded(...)`，抢不到锁如实返回"已有任务在跑"（退出码 3）；GUI 仍以子进程方式启动引擎，行为不变 |
+
+**出口条件达成**：八套测试 23 / 15 / 31 / 25 / 53 / 51 / 4 共 **202 项全过**（`tests/test_p4_tasks.py` 51 项、`tests/test_p4_engine_wiring.py` 4 项为新增）。真机：`library.db` 升到 v3，`python video_updater.py --check --item 1a2ae1b166d-10258` 跑一轮，库里留下 `run` + `item` 两条任务与 `run_created → run_started → finished`、`item_created → checking → finished` 完整事件链，无状态机违规；任务页截图与渲染探针（7 标签、任务 2 行、事件 3 行、活动 3 行）均正常。
+
+**P4 期间的四个实现决定**：
+1. **不重写 `run_all`**：只在外面套"虚拟任务"层（`recorder` 参数为 `None` 时整条链路完全静默，`W4` 用例固化这一点），内层业务逻辑一行未改。
+2. **状态机只约束、不阻断**：非法转换留痕后仍按真实结果落库。宁可留下一条 `status_violation` 供审计，也不让一次状态写错把追更搞崩。
+3. **`PREPARING` 允许直接 `COMPLETED`**：只检查/已是最新这类任务在编译期就到头了，没有下载环节，硬塞一个假的 `DOWNLOADING` 才是撒谎。
+4. **重试默认 0 次**：`settings.item_retries` 为 0 时行为与改造前完全一致；调大后才按 `retry_plan` 退避重试，等待期间可被取消打断。
+
+**本阶段修掉的三个真问题**：
+- run 任务创建后直接 `PENDING → COMPLETED`，被状态机记为违规（第一次真机跑就抓到）。已改为创建后立刻 `step(PREPARING)`，复跑干净。
+- `ffmpeg_paths()` 在 `find_binary` 返回空串时不报错，直接把空路径传下去，表现为 `probe` 抛"ffprobe failed"、看不出根因。已补 `not found or not Path(found).exists()` 双重校验。
+- `tests/test_p3_sources_rules.py` 的 E1 写死"升到 v2"，v3 一上就红。已改为跟 `db.SCHEMA_VERSION` 走（P2 的同类断言上一阶段已改）。
+
+**本阶段未做的（明确留给后续）**：
+- **任务页的重试/取消按钮**：库里 `request_cancel`/`cancel_requested` 与引擎取消边界都已就绪，但界面上还没放按钮（取消目前只能在库层或代码里触发）。
+- **`file_operation` 的 BACKUP 记录**：计划里的"记录 BACKUP → 清理"没做，因为当前替换流程是 `os.replace` 原子覆盖，不产生备份文件；是否要为此引入备份，等 P5 的 `T5.5` 一起决定。
+- **`activity_log` 全量双写**：目前只写 run 起止、状态违规、文件对账这几类，检查/发现/匹配的细粒度双写还没铺开。
+- **`naming` 模板与 `AT-006` 的 task 层幂等**：规则动作里的命名模板仍只保存不生效。
+
+### 最初计划（保留供对照）
 
 | 任务 | 内容 |
 | --- | --- |
