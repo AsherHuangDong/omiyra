@@ -265,6 +265,10 @@ def apply(root: tk.Misc) -> Metrics:
     style.configure("FooterHint.TLabel", font=small, foreground=INK_DIM,
                     background=CANVAS)
     style.configure("Meta.TLabel", font=small, foreground=INK_MID)
+    # 次强调：对话框头部那一行统计（不是标题，但要比说明亮一档）
+    style.configure("Bold.TLabel", font=(FONT_UI, SIZE_BODY, "bold"), foreground=INK)
+    # 需要用户留意但不算错误的一行提示（重复条目、同族冲突之类）
+    style.configure("Warn.TLabel", font=small, foreground=WARN)
     # 进度百分比：等宽数字，位宽固定，数字跳变时不会把进度条挤得左右晃
     style.configure("Pct.TLabel", font=(FONT_MONO, SIZE_SMALL), foreground=INK_MID)
     style.configure("Badge.TLabel", font=(FONT_UI, SIZE_SMALL, "bold"), foreground=INK_MID)

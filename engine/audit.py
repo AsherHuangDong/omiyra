@@ -19,6 +19,7 @@ from pathlib import Path
 
 import updater_core as core
 from engine import episodes
+from engine import family as family_mod
 from engine import verify as verify_mod
 
 MB = 1024 * 1024
@@ -43,7 +44,7 @@ def _iter_videos(root: Path):
                 yield Path(dirpath) / fn
 
 # 类别顺序 = 报告里出现的顺序，从"最该先修"到"只是提示"
-ORDER = ["成片失联", "季号不符", "集数不符", "有集数没成片", "集表缺集", "名字对不上",
+ORDER = ["成片失联", "季号不符", "集数不符", "有集数没成片", "集表缺集", "同族重复", "名字对不上",
          "每集太小", "每集太短", "名字读不出集数", "时长读不出",
          "多重绑定", "输出目录不一致", "成片从中途开始"]
 
@@ -53,6 +54,7 @@ TITLES = {
     "集数不符": "集数不符（记着的集数和文件名对不上）",
     "有集数没成片": "有集数没成片（记着进度却没有路径）",
     "集表缺集": "集表缺集（水位说追到了，账本里这几集没有）",
+    "同族重复": "同族重复（同一部、同一季、同一版本建了两条）",
     "名字对不上": "名字对不上（可能绑到了别的剧）",
     "每集太小": "每集太小（集数在，内容像缺段）",
     "每集太短": "每集太短（平均一集不到 45 秒，多半没并全）",
@@ -200,6 +202,19 @@ def audit(cfg: dict, probe: bool = True, label: str = "") -> dict:
                 "file": key, "detail": f"{len(names)} 条条目指向同一个成片文件",
             })
 
+    # 版本族谱：同一部、同一季、同一版本标记却建了两条（各追一半最容易出在这）
+    for conf in family_mod.conflicts(items):
+        rows = conf["members"]
+        problems.append({
+            "kind": "同族重复", "level": "warn",
+            "name": " / ".join(m["name"] for m in rows),
+            "season": conf["season"], "have": " / ".join(str(m["have"]) for m in rows),
+            "file": " / ".join(Path(m["file"]).name if m["file"] else "（无成片）" for m in rows),
+            "detail": f"「{conf['base']}」第 {conf['season']} 季"
+                      f"{('·' + conf['tag']) if conf['tag'] else ''}建了 {len(rows)} 条，"
+                      f"集数各自 {('、'.join(str(m['have']) for m in rows))}；确认是一部的就删掉多余的",
+        })
+
     # 成片库里躺着、但没有任何条目引用的文件
     # 口径是「磁盘上真实存在的视频 − 清单引用到的路径」，不能只靠 scan_library 的解析结果：
     # 它只认「剧名+起止集」这种名字，名字里没集数、或改名成别的名字的文件会被整条漏掉
@@ -226,8 +241,19 @@ def audit(cfg: dict, probe: bool = True, label: str = "") -> dict:
                           if rows and all(int(r.get("verified") or 0) for r in rows))
     ledger_missing = sum(1 for p in problems if p["kind"] == "集表缺集")
 
+    # 版本族谱的规模（同样是说明，不是问题）
+    families = family_mod.build(items)
+    multi = [f for f in families if len(f["members"]) > 1]
+    family_stats = {
+        "keys": len(families),
+        "multi": len(multi),
+        "largest": max((len(f["members"]) for f in families), default=0),
+        "largest_base": multi[0]["base"] if multi else "",
+    }
+
     return {
         "root": str(label or core.TOOL_DIR),
+        "family": family_stats,
         "ledger": {"built": ledger_built, "verified": ledger_verified,
                    "missing": ledger_missing, "items": len(items)},
         "generated": f"{datetime.now():%Y-%m-%d %H:%M:%S}",
@@ -254,6 +280,9 @@ def summary_text(res: dict) -> str:
     ledger = res.get("ledger") or {}
     if ledger.get("missing"):
         parts.append(f"账本缺集 {ledger['missing']} 条")
+    dupes = sum(1 for p in res["problems"] if p["kind"] == "同族重复")
+    if dupes:
+        parts.append(f"同族重复 {dupes} 条")
     if not hard and not soft and not res["orphans"]:
         parts.append("清单和磁盘对得上")
     return "，".join(parts)
@@ -271,6 +300,18 @@ def _ledger_line(res: dict) -> str:
             f"其余是按集数均分 / 从日志回溯的估算")
 
 
+def _family_line(res: dict) -> str:
+    fam = res.get("family") or {}
+    keys = int(fam.get("keys") or 0)
+    if not keys:
+        return ""
+    multi = int(fam.get("multi") or 0)
+    if not multi:
+        return f"版本族谱：{keys} 个基名，两条以上同基名的情况没有（每个基名只有一条）"
+    return (f"版本族谱：{keys} 个基名，其中 {multi} 个含多个版本/季"
+            f"（最多 {fam.get('largest')} 条：『{fam.get('largest_base')}』）")
+
+
 def render(res: dict) -> str:
     kinds: dict[str, list[dict]] = defaultdict(list)
     for p in res["problems"]:
@@ -284,7 +325,7 @@ def render(res: dict) -> str:
         f"- 清单条目：{res['total']} 条（启用 {res['enabled']}），其中 {res['with_file']} 条记着成片路径",
         f"- 成片库目录：`{res['library_dir']}`" if res["library_dir"] else "- 成片库目录：未设置",
         f"- 时长体检：{'已逐条读时长' if res['probed'] else '跳过（--no-probe）'}",
-        *([f"- {line}" for line in [_ledger_line(res)] if line]),
+        *([f"- {line}" for line in [_ledger_line(res), _family_line(res)] if line]),
         "",
         "## 结论",
         "",

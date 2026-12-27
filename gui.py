@@ -42,6 +42,7 @@ from engine import source_events as src_events
 from engine import audit as audit_engine
 from engine import episodes as ep_engine
 from engine import verify as verify_mod
+from engine import family as family_mod
 # 界面层：颜色/字号/间距令牌与全部 ttk 样式都收在 ui.theme 里（A 方案·渐进换皮）
 from ui import theme as ui_theme
 from ui import widgets as ui_w
@@ -1944,6 +1945,14 @@ class App:
                 conn.close()
         self.refresh_sources()
 
+    def show_family_tree(self) -> None:
+        """选中条目的版本族谱：同基名的其他版本/季各是第几季、本地到第几集。"""
+        item = self.selected_item() or {}
+        if not item:
+            messagebox.showinfo(APP_TITLE, "先在清单里选一条", parent=self.root)
+            return
+        FamilyDialog(self, item)
+
     def show_episode_ledger(self) -> None:
         """选中条目的集表：每集在成片里的位置、来源、是否逐集校验过。"""
         item = self.selected_item() or {}
@@ -2756,6 +2765,7 @@ class App:
             menu.add_command(label=str(item.get("name") or "—"), state="disabled")
             menu.add_separator()
             menu.add_command(label="看集表…", command=self.show_episode_ledger)
+            menu.add_command(label="看族谱…", command=self.show_family_tree)
             menu.add_command(label="编辑…", state="disabled" if locked else "normal",
                              command=self.edit_item)
             menu.add_command(label="在资源管理器中显示",
@@ -4282,6 +4292,107 @@ class EpisodeLedgerDialog:
                 f"已按集数估算「{self.item.get('name')}」：{n} 集，每集约 "
                 f"{core.human_duration(dur / have)}（估算，不是逐集校验）")
         self.refresh()
+
+
+class FamilyDialog:
+    """版本族谱：同一个基名下的所有版本与季（各自独立追更，但同属一部）。"""
+
+    def __init__(self, app: "App", item: dict) -> None:
+        self.app = app
+        self.item = item
+        self.win = tk.Toplevel(app.root)
+        self.win.title(f"族谱 · {item.get('name') or '—'}")
+        self.win.transient(app.root)
+
+        # 高度跟着条目数走：只有两条的小族不该撑出大半屏空白
+        rows = 1
+        fam = family_mod.family_of(list((app.cfg or {}).get("items") or []),
+                                   str(item.get("id") or ""))
+        if fam:
+            rows = len(fam["members"])
+        h = max(300, min(640, 232 + rows * 26))
+        center_window(self.win, 760, h, app.root)
+        ui_theme.style_dialog(self.win)
+
+        head = ttk.Frame(self.win, padding=(12, 10, 12, 4))
+        head.pack(fill="x")
+        self.head_var = tk.StringVar()
+        ttk.Label(head, textvariable=self.head_var, style="Bold.TLabel").pack(anchor="w")
+        self.warn_var = tk.StringVar()
+        self.warn_label = ttk.Label(head, textvariable=self.warn_var, style="Warn.TLabel")
+        self.warn_label.pack(anchor="w", pady=(3, 0))
+        ttk.Label(head, text="同一版本的不同写法算同族；版本或季不同就是各自独立的一条，"
+                            "集数各算各的。",
+                  style="Hint.TLabel").pack(anchor="w", pady=(3, 0))
+
+        footer = ttk.Frame(self.win, padding=(12, 10))
+        footer.pack(side="bottom", fill="x")
+        ttk.Button(footer, text="刷新", command=self.refresh).pack(side="left")
+        ttk.Button(footer, text="关闭", command=self.win.destroy).pack(side="right")
+
+        frame = ttk.Frame(self.win, padding=(12, 0))
+        frame.pack(fill="both", expand=True)
+        columns = ("mark", "name", "season", "tag", "have", "file", "enabled")
+        self.tree = ttk.Treeview(frame, columns=columns, show="headings",
+                                 height=max(3, rows))
+        for key, (text, width, anchor) in {
+            "mark": ("", 30, "center"),
+            "name": ("剧名", 210, "w"),
+            "season": ("季", 64, "center"),
+            "tag": ("版本标记", 74, "center"),
+            "have": ("本地集数", 70, "center"),
+            "file": ("成片", 190, "w"),
+            "enabled": ("启用", 40, "center"),
+        }.items():
+            self.tree.heading(key, text=text)
+            self.tree.column(key, width=width, anchor=anchor, stretch=(key in ("name", "file")))
+        bar = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=bar.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        bar.pack(side="right", fill="y")
+        self.tree.tag_configure("me", background=ui_theme.BRAND_SOFT)
+        self.tree.tag_configure("off", foreground=ui_theme.INK_DIM)
+        self.empty = ui_w.empty_state(
+            frame, "这一条还没进任何族", "名字里既没有同基名的其他版本，也没有其他季",
+            icon=32, bg=ui_theme.SURFACE)
+
+        self.refresh()
+
+    def refresh(self) -> None:
+        self.items = list((self.app.cfg or {}).get("items") or [])
+        fam = family_mod.family_of(self.items, str(self.item.get("id") or ""))
+        self.tree.delete(*self.tree.get_children())
+        if not fam:
+            self.empty.place(relx=0.5, rely=0.45, anchor="center")
+            self.head_var.set("没有族谱信息")
+            return
+        self.empty.place_forget()
+        me = str(self.item.get("id") or "")
+        for m in fam["members"]:
+            tags: list[str] = []
+            if m["id"] == me:
+                tags.append("me")
+            if not m["enabled"]:
+                tags.append("off")
+            self.tree.insert("", "end", values=(
+                "◀ 这条" if m["id"] == me else "",
+                m["name"],
+                f"第 {m['season']} 季",
+                m["tag"] or "—",
+                m["have"] or "—",
+                Path(m["file"]).name if m["file"] else "（还没有成片）",
+                "是" if m["enabled"] else "否",
+            ), tags=tuple(tags))
+        seasons = "、".join(f"第 {s} 季" for s in fam["seasons"])
+        tags_txt = "、".join(fam["tags"]) if fam["tags"] else "无（同名不同季）"
+        self.head_var.set(f"「{fam['base']}」同族 {len(fam['members'])} 条　·　"
+                          f"季：{seasons}　·　版本：{tags_txt}")
+        dupes = fam["dupes"]
+        if dupes:
+            n = sum(len(g["members"]) - 1 for g in dupes)
+            self.warn_var.set(f"注意：有 {n} 条和别的条目同季又同版本，可能是重复条目，值得核对")
+        else:
+            self.warn_var.set("")
 
 
 class SourceHistoryDialog:

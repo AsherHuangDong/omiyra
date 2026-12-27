@@ -1201,7 +1201,8 @@ def find_same_item(cfg: dict, name: str, season: int = 0,
     for item in cfg.get("items") or []:
         if exclude_id and item.get("id") == exclude_id:
             continue
-        item_season = int(item.get("season") or 1)
+        # 条目没写 season（老数据 / 手工加的）时按名字里的「第2季」算，别一律当第 1 季
+        item_season = int(item.get("season") or 0) or season_from_name(item.get("name") or "") or 1
         if item_season != want_season:
             continue
         other = item.get("name") or ""
@@ -1231,10 +1232,12 @@ def find_similar_item(cfg: dict, name: str, season: int = 0,
     不再拿字面相似度把它抬回 0.76。
     """
     want_season = int(season or 0) or season_from_name(name or "") or 1
+    want_base, _ = split_title_tag(name or "")
+    want_key = normalize_title(strip_season(want_base) or want_base or "")
     best: Optional[dict] = None
     best_score = 0.0
     for item in cfg.get("items") or []:
-        item_season = int(item.get("season") or 1)
+        item_season = int(item.get("season") or 0) or season_from_name(item.get("name") or "") or 1
         if item_season != want_season:
             continue
         other = item.get("name") or ""
@@ -1244,7 +1247,12 @@ def find_similar_item(cfg: dict, name: str, season: int = 0,
         if score <= 0.35:            # 另一版 / 另一季，别当相近提示
             continue
         score = max(score, name_similarity(name or "", other))
-        if best_score < score < ceil:
+        # 不是一个基名的两条（例如「母姐攻略完整版」与「韵母攻略黄果版」字面像 0.57）
+        # 只是巧合，不该提示；真写错字的同剧名字字面相似度通常更高。
+        other_base, _ = split_title_tag(other)
+        other_key = normalize_title(strip_season(other_base) or other_base or "")
+        floor_here = max(floor, 0.75) if (want_key and other_key and want_key != other_key) else floor
+        if best_score < score < ceil and score >= floor_here:
             best, best_score = item, score
     if best is not None and best_score >= floor:
         return best, best_score
@@ -4621,11 +4629,16 @@ def normalize_title(text: str) -> str:
     return text.lower()
 
 
+# 「XX版」里这些是画质/剪辑修饰，不算另一版：`剧名完整版` 与 `剧名` 是同一版
+_EDITION_IGNORE = ("完整", "未删减", "导演剪辑", "高清", "超清", "蓝光", "国语", "中字", "原声")
+
+
 def split_title_tag(text: str) -> tuple[str, str]:
     """把同一部剧的不同写法拆成 (基名, 版本标记)。
 
-    认三种可判定的写法：末尾括号「剧名（aa）」、末尾「51版」、末尾分隔符+短代号「剧名-aa」。
-    「上篇 / 下篇 / 番外 / 特别篇」这类是另一部作品，不当版本标记处理。
+    认四种可判定的写法：末尾括号「剧名（aa）」、末尾「51版 / 2048版 / 黄果版」、
+    末尾分隔符+短代号「剧名-aa」。「上篇 / 下篇 / 番外 / 特别篇」这类是另一部作品，
+    不当版本标记处理；`完整版 / 未删减版` 这类画质剪辑修饰也不当另一版（归回族里）。
     """
     text = (text or "").strip()
     text = strip_season(text).strip()
@@ -4634,12 +4647,25 @@ def split_title_tag(text: str) -> tuple[str, str]:
         tag = m.group(1).strip()
         base = text[:m.start()].strip(" -_·：:")
         if base and not re.search(r"上|下|中|番外|特别|特辑|篇|剧场|合集", tag):
+            if any(w in tag for w in _EDITION_IGNORE):
+                return base, ""          # 「（完整版）」只是修饰，归回族里
             return base, tag
     m = re.search(r"([0-9一二三四五六七八九十]{1,4}版)\s*$", text)
     if m:
         base = text[:m.start()].strip(" -_·：:")
         if base:
             return base, m.group(1)
+    # 文字版名（黄果版 / 无码版 / 重制版）：只认末尾 1–2 个字 + 「版」。
+    # 限定 1–2 字是因为「韵母攻略黄果版」这种长名字里，往左多取一个字就会把剧名吃掉。
+    m = re.search(r"([\u4e00-\u9fffA-Za-z]{1,2})版\s*$", text)
+    if m:
+        tag = m.group(1)
+        base = text[:m.start()].strip(" -_·：:")
+        if (base and len(base) >= 2
+                and not re.search(r"上|下|中|番外|特别|特辑|篇|剧场|合集", tag)):
+            if any(w in m.group(0) for w in _EDITION_IGNORE):
+                return base, ""          # 「完整版 / 未删减版」只是修饰，归回族里
+            return base, m.group(0)
     m = re.search(r"[-_·]\s*([0-9A-Za-z]{1,4})\s*$", text)
     if m:
         base = text[:m.start()].strip(" -_·：:")
@@ -4751,6 +4777,10 @@ def match_queries(name: str) -> list[str]:
     shorter = re.sub(r"[\d一二三四五六七八九十]+版$", "", base).strip(" -_·：:")
     if shorter and shorter != base and len(shorter) >= 3 and shorter not in out:
         out.append(shorter)
+    # 文字版名（黄果版 / 无码版）：站内标题常写成「剧名（黄果版）」，用基名搜才搜得到
+    base2, tag2 = split_title_tag(base)
+    if tag2 and base2 != base and len(base2) >= 3 and base2 not in out:
+        out.append(base2)
     # 站内搜索对带冒号的全名常常一条都不返回（搜「神王：淫座」0 条，搜「神王」就有），
     # 所以把「主标题：副标题」拆开再各搜一次
     for part in re.split(r"[：:·|｜]", base):

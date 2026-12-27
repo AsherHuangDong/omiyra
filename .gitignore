@@ -41,3 +41,6 @@ library.db-shm
 # 开发副本与设计原型（含本机真实清单 / 未发布的稿子）
 watchlist.dev*
 ui-design-runs/
+
+# 库体检报告是本地数据（里面有真实剧名与磁盘路径），不进公开仓库
+tools/library-audit-*.md
