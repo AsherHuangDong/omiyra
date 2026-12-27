@@ -209,6 +209,8 @@ class App:
         self._tail_log(first=True)
         self.poll()
         root.protocol("WM_DELETE_WINDOW", self.on_close)
+        # P4：等窗口先画出来再对账，避免启动瞬间把主线程卡在数据库上
+        root.after(500, self.reconcile_fileops)
 
         if not self.cfg["items"]:
             root.after(400, self.first_run)
@@ -295,12 +297,14 @@ class App:
         self.tab_library = ttk.Frame(self.nb, padding=(0, 8))
         self.tab_source = ttk.Frame(self.nb, padding=(0, 8))
         self.tab_rule = ttk.Frame(self.nb, padding=(0, 8))
+        self.tab_task = ttk.Frame(self.nb, padding=(0, 8))
         self.nb.add(self.tab_list, text="追更清单")
         self.nb.add(self.tab_monitor, text="运行监控")
         self.nb.add(self.tab_history, text="运行历史")
         self.nb.add(self.tab_library, text="媒体库")
         self.nb.add(self.tab_source, text="来源")
         self.nb.add(self.tab_rule, text="规则")
+        self.nb.add(self.tab_task, text="任务")
 
         self._build_list_tab()
         self._build_monitor_tab()
@@ -308,10 +312,12 @@ class App:
         self._build_library_tab()
         self._build_source_tab()
         self._build_rule_tab()
+        self._build_task_tab()
         self._sync_buttons(False)
         tabs = {"list": self.tab_list, "monitor": self.tab_monitor,
                 "history": self.tab_history, "library": self.tab_library,
-                "source": self.tab_source, "rule": self.tab_rule}
+                "source": self.tab_source, "rule": self.tab_rule,
+                "task": self.tab_task}
         self.nb.select(tabs.get(self.initial_tab, self.tab_monitor))
         self.nb.bind("<<NotebookTabChanged>>", self._on_tab_changed)
         self.root.after(1200, self._startup_reconcile)
@@ -548,6 +554,241 @@ class App:
             elif sel == str(self.tab_rule) and not self._rule_loaded_once:
                 self._rule_loaded_once = True
                 self.refresh_rules()
+            elif sel == str(self.tab_task) and not self._task_loaded_once:
+                self._task_loaded_once = True
+                self.refresh_tasks()
+                self.refresh_activity()
+
+    # ---------------------------------------------------------------- 任务页（P4）
+    def _build_task_tab(self) -> None:
+        """任务页：一轮追更 = 一个 run 任务，每部剧 = 它的子任务。
+
+        只读索引库（`task` / `task_event` / `activity_log`），不改任何文件。
+        """
+        page = self.tab_task
+        self._task_loaded_once = False
+        self._task_rows: dict[str, dict] = {}
+        self._task_conn_obj = None
+        self._task_sel = ""
+
+        bar = ttk.Frame(page)
+        bar.pack(fill="x")
+        ttk.Button(bar, text="刷新", command=self.refresh_tasks).pack(side="left")
+        ttk.Button(bar, text="需要人工处理的文件",
+                   command=self.show_recovery).pack(side="left", padx=(6, 0))
+        ttk.Button(bar, text="刷新活动日志",
+                   command=self.refresh_activity).pack(side="left", padx=(6, 0))
+        self.task_hint_var = tk.StringVar(
+            value="每轮运行、每条剧的状态与阶段都记在这里；任务只描述过程，不替代磁盘上的文件。")
+        ttk.Label(bar, textvariable=self.task_hint_var, style="Hint.TLabel").pack(
+            side="left", padx=(10, 0))
+
+        frame = ttk.Frame(page)
+        frame.pack(fill="both", expand=True, pady=(8, 0))
+        columns = ("status", "type", "title", "progress", "started", "note")
+        self.task_tree = ttk.Treeview(frame, columns=columns, show="headings",
+                                      selectmode="browse", height=8)
+        for key, (text, width, anchor) in {
+            "status": ("状态", 84, "center"),
+            "type": ("范围", 58, "center"),
+            "title": ("剧名 / 一轮", 250, "w"),
+            "progress": ("进度", 60, "center"),
+            "started": ("开始", 132, "center"),
+            "note": ("说明", 330, "w"),
+        }.items():
+            self.task_tree.heading(key, text=text)
+            self.task_tree.column(key, width=width, anchor=anchor,
+                                  stretch=(key in ("title", "note")))
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=self.task_tree.yview)
+        self.task_tree.configure(yscrollcommand=scroll.set)
+        self.task_tree.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        self.task_tree.tag_configure("failed", foreground="#b91c1c")
+        self.task_tree.tag_configure("attention", foreground="#b45309")
+        self.task_tree.tag_configure("done", foreground="#15803d")
+        self.task_tree.bind("<<TreeviewSelect>>", lambda e: self._show_task_detail())
+
+        self.task_nb = ttk.Notebook(page)
+        self.task_nb.pack(fill="both", expand=True, pady=(8, 0))
+
+        ev_page = ttk.Frame(self.task_nb, padding=(0, 4))
+        self.task_nb.add(ev_page, text="阶段事件")
+        ev_frame = ttk.Frame(ev_page)
+        ev_frame.pack(fill="both", expand=True)
+        self.ev_tree = ttk.Treeview(ev_frame, columns=("seq", "time", "type", "message"),
+                                    show="headings", selectmode="browse", height=6)
+        for key, (text, width, anchor) in {
+            "seq": ("#", 40, "center"),
+            "time": ("时间", 132, "center"),
+            "type": ("阶段", 120, "w"),
+            "message": ("说明", 640, "w"),
+        }.items():
+            self.ev_tree.heading(key, text=text)
+            self.ev_tree.column(key, width=width, anchor=anchor,
+                                stretch=(key == "message"))
+        ev_scroll = ttk.Scrollbar(ev_frame, orient="vertical", command=self.ev_tree.yview)
+        self.ev_tree.configure(yscrollcommand=ev_scroll.set)
+        self.ev_tree.pack(side="left", fill="both", expand=True)
+        ev_scroll.pack(side="right", fill="y")
+
+        act_page = ttk.Frame(self.task_nb, padding=(0, 4))
+        self.task_nb.add(act_page, text="活动日志")
+        act_frame = ttk.Frame(act_page)
+        act_frame.pack(fill="both", expand=True)
+        self.act_tree = ttk.Treeview(act_frame, columns=("time", "level", "type", "message"),
+                                     show="headings", selectmode="browse", height=6)
+        for key, (text, width, anchor) in {
+            "time": ("时间", 132, "center"),
+            "level": ("级别", 56, "center"),
+            "type": ("类型", 150, "w"),
+            "message": ("内容", 600, "w"),
+        }.items():
+            self.act_tree.heading(key, text=text)
+            self.act_tree.column(key, width=width, anchor=anchor,
+                                 stretch=(key == "message"))
+        act_scroll = ttk.Scrollbar(act_frame, orient="vertical", command=self.act_tree.yview)
+        self.act_tree.configure(yscrollcommand=act_scroll.set)
+        self.act_tree.pack(side="left", fill="both", expand=True)
+        act_scroll.pack(side="right", fill="y")
+        self.act_tree.tag_configure("warn", foreground="#b45309")
+        self.act_tree.tag_configure("error", foreground="#b91c1c")
+        self.root.after(3000, self._tasks_tick)
+
+    def _tasks_tick(self) -> None:
+        """任务页可见时自己刷新：任务在子进程里跑，界面只读库。"""
+        try:
+            if str(self.nb.select()) == str(self.tab_task):
+                self.refresh_tasks()
+                with contextlib.suppress(Exception):
+                    if self.task_nb.index("current") == 1:
+                        self.refresh_activity()
+        except Exception:  # noqa: BLE001
+            pass
+        with contextlib.suppress(Exception):
+            self.root.after(2500, self._tasks_tick)
+
+    def _task_conn(self):
+        if self._task_conn_obj is None:
+            self._task_conn_obj = db_lib.open_db()
+        return self._task_conn_obj
+
+    def refresh_tasks(self) -> None:
+        """从库里读最近的任务，按时间倒序铺到列表里。"""
+        try:
+            from domain import task as dom_task
+            label = dom_task.label
+        except Exception:  # noqa: BLE001
+            label = lambda s: str(s or "")  # noqa: E731
+        try:
+            rows = db_lib.list_tasks(self._task_conn(), limit=200)
+        except Exception as exc:  # noqa: BLE001
+            self.task_hint_var.set(f"读任务库失败：{type(exc).__name__}: {exc}")
+            return
+
+        self.task_tree.delete(*self.task_tree.get_children())
+        self._task_rows.clear()
+        for row in rows:
+            tid = row["id"]
+            self._task_rows[tid] = row
+            status = str(row.get("status") or "")
+            try:
+                pct = f"{round(float(row.get('progress') or 0) * 100)}%"
+            except (TypeError, ValueError):
+                pct = "-"
+            tag = ""
+            if status in ("FAILED", "NEEDS_RECOVERY"):
+                tag = "failed"
+            elif status in ("NEEDS_ATTENTION", "RETRY_WAIT"):
+                tag = "attention"
+            elif status == "COMPLETED":
+                tag = "done"
+            self.task_tree.insert("", "end", iid=tid, values=(
+                label(status),
+                "一轮" if row.get("task_type") == "run" else "条目",
+                row.get("title") or "",
+                pct,
+                str(row.get("started_at") or "")[11:19] or str(row.get("created_at") or "")[11:19],
+                row.get("status_note") or "",
+            ), tags=(tag,) if tag else ())
+
+        counts = {}
+        for row in rows:
+            counts[str(row.get("status"))] = counts.get(str(row.get("status")), 0) + 1
+        if rows:
+            bits = "，".join(f"{label(k)} {v}" for k, v in sorted(counts.items()))
+            self.task_hint_var.set(f"最近 {len(rows)} 条任务：{bits}")
+        else:
+            self.task_hint_var.set("还没有任务记录：跑一次追更（或只检查）就会出现。")
+        if self._task_sel and self._task_sel in self._task_rows:
+            with contextlib.suppress(Exception):
+                self.task_tree.selection_set(self._task_sel)
+        elif self.task_tree.get_children():
+            # 没有历史选择就默认选最新一条：不然「阶段事件」一直是空的，看不到任何东西
+            first = self.task_tree.get_children()[0]
+            self.task_tree.selection_set(first)
+            self._task_sel = str(first)
+        self._show_task_detail()
+
+    def _show_task_detail(self) -> None:
+        """把选中任务的阶段事件铺出来。"""
+        sel = self.task_tree.selection()
+        self.ev_tree.delete(*self.ev_tree.get_children())
+        if not sel:
+            return
+        tid = str(sel[0])
+        self._task_sel = tid
+        try:
+            events = db_lib.list_task_events(self._task_conn(), tid, limit=200)
+        except Exception as exc:  # noqa: BLE001
+            self.task_hint_var.set(f"读任务事件失败：{type(exc).__name__}: {exc}")
+            return
+        for ev in events:
+            self.ev_tree.insert("", "end", values=(
+                ev.get("seq"),
+                str(ev.get("created_at") or "")[11:19],
+                ev.get("event_type") or "",
+                ev.get("message") or "",
+            ))
+
+    def refresh_activity(self) -> None:
+        self.act_tree.delete(*self.act_tree.get_children())
+        try:
+            rows = db_lib.list_activity(self._task_conn(), limit=200)
+        except Exception as exc:  # noqa: BLE001
+            self.task_hint_var.set(f"读活动日志失败：{type(exc).__name__}: {exc}")
+            return
+        for row in rows:
+            level = str(row.get("level") or "")
+            self.act_tree.insert("", "end", values=(
+                str(row.get("created_at") or "")[11:19],
+                level,
+                row.get("event_type") or "",
+                row.get("message") or "",
+            ), tags=(level,) if level in ("warn", "error") else ())
+
+    def show_recovery(self) -> None:
+        """上次没走完的文件替换：只报账，不动文件。"""
+        try:
+            from engine import fileops as fileops_mod
+            pending = fileops_mod.pending_recovery()
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror(APP_TITLE, f"读取文件操作记录失败：{exc}", parent=self.root)
+            return
+        if not pending:
+            messagebox.showinfo(APP_TITLE, "没有需要人工确认的文件操作。", parent=self.root)
+            return
+        lines = []
+        for op in pending[:8]:
+            name = Path(str(op.get("target_path") or "")).name or "（无目标路径）"
+            lines.append(f"· {name}：{op.get('error_message') or ''}")
+        more = len(pending) - len(lines)
+        if more > 0:
+            lines.append(f"……另有 {more} 条")
+        messagebox.showwarning(
+            APP_TITLE,
+            f"共 {len(pending)} 条文件替换没能确认结果。程序不会替你动这些文件：\n\n"
+            + "\n".join(lines),
+            parent=self.root)
 
     # ---------------------------------------------------------------- 来源页（P3）
     def _build_source_tab(self) -> None:
@@ -1924,6 +2165,49 @@ class App:
                 "（匹配只在柚子短剧里按剧名搜索，不会改动任何视频文件）"):
             self.scan_library()
 
+    # ------------------------------------------------------------------ P4 对账
+    def reconcile_fileops(self) -> None:
+        """启动时把上次没走完的文件替换判一遍。（只判断，不动任何文件）"""
+        try:
+            from engine import fileops as fileops_mod
+        except Exception:  # noqa: BLE001
+            return
+        try:
+            got = fileops_mod.reconcile()
+        except Exception as exc:  # noqa: BLE001
+            self._ui_log(f"启动对账跳过（{type(exc).__name__}: {exc}）")
+            return
+        if not got["scanned"]:
+            return
+        self._ui_log(f"启动对账：检查了 {got['scanned']} 条未收尾的文件操作，"
+                     f"{len(got['resolved_by_disk'])} 条按磁盘状态判定为已完成，"
+                     f"{len(got['recovered'])} 条需要人工确认。")
+        if not got["recovered"]:
+            return
+        lines = []
+        for op in got["recovered"][:5]:
+            name = Path(str(op.get("target_path") or "")).name or "（无目标路径）"
+            lines.append(f"· {name}：{op.get('reason') or ''}")
+        more = len(got["recovered"]) - len(lines)
+        if more > 0:
+            lines.append(f"……另有 {more} 条")
+        messagebox.showwarning(
+            APP_TITLE,
+            "上次有文件替换没能确认结果，程序不会替你动这些文件，请自己核对：\n\n"
+            + "\n".join(lines)
+            + "\n\n详情见活动日志（任务页）。",
+            parent=self.root)
+
+    def _ui_log(self, text: str) -> None:
+        """往界面下方的运行日志里追一行（不影响正在跑的进程日志）。"""
+        try:
+            self.log_text.configure(state="normal")
+            self.log_text.insert("end", f"[{datetime.now():%H:%M:%S}] {text}\n")
+            self.log_text.see("end")
+            self.log_text.configure(state="disabled")
+        except Exception:  # noqa: BLE001
+            pass
+
     def on_close(self) -> None:
         if core.running_pid():
             if not messagebox.askyesno(
@@ -2816,7 +3100,8 @@ def main() -> None:
 
     parser = argparse.ArgumentParser(description="视频追更管家 · 客户端")
     parser.add_argument("--tab", default="monitor",
-                        choices=("list", "monitor", "history", "library", "source", "rule"),
+                        choices=("list", "monitor", "history", "library", "source",
+                                 "rule", "task"),
                         help="打开时显示哪个标签页，默认运行监控")
     parser.add_argument("--diag", action="store_true",
                         help="只打印任务栏身份和路径就退出，用于排查图标/分组问题")

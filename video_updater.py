@@ -126,13 +126,17 @@ def main(argv=None) -> int:
         return 1
 
     try:
-        with core.RunLock(core.TOOL_DIR / ".running.lock"):
-            state = core.load_state()
-            core.run_all(cfg, state, log, dry_run=args.check, only_id=args.item)
+        # P4：走调度器闸门——进程内互斥 + 跨进程 RunLock，并在库里留下任务记录
+        from engine import scheduler as sched
+        got = sched.run_guarded(cfg, core.load_state(), log,
+                               dry_run=args.check, only_id=args.item)
+        if not got.get("started"):
+            log(got.get("reason") or "已有任务在跑，本次退出")
+            return 3
+        if got.get("error"):
+            log(f"运行失败：{got['error']}")
+            return 1
         return 0
-    except RuntimeError as exc:
-        log(str(exc))
-        return 3
     except Exception as exc:  # noqa: BLE001
         log(f"运行失败：{exc}")
         log(traceback.format_exc())

@@ -309,7 +309,9 @@ def test_schema_upgrade() -> None:
     raw.close()
 
     c = db.open_db(DBP_OLD)
-    check("E1 旧库自动升到 v2", db.schema_version(c) == 2, str(db.schema_version(c)))
+    # 跟着 db.SCHEMA_VERSION 走：加迁移时不用逐个改测试
+    check(f"E1 旧库自动升到 v{db.SCHEMA_VERSION}",
+          db.schema_version(c) == db.SCHEMA_VERSION, str(db.schema_version(c)))
     check("E2 升级不丢数据", c.execute("SELECT title FROM asset WHERE id='a1'").fetchone()[0] == "旧资产")
     counts = db.table_counts(c)
     check("E3 新表就位（source / discovered_item 都是 0 行）",

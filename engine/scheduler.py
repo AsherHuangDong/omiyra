@@ -1,0 +1,147 @@
+# -*- coding: utf-8 -*-
+"""调度与重试（P4）。
+
+现状必须说清楚：**每日 09:00 的追更是 Windows 计划任务在跑**（`视频追更管家`），
+不在本进程里。所以这里不做"第二个定时器去抢着跑"，只提供三样东西：
+
+1. `SourceGate`：同一来源/同一条目不许并发（进程内）；
+2. `retry_plan`：失败重试的退避与上限（默认 3 次），给执行器统一口径；
+3. `run_guarded`：手动/进程内触发一次运行时的互斥闸门——先抢进程锁，再抢跨进程 RunLock，
+   拿不到就如实返回"已有任务在跑"，绝不并行开工。
+
+`due()` 只用于界面上的"该不该提示可以再跑一轮"，不负责自己去跑。
+"""
+from __future__ import annotations
+
+import threading
+import time
+from typing import Callable, Optional
+
+DEFAULT_MAX_RETRIES = 3
+DEFAULT_INTERVAL_MINUTES = 0          # 0 = 不做进程内自动定时（由计划任务负责）
+BASE_DELAY_SECONDS = 30
+MAX_DELAY_SECONDS = 600
+
+
+def retry_plan(attempts: int, max_retries: int = DEFAULT_MAX_RETRIES) -> dict:
+    """第 attempts 次失败之后该怎么办。attempts 从 1 开始计数。"""
+    attempts = max(0, int(attempts or 0))
+    max_retries = max(0, int(max_retries if max_retries is not None else DEFAULT_MAX_RETRIES))
+    should = attempts < max_retries
+    delay = 0
+    if should:
+        delay = min(MAX_DELAY_SECONDS, BASE_DELAY_SECONDS * (2 ** max(0, attempts - 1)))
+        delay = max(BASE_DELAY_SECONDS, delay)
+    return {"should_retry": should, "next_attempt": attempts + 1,
+            "delay_seconds": delay, "attempts": attempts, "max_retries": max_retries}
+
+
+def due(interval_minutes: int, last_ts: Optional[float], now: Optional[float] = None) -> bool:
+    """按间隔判断"该不该再跑一轮"。interval<=0 表示不自动跑。"""
+    if int(interval_minutes or 0) <= 0:
+        return False
+    if not last_ts:
+        return True
+    now = time.time() if now is None else float(now)
+    return (now - float(last_ts)) >= int(interval_minutes) * 60
+
+
+class SourceGate:
+    """同一来源不许并发。多来源可以并行（互不影响）。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._busy: set[str] = set()
+
+    def acquire(self, name: str) -> bool:
+        key = str(name or "")
+        with self._lock:
+            if key in self._busy:
+                return False
+            self._busy.add(key)
+            return True
+
+    def release(self, name: str) -> None:
+        with self._lock:
+            self._busy.discard(str(name or ""))
+
+    def busy(self) -> list[str]:
+        with self._lock:
+            return sorted(self._busy)
+
+
+class RunGate:
+    """一次运行的互斥闸门：进程内锁 + 跨进程 RunLock（复用引擎已有的那把 `.running.lock`）。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._held = False
+        self._runlock = None
+
+    def acquire(self) -> bool:
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            import updater_core as core          # 延迟导入：避免 engine ←→ core 循环
+            lock = core.RunLock(core.LOCK_FILE)
+            lock.__enter__()                     # 已有实例在跑会抛 RuntimeError
+            self._runlock = lock
+            self._held = True
+            return True
+        except Exception:  # noqa: BLE001 —— 已有任务在跑（RuntimeError）或锁文件写不了
+            self._runlock = None
+            try:
+                self._lock.release()
+            except RuntimeError:
+                pass
+            return False
+
+    def release(self) -> None:
+        if self._runlock is not None:
+            try:
+                self._runlock.__exit__(None, None, None)
+            except Exception:  # noqa: BLE001
+                pass
+            self._runlock = None
+        if self._held:
+            self._held = False
+        try:
+            self._lock.release()
+        except RuntimeError:
+            pass
+
+
+_RUN_GATE = RunGate()
+
+
+def run_guarded(cfg: dict, state: dict, log: Callable, progress: Optional[Callable] = None,
+                dry_run: bool = False, only_id: str = "",
+                recorder=None) -> dict:
+    """抢到闸门才跑一轮。抢不到就如实回答，不排队、不重试、不并行。"""
+    if not _RUN_GATE.acquire():
+        return {"started": False, "reason": "已有任务在跑，等它结束再试"}
+    rec = None
+    own_recorder = False
+    try:
+        import updater_core as core
+        from engine import tasks as tasks_mod
+
+        rec = recorder
+        if rec is None and tasks_mod.active() is None:
+            rec = tasks_mod.TaskRecorder(sink=log)
+            own_recorder = True
+        with tasks_mod.session(rec if rec is not None else tasks_mod.active()):
+            results = core.run_all(cfg, state, log, progress=progress,
+                                   dry_run=dry_run, only_id=only_id,
+                                   recorder=rec)
+        return {"started": True, "results": results}
+    except Exception as exc:  # noqa: BLE001
+        return {"started": True, "error": str(exc)}
+    finally:
+        # 自己开的连接自己关；外面传进来的录制器由调用方负责关闭
+        if own_recorder and rec is not None:
+            try:
+                rec.close()
+            except Exception:  # noqa: BLE001
+                pass
+        _RUN_GATE.release()

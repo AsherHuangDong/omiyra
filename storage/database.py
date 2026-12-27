@@ -4,10 +4,16 @@
 定位很清楚：**数据库只是索引，磁盘才是真相**。库里存的是"有哪些文件、它们属于哪部剧、
 上次看到时是什么样"，一旦和磁盘不一致，以磁盘扫描结果为准，不回写磁盘。
 
-当前只建三张表（见 docs/06 §2，P2 范围）：
-- asset        一部剧 / 一个媒体资产
-- file_record  磁盘上的一个视频文件
-- app_setting  键值设置
+表（见 docs/06 §2）：
+- asset        一部剧 / 一个媒体资产            （P2）
+- file_record  磁盘上的一个视频文件              （P2）
+- app_setting  键值设置                          （P2）
+- source       内容来源                          （P3）
+- discovered_item 来源发现的内容条目             （P3）
+- task         一次具体执行（P4，虚拟任务：一轮运行 = 一个 run 任务 + 每部一个子任务）
+- task_event   任务状态变化的时间线              （P4）
+- file_operation 文件操作记录，用于崩溃后对账     （P4）
+- activity_log 活动日志（与文本日志双写）        （P4）
 
 约定：
 - 所有写操作走短事务，`busy_timeout` 保证 GUI 与引擎两个进程同时写时不至于立刻抛 locked；
@@ -16,6 +22,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import time
@@ -25,7 +32,7 @@ from typing import Iterable, Optional
 DB_NAME = "library.db"
 DB_PATH = Path(__file__).resolve().parent.parent / DB_NAME
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 # 一次事务里最多等 5 秒锁，超时抛 sqlite3.OperationalError（调用方决定是否重试）
 BUSY_TIMEOUT_MS = 5000
@@ -119,7 +126,85 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_discovered_source_item
 CREATE INDEX IF NOT EXISTS idx_discovered_title ON discovered_item(title);
 """
 
-MIGRATIONS: tuple[tuple[int, str], ...] = ((1, _MIGRATION_1), (2, _MIGRATION_2))
+_MIGRATION_3 = """
+CREATE TABLE IF NOT EXISTS task (
+    id                  TEXT PRIMARY KEY,
+    task_type           TEXT NOT NULL,
+    parent_id           TEXT REFERENCES task(id) ON DELETE CASCADE,
+    item_id             TEXT,
+    asset_id            TEXT,
+    source_id           TEXT,
+    discovered_item_id  TEXT,
+    title               TEXT NOT NULL,
+    status              TEXT NOT NULL,
+    status_note         TEXT,
+    target_path         TEXT,
+    temp_path           TEXT,
+    progress            REAL NOT NULL DEFAULT 0,
+    downloaded_bytes    INTEGER NOT NULL DEFAULT 0,
+    total_bytes         INTEGER,
+    retry_count         INTEGER NOT NULL DEFAULT 0,
+    max_retries         INTEGER NOT NULL DEFAULT 3,
+    cancel_requested    INTEGER NOT NULL DEFAULT 0,
+    error_code          TEXT,
+    error_message       TEXT,
+    created_at          TEXT NOT NULL,
+    started_at          TEXT,
+    completed_at        TEXT,
+    updated_at          TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_task_status ON task(status);
+CREATE INDEX IF NOT EXISTS idx_task_parent ON task(parent_id);
+CREATE INDEX IF NOT EXISTS idx_task_item ON task(item_id);
+CREATE INDEX IF NOT EXISTS idx_task_created ON task(created_at);
+
+CREATE TABLE IF NOT EXISTS task_event (
+    id           TEXT PRIMARY KEY,
+    task_id      TEXT NOT NULL REFERENCES task(id) ON DELETE CASCADE,
+    seq          INTEGER NOT NULL,
+    event_type   TEXT NOT NULL,
+    old_status   TEXT,
+    new_status   TEXT,
+    message      TEXT,
+    details_json TEXT,
+    created_at   TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_task_event_seq ON task_event(task_id, seq);
+
+CREATE TABLE IF NOT EXISTS file_operation (
+    id             TEXT PRIMARY KEY,
+    task_id        TEXT,
+    operation_type TEXT NOT NULL,
+    source_path    TEXT,
+    target_path    TEXT,
+    temp_path      TEXT,
+    status         TEXT NOT NULL,
+    checksum       TEXT,
+    expected_bytes INTEGER,
+    error_message  TEXT,
+    created_at     TEXT NOT NULL,
+    updated_at     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_fileop_status ON file_operation(status);
+CREATE INDEX IF NOT EXISTS idx_fileop_target ON file_operation(target_path);
+CREATE INDEX IF NOT EXISTS idx_fileop_created ON file_operation(created_at);
+
+CREATE TABLE IF NOT EXISTS activity_log (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    level        TEXT NOT NULL,
+    event_type   TEXT NOT NULL,
+    object_type  TEXT,
+    object_id    TEXT,
+    message      TEXT NOT NULL,
+    details_json TEXT,
+    created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_activity_created ON activity_log(created_at);
+CREATE INDEX IF NOT EXISTS idx_activity_object ON activity_log(object_type, object_id);
+"""
+
+MIGRATIONS: tuple[tuple[int, str], ...] = ((1, _MIGRATION_1), (2, _MIGRATION_2),
+                                          (3, _MIGRATION_3))
 
 _ASSET_SQL = """
     INSERT INTO asset(id, title, season, media_type, kind, have_upto, enabled,
@@ -155,11 +240,16 @@ def now_text() -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S")
 
 
-def connect(path: Optional[Path] = None) -> sqlite3.Connection:
-    """打开（必要时创建）索引库。调用方负责 close()。"""
+def connect(path: Optional[Path] = None, same_thread_only: bool = True) -> sqlite3.Connection:
+    """打开（必要时创建）索引库。调用方负责 close()。
+
+    `same_thread_only=False` 只给 `engine/tasks.py` 这类自己带锁的记录器用——
+    它们会在多个工作线程里写同一条记录，靠自己的 RLock 串行化，连接必须允许跨线程。
+    """
     target = Path(path or DB_PATH)
     target.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(target), timeout=BUSY_TIMEOUT_MS / 1000.0)
+    conn = sqlite3.connect(str(target), timeout=BUSY_TIMEOUT_MS / 1000.0,
+                           check_same_thread=same_thread_only)
     conn.row_factory = sqlite3.Row
     conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
     conn.execute("PRAGMA foreign_keys = ON")
@@ -203,6 +293,7 @@ def open_db(path: Optional[Path] = None) -> sqlite3.Connection:
 def table_counts(conn: sqlite3.Connection) -> dict:
     out = {}
     for name in ("asset", "file_record", "app_setting", "source", "discovered_item",
+                 "task", "task_event", "file_operation", "activity_log",
                  "schema_migrations"):
         try:
             out[name] = int(conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0])
@@ -491,3 +582,281 @@ def list_discovered(conn: sqlite3.Connection, source_id: str = "", limit: int = 
         rows = conn.execute("SELECT * FROM discovered_item ORDER BY last_seen_at DESC")
     out = [dict(r) for r in rows]
     return out[:limit] if limit else out
+
+
+# ==========================================================================
+# P4：任务 / 任务事件 / 文件操作 / 活动日志
+# ==========================================================================
+_TASK_INSERT = """
+    INSERT INTO task(id, task_type, parent_id, item_id, asset_id, source_id,
+                     discovered_item_id, title, status, status_note, target_path, temp_path,
+                     progress, downloaded_bytes, total_bytes, retry_count, max_retries,
+                     cancel_requested, error_code, error_message,
+                     created_at, started_at, completed_at, updated_at)
+    VALUES (:id, :task_type, :parent_id, :item_id, :asset_id, :source_id,
+            :discovered_item_id, :title, :status, :status_note, :target_path, :temp_path,
+            :progress, :downloaded_bytes, :total_bytes, :retry_count, :max_retries,
+            :cancel_requested, :error_code, :error_message,
+            :created_at, :started_at, :completed_at, :updated_at)
+"""
+
+_TASK_UPDATABLE = ("status", "status_note", "target_path", "temp_path", "progress",
+                   "downloaded_bytes", "total_bytes", "retry_count", "max_retries",
+                   "cancel_requested", "error_code", "error_message", "started_at",
+                   "completed_at", "item_id", "asset_id", "source_id", "discovered_item_id",
+                   "title", "parent_id")
+
+
+def _task_params(row: dict, ts: str) -> dict:
+    return {
+        "id": str(row["id"]),
+        "task_type": str(row.get("task_type") or "run"),
+        "parent_id": row.get("parent_id"),
+        "item_id": row.get("item_id"),
+        "asset_id": row.get("asset_id"),
+        "source_id": row.get("source_id"),
+        "discovered_item_id": row.get("discovered_item_id"),
+        "title": str(row.get("title") or ""),
+        "status": str(row.get("status") or "PENDING"),
+        "status_note": row.get("status_note") or "",
+        "target_path": row.get("target_path"),
+        "temp_path": row.get("temp_path"),
+        "progress": float(row.get("progress") or 0.0),
+        "downloaded_bytes": int(row.get("downloaded_bytes") or 0),
+        "total_bytes": row.get("total_bytes"),
+        "retry_count": int(row.get("retry_count") or 0),
+        "max_retries": int(row.get("max_retries") or 3),
+        "cancel_requested": 1 if row.get("cancel_requested") else 0,
+        "error_code": row.get("error_code"),
+        "error_message": row.get("error_message"),
+        "created_at": row.get("created_at") or ts,
+        "started_at": row.get("started_at"),
+        "completed_at": row.get("completed_at"),
+        "updated_at": ts,
+    }
+
+
+def insert_task(conn: sqlite3.Connection, row: dict) -> None:
+    with conn:
+        conn.execute(_TASK_INSERT, _task_params(row, now_text()))
+
+
+def update_task(conn: sqlite3.Connection, task_id: str, **fields) -> int:
+    """局部更新任务。只认白名单字段，拼 SQL 时列名不来自外部输入。"""
+    sets = [(k, v) for k, v in fields.items() if k in _TASK_UPDATABLE]
+    if not sets:
+        return 0
+    sql = "UPDATE task SET " + ", ".join(f"{k}=?" for k, _ in sets) + ", updated_at=? WHERE id=?"
+    params = [v for _, v in sets] + [now_text(), task_id]
+    with conn:
+        cur = conn.execute(sql, params)
+    return cur.rowcount
+
+
+def get_task(conn: sqlite3.Connection, task_id: str) -> Optional[dict]:
+    row = conn.execute("SELECT * FROM task WHERE id=?", (task_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def list_tasks(conn: sqlite3.Connection, statuses: Optional[Iterable[str]] = None,
+               item_id: str = "", parent_id: Optional[str] = None,
+               limit: int = 200, task_type: str = "") -> list[dict]:
+    sql = "SELECT * FROM task"
+    where: list[str] = []
+    params: list = []
+    if statuses:
+        marks = ",".join("?" for _ in statuses)
+        where.append(f"status IN ({marks})")
+        params.extend(statuses)
+    if item_id:
+        where.append("item_id=?")
+        params.append(item_id)
+    if parent_id is not None:
+        where.append("parent_id IS ?")
+        params.append(parent_id)
+    if task_type:
+        where.append("task_type=?")
+        params.append(task_type)
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY created_at DESC, id DESC"
+    if limit:
+        sql += " LIMIT ?"
+        params.append(int(limit))
+    return [dict(r) for r in conn.execute(sql, params)]
+
+
+def open_tasks(conn: sqlite3.Connection) -> list[dict]:
+    """没收尾的任务——启动对账要扫这一批。"""
+    return [dict(r) for r in conn.execute(
+        "SELECT * FROM task WHERE status NOT IN ('COMPLETED','FAILED','CANCELLED') "
+        "ORDER BY created_at DESC")]
+
+
+def count_tasks_by_status(conn: sqlite3.Connection) -> dict:
+    return {row[0]: int(row[1]) for row in
+            conn.execute("SELECT status, COUNT(*) FROM task GROUP BY status")}
+
+
+def running_tasks(conn: sqlite3.Connection, item_id: str = "") -> list[dict]:
+    """正在跑（含等待重试）的任务：用来判"同一条目不许并行"。"""
+    sql = ("SELECT * FROM task WHERE status IN ('PENDING','PREPARING','DOWNLOADING',"
+           "'VERIFYING','ORGANIZING','RETRY_WAIT')")
+    params: list = []
+    if item_id:
+        sql += " AND item_id=?"
+        params.append(item_id)
+    return [dict(r) for r in conn.execute(sql, params)]
+
+
+def request_task_cancel(conn: sqlite3.Connection, task_id: str) -> int:
+    """只置标记。真正停下由执行器在下一条目边界看到标记后自己走到 CANCELLED。"""
+    with conn:
+        cur = conn.execute("UPDATE task SET cancel_requested=1, updated_at=? WHERE id=?",
+                           (now_text(), task_id))
+    return cur.rowcount
+
+
+def cancel_requested(conn: sqlite3.Connection, task_id: str) -> bool:
+    row = conn.execute("SELECT cancel_requested FROM task WHERE id=?", (task_id,)).fetchone()
+    return bool(row and row[0])
+
+
+def append_task_event(conn: sqlite3.Connection, task_id: str, event_type: str,
+                      message: str = "", old_status: Optional[str] = None,
+                      new_status: Optional[str] = None,
+                      details: Optional[dict] = None) -> dict:
+    """追加一条事件。seq 在同一事务里取 MAX+1，避免并发重复。"""
+    ts = now_text()
+    details_json = json.dumps(details, ensure_ascii=False) if details else None
+    with conn:
+        row = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM task_event WHERE task_id=?",
+                           (task_id,)).fetchone()
+        seq = int(row[0] or 0) + 1
+        event_id = f"ev-{task_id[-8:]}-{seq:04d}"
+        conn.execute(
+            "INSERT INTO task_event(id, task_id, seq, event_type, old_status, new_status, "
+            "message, details_json, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            (event_id, task_id, seq, event_type, old_status, new_status, message,
+             details_json, ts),
+        )
+    return {"id": event_id, "task_id": task_id, "seq": seq, "event_type": event_type,
+            "old_status": old_status, "new_status": new_status, "message": message,
+            "details_json": details_json, "created_at": ts}
+
+
+def list_task_events(conn: sqlite3.Connection, task_id: str,
+                     limit: int = 0) -> list[dict]:
+    rows = conn.execute(
+        "SELECT * FROM task_event WHERE task_id=? ORDER BY seq", (task_id,))
+    out = [dict(r) for r in rows]
+    return out[-limit:] if limit else out
+
+
+# ---------------------------------------------------------------- 文件操作
+_FILEOP_INSERT = """
+    INSERT INTO file_operation(id, task_id, operation_type, source_path, target_path,
+                               temp_path, status, checksum, expected_bytes, error_message,
+                               created_at, updated_at)
+    VALUES (:id, :task_id, :operation_type, :source_path, :target_path,
+            :temp_path, :status, :checksum, :expected_bytes, :error_message,
+            :created_at, :updated_at)
+"""
+
+_FILEOP_UPDATABLE = ("task_id", "operation_type", "source_path", "target_path", "temp_path",
+                     "status", "checksum", "expected_bytes", "error_message")
+
+
+def insert_file_operation(conn: sqlite3.Connection, row: dict) -> str:
+    ts = now_text()
+    op_id = str(row.get("id") or f"op-{int(time.time() * 1000)}-{os.getpid()}")
+    params = {
+        "id": op_id,
+        "task_id": row.get("task_id"),
+        "operation_type": str(row.get("operation_type") or "replace"),
+        "source_path": row.get("source_path"),
+        "target_path": row.get("target_path"),
+        "temp_path": row.get("temp_path"),
+        "status": str(row.get("status") or "PLANNED"),
+        "checksum": row.get("checksum"),
+        "expected_bytes": row.get("expected_bytes"),
+        "error_message": row.get("error_message"),
+        "created_at": row.get("created_at") or ts,
+        "updated_at": ts,
+    }
+    with conn:
+        conn.execute(_FILEOP_INSERT, params)
+    return op_id
+
+
+def update_file_operation(conn: sqlite3.Connection, op_id: str, **fields) -> int:
+    sets = [(k, v) for k, v in fields.items() if k in _FILEOP_UPDATABLE]
+    if not sets:
+        return 0
+    sql = ("UPDATE file_operation SET " + ", ".join(f"{k}=?" for k, _ in sets)
+           + ", updated_at=? WHERE id=?")
+    params = [v for _, v in sets] + [now_text(), op_id]
+    with conn:
+        cur = conn.execute(sql, params)
+    return cur.rowcount
+
+
+def get_file_operation(conn: sqlite3.Connection, op_id: str) -> Optional[dict]:
+    row = conn.execute("SELECT * FROM file_operation WHERE id=?", (op_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def list_file_operations(conn: sqlite3.Connection, statuses: Optional[Iterable[str]] = None,
+                         limit: int = 200) -> list[dict]:
+    sql = "SELECT * FROM file_operation"
+    params: list = []
+    if statuses:
+        marks = ",".join("?" for _ in statuses)
+        sql += f" WHERE status IN ({marks})"
+        params.extend(statuses)
+    sql += " ORDER BY created_at DESC, id DESC LIMIT ?"
+    params.append(int(limit))
+    return [dict(r) for r in conn.execute(sql, params)]
+
+
+def open_file_operations(conn: sqlite3.Connection) -> list[dict]:
+    """没收尾的文件操作：启动对账看这批。"""
+    return [dict(r) for r in conn.execute(
+        "SELECT * FROM file_operation WHERE status IN ('PLANNED','IN_PROGRESS',"
+        "'TARGET_VERIFIED') ORDER BY created_at")]
+
+
+# ---------------------------------------------------------------- 活动日志
+def append_activity(conn: sqlite3.Connection, level: str, event_type: str, message: str,
+                    object_type: Optional[str] = None, object_id: Optional[str] = None,
+                    details: Optional[dict] = None) -> int:
+    details_json = json.dumps(details, ensure_ascii=False) if details else None
+    with conn:
+        cur = conn.execute(
+            "INSERT INTO activity_log(level, event_type, object_type, object_id, message, "
+            "details_json, created_at) VALUES (?,?,?,?,?,?,?)",
+            (str(level or "info"), str(event_type or "event"), object_type, object_id,
+             str(message or ""), details_json, now_text()),
+        )
+    return int(cur.lastrowid or 0)
+
+
+def list_activity(conn: sqlite3.Connection, limit: int = 200, level: str = "",
+                  object_type: str = "", object_id: str = "") -> list[dict]:
+    sql = "SELECT * FROM activity_log"
+    where: list[str] = []
+    params: list = []
+    if level:
+        where.append("level=?")
+        params.append(level)
+    if object_type:
+        where.append("object_type=?")
+        params.append(object_type)
+    if object_id:
+        where.append("object_id=?")
+        params.append(object_id)
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY id DESC LIMIT ?"
+    params.append(int(limit))
+    return [dict(r) for r in conn.execute(sql, params)]

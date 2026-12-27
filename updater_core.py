@@ -41,6 +41,56 @@ from typing import Callable, Iterable, Optional
 from shared import errors as errcodes
 from shared.schema import PROGRESS_SCHEMA_VERSION
 
+
+# --------------------------------------------------------------------------
+# P4：任务打点（全部是"有录制器就记、没有就当无事发生"）
+# --------------------------------------------------------------------------
+def _task_mod():
+    """懒取 engine.tasks。取不到（比如打包漏了模块）也不能让追更跑不了。"""
+    try:
+        from engine import tasks as mod
+        return mod
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _task_status():
+    try:
+        from domain import task as mod
+        return mod
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _rec_task(item: dict):
+    """当前条目的 (录制器, 任务号)。没有录制器就 (None, None)。"""
+    mod = _task_mod()
+    rec = mod.active() if mod else None
+    if rec is None:
+        return None, None
+    return rec, rec.task_of(item.get("id") if isinstance(item, dict) else None)
+
+
+def _sched_mod():
+    try:
+        from engine import scheduler as mod
+        return mod
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _sleep_cancellable(seconds: float, run_task, rec) -> bool:
+    """重试前的等待。中途被请求取消就提前返回 True。"""
+    left = max(0.0, float(seconds or 0))
+    while left > 0:
+        if rec is not None and run_task and rec.cancel_requested(run_task):
+            return True
+        step = min(1.0, left)
+        time.sleep(step)
+        left -= step
+    return bool(rec is not None and run_task and rec.cancel_requested(run_task))
+
+
 # --------------------------------------------------------------------------
 # 固定环境（与三个工具的实际安装位置一致）
 # --------------------------------------------------------------------------
@@ -2870,7 +2920,7 @@ def ffmpeg_paths(cfg: dict) -> tuple[str, str]:
     if not Path(ffmpeg).exists():
         core = merge_core()
         found = core.find_binary("ffmpeg", ffmpeg or None)
-        if not found:
+        if not found or not Path(found).exists():
             raise RuntimeError("找不到 ffmpeg，请先在设置里指定路径")
         ffmpeg = found
     if not Path(ffprobe).exists():
@@ -2880,7 +2930,7 @@ def ffmpeg_paths(cfg: dict) -> tuple[str, str]:
             candidate = Path(ffmpeg).with_name("ffprobe.exe")
             if candidate.exists():
                 found = str(candidate)
-        if not found:
+        if not found or not Path(found).exists():
             raise RuntimeError("找不到 ffprobe，请先在设置里指定路径")
         ffprobe = found
     return ffmpeg, ffprobe
@@ -3010,7 +3060,32 @@ def merge_incremental(old_file: Optional[Path], new_files: list[Path], item: dic
         # 先 unlink 会开出「旧片已删、新片未落位」的丢片窗口——此刻崩溃/断电，
         # 整部剧的成片就没了（building 随后还会被 finally 清掉）。
         # 若目标被播放器占用导致替换失败，异常直接抛出、旧片原样保留。
-        os.replace(building, final_path)
+        #
+        # P4：替换前先在库里记一笔「要换哪个文件」，替换完再标完成。
+        # 崩在替换那一瞬间，下次启动就能靠这条记录 + 磁盘实况判断到底换没换成。
+        _rec, _tid = _rec_task(item)
+        _op = None
+        if _rec is not None and _tid:
+            _size = None
+            with contextlib.suppress(Exception):
+                _size = building.stat().st_size
+            with contextlib.suppress(Exception):
+                _op = _rec.begin_fileop(
+                    _tid, "replace", source_path=str(building),
+                    target_path=str(final_path), temp_path=str(building),
+                    expected_bytes=_size)
+        try:
+            os.replace(building, final_path)
+        except Exception as exc:  # noqa: BLE001
+            if _rec is not None and _op:
+                with contextlib.suppress(Exception):
+                    _rec.update_fileop(_op, "FAILED",
+                                       error_message=f"{type(exc).__name__}: {exc}")
+            raise
+        if _rec is not None and _op:
+            with contextlib.suppress(Exception):
+                _rec.update_fileop(_op, "TARGET_VERIFIED")
+                _rec.update_fileop(_op, "COMPLETED")
 
         core_parts = core.build_series_parts([str(p) for p in sources])
         start = item.get("have_upto") or 0
@@ -3613,6 +3688,11 @@ def run_item(item: dict, cfg: dict, state: dict, log: Callable,
     result = {"id": item["id"], "name": name, "status": "ok", "message": "", "new": 0,
               "have": int(item.get("have_upto") or 0), "latest": 0}
 
+    def _mark(status, event_type: str, message: str, **fields) -> None:
+        """P4 打点：没有录制器时什么都不做。"""
+        if _rec is not None and _tid and _st is not None:
+            _rec.step(_tid, status, event_type, message, **fields)
+
     def _finish(res: dict) -> dict:
         """界面要一眼看到「本地到第几集、源上最新第几集」，出口处统一补齐。"""
         res["have"] = int(item.get("have_upto") or 0)
@@ -3624,10 +3704,29 @@ def run_item(item: dict, cfg: dict, state: dict, log: Callable,
         # Telegram 频道的 latest 是「频道最新第几集」，和网页源一致地显示出来
         if int(res["latest"] or 0) > 0:
             item["source_latest"] = int(res["latest"])
+        # P4：条目的收尾统一在这里写任务终态，避免每个 return 分支各写一遍
+        rec, tid = _rec_task(item)
+        st = _task_status()
+        if rec is not None and tid:
+            res["task_id"] = tid
+            state_txt = str(res.get("status") or "ok")
+            if state_txt == "error":
+                rec.fail(tid, "ITEM_ERROR", str(res.get("message") or "处理失败"))
+            elif state_txt == "skip":
+                if st is not None:
+                    rec.step(tid, st.NEEDS_ATTENTION, "skipped", str(res.get("message") or ""))
+            else:
+                rec.finish(tid, str(res.get("message") or "完成"))
         return res
     item["last_check"] = now_text()
     if progress:
         progress(0.0, "检查更新…")
+    _rec, _tid = _rec_task(item)
+    _st = _task_status()
+    if _rec is not None and _tid and _st is not None:
+        _rec.step(_tid, _st.PREPARING, "checking", "检查更新…")
+    else:
+        _rec, _tid, _st = None, None, None
 
     if item.get("kind") == "telegram":
         check = _tg_check_cached(item, cfg, log, progress)
@@ -3744,6 +3843,9 @@ def run_item(item: dict, cfg: dict, state: dict, log: Callable,
                 result.update(status="skip", message=item["last_result"])
                 return _finish(result)
 
+        # 状态名用字符串写（与 domain/task.py 的常量同值）：这里 _st 可能是 None，
+        # 走 _mark 时本来就会被跳过，不适合写成 _st.DOWNLOADING 这种属性访问。
+        _mark("DOWNLOADING", "downloading", f"开始下载 {len(fresh)} 个新视频")
         downloaded = download_telegram(item, fresh, cfg, log, _scaled_progress(progress, 0.0, 0.7))
         if not downloaded:
             raise RuntimeError("新视频下载后没有找到文件")
@@ -3810,6 +3912,7 @@ def run_item(item: dict, cfg: dict, state: dict, log: Callable,
             item["last_result"] = result["message"]
             record.update({"last_check": item["last_check"], "last_result": item["last_result"]})
             return _finish(result)
+        _mark("DOWNLOADING", "downloading", f"开始下载 {len(targets)} 集")
         downloaded = download_catalog(item, targets, cfg, log, _scaled_progress(progress, 0.0, 0.7))
 
     if len(downloaded) < 1:
@@ -3827,8 +3930,11 @@ def run_item(item: dict, cfg: dict, state: dict, log: Callable,
             item["merged_file"] = str(old_file)
 
     log(f"  合并：{'旧成片 + ' if old_file else ''}{len(downloaded)} 个新集")
+    _mark("VERIFYING", "merge_start", f"合并 {len(downloaded)} 个新集",
+          target_path=item.get("merged_file"))
     final_path, start, end = merge_incremental(old_file, downloaded, item, cfg, log,
                                                _scaled_progress(progress, 0.7, 1.0))
+    _mark("ORGANIZING", "merge_done", f"新成片 {final_path.name}", target_path=str(final_path))
 
     if old_file and old_file.exists() and old_file.resolve() != final_path.resolve():
         ok, why = _old_movie_really_superseded(old_file, final_path)
@@ -3859,7 +3965,8 @@ def run_item(item: dict, cfg: dict, state: dict, log: Callable,
 # --------------------------------------------------------------------------
 def run_all(cfg: dict, state: dict, log: Callable,
             progress: Optional[Callable] = None, dry_run: bool = False,
-            only_id: str = "", board: Optional["ProgressBoard"] = None) -> list[dict]:
+            only_id: str = "", board: Optional["ProgressBoard"] = None,
+            recorder=None) -> list[dict]:
     items = [i for i in cfg["items"] if i.get("enabled") or only_id]
     if only_id:
         items = [i for i in cfg["items"] if i["id"] == only_id]
@@ -3869,6 +3976,23 @@ def run_all(cfg: dict, state: dict, log: Callable,
                                    dry_run=dry_run, total=len(items))
     board.start()
     summary = ""
+    # P4：本轮当成一个 run 任务，每部是它的子任务。录制器拿不到就整轮不打点。
+    _tm = _task_mod()
+    _tk = _task_status()
+    rec = recorder or (_tm.active() if _tm else None)
+    run_task = None
+    if rec is not None and _tk is not None:
+        with contextlib.suppress(Exception):
+            run_task = rec.create_run(
+                "一轮只检查" if dry_run else "一轮追更",
+                mode="check" if dry_run else "full", total=len(items))
+            # run 任务创建后立刻进 PREPARING：PENDING→COMPLETED 是状态机不允许的跳步
+            rec.step(run_task, _tk.PREPARING, "run_started",
+                     f"{'只检查' if dry_run else '追更'}开始：{len(items)} 条")
+            rec.activity("info", "run_start",
+                         f"{'只检查' if dry_run else '追更'}开始：{len(items)} 条",
+                         object_type="run", object_id=run_task)
+    cancelled = False
     try:
         clear_detail_cache()
         _TG_CHECK_MEM.clear()
@@ -3959,10 +4083,26 @@ def run_all(cfg: dict, state: dict, log: Callable,
             if progress and show_current:
                 progress((pos - 1) / total, f"正在处理：{item['name']}")
 
+            _tm = _task_mod()
+            _tk = _task_status()
+            _item_tid = None
+            if rec is not None and _tm is not None and _tk is not None:
+                _item_tid = rec.create_item(run_task, item, status=_tk.PREPARING)
+
+            # 任务进度写库要节流：合并进度一秒能回调几十次，不能每次都开事务
+            _last_task_progress = [0.0, -1.0]
+
             def item_progress(fraction: float, text: str, _pos: int = pos) -> None:
                 board.set(fraction, text)
                 if progress:
                     progress(((_pos - 1) + max(0.0, min(1.0, fraction))) / total, text)
+                if rec is not None and _item_tid:
+                    now = time.time()
+                    frac = max(0.0, min(1.0, float(fraction or 0.0)))
+                    if now - _last_task_progress[0] >= 0.5 or frac - _last_task_progress[1] >= 0.02:
+                        _last_task_progress[0] = now
+                        _last_task_progress[1] = frac
+                        rec.progress(_item_tid, frac)
 
             try:
                 return run_item(item, cfg, state, log, progress=item_progress, dry_run=dry_run)
@@ -3973,6 +4113,8 @@ def run_all(cfg: dict, state: dict, log: Callable,
                 item["last_result"] = f"失败：{exc}"
                 state["items"].setdefault(item["id"], {}).update(
                     {"last_check": now_text(), "last_result": item["last_result"]})
+                if rec is not None and _item_tid:
+                    rec.fail(_item_tid, "ITEM_CRASHED", f"{type(exc).__name__}: {exc}")
                 return {"id": item["id"], "name": item["name"],
                         "status": "error", "message": str(exc), "new": 0,
                         "have": int(item.get("have_upto") or 0),
@@ -3997,11 +4139,40 @@ def run_all(cfg: dict, state: dict, log: Callable,
                     _save_maybe()
             results.sort(key=lambda r: order.get(str(r.get("id")), 0))
         else:
+            # 条目失败重试：默认 0 次（保持原来"一次不成就记失败"的手感），
+            # 用户可以在 settings 里把 item_retries 调大，退避 30/60/120… 秒。
+            max_retries = max(0, int(cfg["settings"].get("item_retries") or 0))
+            sched = _sched_mod() if max_retries else None
             for pos, item in enumerate(items, 1):
+                # 取消只在下一条目边界生效：正在跑的那条不打断，避免半个文件
+                if rec is not None and run_task and rec.cancel_requested(run_task):
+                    cancelled = True
+                    log("")
+                    log(f"  已请求取消：第 {pos} 条起不再处理（共跳过 {len(items) - pos + 1} 条）")
+                    if _tk is not None:
+                        rec.event(run_task, "cancelled_before_item",
+                                  f"跳过 {len(items) - pos + 1} 条")
+                    break
                 res = _one(item, pos)
+                # 失败重试（只有用户把 item_retries 调大才会走到这里）
+                attempt = 1
+                while (sched is not None and str(res.get("status")) == "error"
+                       and attempt <= max_retries):
+                    plan = sched.retry_plan(attempt, max_retries)
+                    if not plan.get("should_retry"):
+                        break
+                    log(f"  ↻ 第 {attempt} 次失败，{plan['delay_seconds']} 秒后重试")
+                    if _sleep_cancellable(plan["delay_seconds"], run_task, rec):
+                        cancelled = True
+                        log("  等待重试期间收到取消请求，不再重试")
+                        break
+                    attempt += 1
+                    res = _one(item, pos, show_current=False)
                 results.append(res)
                 board.item_done(res)
                 _save_maybe(force=True)
+                if cancelled:
+                    break
                 if pos < total and not dry_run:
                     # 剧集页已经预读过，逐个之间不必再等满 2 秒，只留一点间隔给站点
                     time.sleep(0.2)
@@ -4040,6 +4211,16 @@ def run_all(cfg: dict, state: dict, log: Callable,
             log(f"  ! {res['name']}：{res['message']}")
     finally:
         board.finish(summary or "运行中断（异常退出）")
+        # P4：run 任务的终态也在这里统一写（异常中断也要留痕）
+        if rec is not None and run_task and _tk is not None:
+            with contextlib.suppress(Exception):
+                if summary:
+                    rec.finish(run_task, summary,
+                               status=_tk.CANCELLED if cancelled else _tk.COMPLETED)
+                else:
+                    rec.fail(run_task, "RUN_CRASHED", "本轮异常中断，详见日志")
+                rec.activity("info", "run_done", summary or "本轮异常中断",
+                             object_type="run", object_id=run_task)
     return results
 
 
