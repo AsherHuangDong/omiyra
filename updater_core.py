@@ -92,6 +92,142 @@ def _sleep_cancellable(seconds: float, run_task, rec) -> bool:
 
 
 # --------------------------------------------------------------------------
+# P5：文件校验 / 命名模板 / 落位规则 / 受管清单（同样是"拿不到就退到老行为"）
+# --------------------------------------------------------------------------
+def _verify_mod():
+    try:
+        from engine import verify as mod
+        return mod
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _paths_mod():
+    try:
+        from engine import paths as mod
+        return mod
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _managed_mod():
+    try:
+        from engine import managed as mod
+        return mod
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _naming_mod():
+    try:
+        from engine import naming as mod
+        return mod
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _move_into_place(source, target) -> str:
+    """把文件放到目标位置。跨盘走「复制 → 校验 → 删源」，同盘原子替换。
+
+    `engine.paths` 不可用时退回原来的 `os.replace`（行为与改造前一致）。
+    """
+    mod = _paths_mod()
+    if mod is None:
+        os.replace(source, target)
+        return "replace"
+    return mod.safe_replace(source, target)
+
+
+def _verify_output_file(path: Path, cfg: dict, log: Callable,
+                        expected_duration: Optional[float] = None,
+                        require_duration: bool = True,
+                        min_bytes: Optional[int] = None) -> dict:
+    """P5 的通用文件校验。结果拿不到时返回一个"通过"的占位，不阻断追更。"""
+    mod = _verify_mod()
+    if mod is None:
+        return {"ok": True, "status": "OK", "size": 0, "duration": None,
+                "sha256": None, "detail": "engine.verify 不可用，跳过细查"}
+    settings = (cfg or {}).get("settings") or {}
+    try:
+        _, ffprobe = ffmpeg_paths(cfg or {"settings": {}})
+    except Exception:  # noqa: BLE001
+        ffprobe = ""
+    want_sha = bool(settings.get("checksum_output"))
+    floor = int(min_bytes if min_bytes is not None
+                else (settings.get("min_output_bytes") or 1024))
+    result = mod.verify_file(
+        path, ffprobe=ffprobe,
+        min_bytes=floor,
+        expected_duration=expected_duration,
+        want_sha=want_sha,
+        require_duration=require_duration,
+    )
+    with contextlib.suppress(Exception):
+        log(f"  校验：{mod.summarise(result)}")
+    return result
+
+
+def _mark_material(path: Path, item: Optional[dict] = None, origin: str = "") -> None:
+    """把下载下来的素材登记成受管（P5 / T5.6）。失败不影响下载。"""
+    mod = _managed_mod()
+    if mod is None:
+        return
+    try:
+        size = Path(path).stat().st_size
+    except OSError:
+        size = None
+    with contextlib.suppress(Exception):
+        mod.mark(path, kind=mod.MATERIAL, item_id=str((item or {}).get("id") or ""),
+                 origin=origin, size_bytes=size)
+
+
+def _record_verify(path: Path, result: dict, item: Optional[dict] = None) -> None:
+    """把校验结果写进索引库（P5 / T5.1）。库不可用只当没写，不影响落位。"""
+    try:
+        from storage import database as db, library as lib
+        conn = db.open_db()
+        try:
+            lib.record_verify(conn, path, result)
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001
+        pass
+    mod = _managed_mod()
+    if mod is not None:
+        mod.mark_output(path, item or {}, origin="merge")
+
+
+def _rule_actions_for(item: dict) -> dict:
+    """P5：取这条剧命中的规则动作（`naming` / `target_dir`）。取不到就空 dict。"""
+    try:
+        from engine import rule_engine as rules_eng
+        from storage import database as db
+        conn = db.open_db()
+        try:
+            rules = rules_eng.load_rules(conn)
+        finally:
+            conn.close()
+        return rules_eng.first_action(rules, item) or {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _claim_item_output(item: dict) -> int:
+    """把清单里记着的老成片登记成受管（首次升级时用），避免它被判成"别人的文件"。"""
+    mod = _managed_mod()
+    if mod is None:
+        return 0
+    path = item.get("merged_file")
+    if not path:
+        return 0
+    try:
+        return mod.claim_existing([path], item=item, origin="claim")
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+
+# --------------------------------------------------------------------------
 # 固定环境（与三个工具的实际安装位置一致）
 # --------------------------------------------------------------------------
 # 打包成 exe 后 __file__ 指向 PyInstaller 的临时解包目录，数据写进去关掉就没了，
@@ -1712,10 +1848,15 @@ def download_youzi(item: dict, targets: list[EpisodeRef], cfg: dict,
             raise RuntimeError(f"第 {ep.index} 集下载后没有生成文件")
         produced_path = Path(produced)
         if produced_path != target:
-            os.replace(produced_path, target)
+            _move_into_place(produced_path, target)
+        # P5 / T5.1：不再只看"大于 1MB"，而是走通用校验（存在/非零/可读/时长）。
+        # 半截文件常常也超过 1MB，只有读不出时长或尾部读不到才算真失败。
+        floor = int(settings.get("min_download_bytes") or 1024 * 1024)
+        check = _verify_output_file(target, cfg, log, require_duration=True, min_bytes=floor)
+        if not check.get("ok"):
+            raise RuntimeError(f"第 {ep.index} 集校验未通过：{check.get('detail') or check.get('status')}")
         size = target.stat().st_size
-        if size < 1024 * 1024:
-            raise RuntimeError(f"第 {ep.index} 集文件过小（{human_size(size)}），可能下载不完整")
+        _mark_material(target, item, "youzi")
         log(f"  第 {ep.index} 集完成：{target.name}（{human_size(size)}）")
         results.append(target)
         if progress:
@@ -1868,7 +2009,8 @@ def hls_download_to(spec, dest: Path, cfg: dict, log: Callable,
                         speed = got / max(0.01, time.time() - t0)
                         on_progress(min(0.98, got / total),
                                     f"下载 {human_size(got)}/{human_size(total)} {human_size(speed)}/s")
-        os.replace(part, dest)
+        # P5 / T5.4：`.part` 与 dest 一般同目录，但缓存目录在系统临时盘时也可能跨盘
+        _move_into_place(part, dest)
         return dest
 
     text = _http_text(spec.url, headers)
@@ -2015,7 +2157,8 @@ def hls_download_to(spec, dest: Path, cfg: dict, log: Callable,
                 raise RuntimeError(f"ffmpeg 封装失败：{tail}")
         if not tmp_out.exists() or tmp_out.stat().st_size < 256 * 1024:
             raise RuntimeError("封装后的文件异常（过小）")
-        os.replace(tmp_out, dest)
+        # P5 / T5.4：分片缓存目录可能在另一块盘上，落位交给跨盘安全移动
+        _move_into_place(tmp_out, dest)
         ok = True
         return dest
     finally:
@@ -2936,9 +3079,110 @@ def ffmpeg_paths(cfg: dict) -> tuple[str, str]:
     return ffmpeg, ffprobe
 
 
+def _series_paths(core, sources: list) -> list[str]:
+    """给 `build_series_parts` 用的路径列表：先把 P5 加的 `_1`/`_2` 唯一名后缀剥掉。
+
+    不剥的话，「测试剧1-3_1.mp4」会被解析成另一部剧（"测试剧2-4"），
+    下一次合并的集数区间就错位了——这是 P5 的冲突改名与旧的命名解析撞在一起。
+    只在"剥掉后缀后确实能解析出集数"时才换名字，正常剧名不受影响。
+    """
+    out: list[str] = []
+    for path in sources:
+        p = Path(str(path))
+        stem = p.stem
+        if re.search(r"_\d{1,3}$", stem):
+            stripped = re.sub(r"_\d{1,3}$", "", stem)
+            parsed = None
+            with contextlib.suppress(Exception):
+                parsed = core.parse_episode_number(stripped)
+            if stripped and parsed is not None and getattr(parsed, "number", None) is not None:
+                out.append(str(p.with_name(stripped + p.suffix)))
+                continue
+        out.append(str(p))
+    return out
+
+
+def _episode_span(core, sources: list, new_files: list, item: dict) -> str:
+    """合并前先估一个「第几集–第几集」，只给命名模板的 `{episodes}` 用。
+
+    真正的起止集仍在合并结束后由 `build_series_parts` 定稿；这里算的是
+    "旧成片区间 + 新集"，模板里的集数区间足够用，且不会因为要改名而多跑一遍探测。
+    """
+    try:
+        parts = core.build_series_parts(_series_paths(core, sources))
+        if parts and parts[1]:
+            m = re.match(r"(\d+)\s*-\s*(\d+)", str(parts[1]))
+            if m:
+                return f"{m.group(1)}-{m.group(2)}"
+    except Exception:  # noqa: BLE001
+        pass
+    start = int(item.get("have_upto") or 0) + 1
+    end = start
+    for path in new_files:
+        with contextlib.suppress(Exception):
+            info = core.parse_episode_number(Path(path).stem)
+            if info.number is not None:
+                end = max(end, int(info.number))
+    return f"{start}-{max(start, end)}"
+
+
+def _resolve_stem(item: dict, template: str, fallback: str, episodes: str) -> tuple[str, str]:
+    """P5 / T5.2：按模板出名字；模板为空、写错、或渲染为空都安全回落到 `fallback`。
+
+    模板写错时不抛异常打断追更——名字错了可以下次改，片子没合并才是大事。
+    """
+    naming = _naming_mod()
+    if naming is None or not str(template or "").strip():
+        return safe_name(fallback), "fallback"
+    source_id = str(item.get("source_id") or "")
+    src_label = SRC_LABELS.get(source_id, source_id)
+    merged = item.get("merged_file")
+    ctx = naming.build_context(
+        title=str(item.get("name") or ""),
+        source=src_label,
+        filename=Path(str(merged)).stem if merged else "",
+        episodes=episodes,
+    )
+    try:
+        return naming.build_stem(template, ctx, fallback=fallback)
+    except naming.NamingError:
+        return safe_name(fallback), "fallback"
+
+
+def _same_as_merged(target: Path, item: dict) -> bool:
+    merged = item.get("merged_file")
+    if not merged:
+        return False
+    return os.path.normcase(os.path.abspath(str(target))) == \
+        os.path.normcase(os.path.abspath(str(merged)))
+
+
+def _pick_final_path(target: Path, old_file, item: dict, log: Callable) -> tuple[Path, bool]:
+    """P5 / T5.3：目标已存在时决定「原地覆盖」还是「换唯一名」。
+
+    允许覆盖的只有三种：目标就是旧成片本身、目标在受管清单里、目标是清单里
+    记着的那条成片。其余一律当用户的文件，改成 `_1`，绝不覆盖。
+    """
+    if not target.exists():
+        return target, False
+    paths = _paths_mod()
+    if old_file and Path(old_file).exists() and (
+            paths.same_file(target, old_file) if paths is not None
+            else target.samefile(old_file)):
+        return target, True
+    managed = _managed_mod()
+    if managed is not None and (managed.is_managed(target) or _same_as_merged(target, item)):
+        return target, True
+    unique = (paths.unique_path(target) if paths is not None
+              else target.with_name(f"{target.stem}_1{target.suffix}"))
+    log(f"  目标 {target.name} 已存在且不是本程序的成片，改写到 {unique.name}（不覆盖）")
+    return unique, False
+
+
 def merge_incremental(old_file: Optional[Path], new_files: list[Path], item: dict,
                       cfg: dict, log: Callable,
-                      progress: Optional[Callable] = None) -> tuple[Path, int, int]:
+                      progress: Optional[Callable] = None,
+                      naming_template: str = "") -> tuple[Path, int, int]:
     """把旧成片与新集合并成一个新成片。
 
     返回 (新成片路径, 起始集, 结束集)。新成片先写临时文件，自检通过后才替换，
@@ -3018,11 +3262,18 @@ def merge_incremental(old_file: Optional[Path], new_files: list[Path], item: dic
                           if all(i.audio_codec for i in current_infos) else 0.0)
         frames = sum(i.real_frames for i in current_infos)
 
-        stem = core.build_series_name([str(p) for p in sources]) or \
+        # P5 / T5.2：名字优先用规则里的模板；模板没设或写坏了才回落旧逻辑
+        fallback_stem = core.build_series_name([str(p) for p in sources]) or \
             f"{safe_name(item['name'])}1-{int(item.get('have_upto') or 0) + len(new_files)}"
+        _span = _episode_span(core, sources, new_files, item)
+        stem, name_note = _resolve_stem(item, naming_template, fallback_stem, _span)
+        if name_note == "template":
+            log(f"  命名：按模板得到 {stem}")
         final_path = output_dir / f"{safe_name(stem)}.mp4"
-        if final_path.exists() and old_file and final_path.samefile(old_file):
-            final_path = output_dir / f"{safe_name(stem)}_new.mp4"
+        # P5 / T5.3：目标已存在时只允许覆盖"本程序自己的"文件，其余自动改名
+        final_path, overwrite_ok = _pick_final_path(final_path, old_file, item, log)
+        if overwrite_ok:
+            log(f"  将原地更新成片 {final_path.name}")
         building = final_path.with_name(f".{final_path.stem}.building.mp4")
         with contextlib.suppress(OSError):
             building.unlink()
@@ -3050,6 +3301,13 @@ def merge_incremental(old_file: Optional[Path], new_files: list[Path], item: dic
             raise RuntimeError(f"成片自检未通过：{verify}")
         log("  " + verify)
 
+        # P5 / T5.1：再走一遍通用校验（存在/非零/可读/时长）。
+        # `verify_output` 比的是帧数与空隙，这里比的是"这个文件本身完整"，
+        # 两道都过才算成片合格；任何一道不过都不往下走，旧片原样保留。
+        check = _verify_output_file(building, cfg, log, expected_duration=expected)
+        if not check.get("ok"):
+            raise RuntimeError(f"成片校验未通过：{check.get('detail') or check.get('status')}")
+
         chapters = core.build_chapter_list(current_infos, [str(p) for p in sources])
         if len(chapters) >= 2:
             with contextlib.suppress(Exception):
@@ -3075,7 +3333,7 @@ def merge_incremental(old_file: Optional[Path], new_files: list[Path], item: dic
                     target_path=str(final_path), temp_path=str(building),
                     expected_bytes=_size)
         try:
-            os.replace(building, final_path)
+            move_mode = _move_into_place(building, final_path)
         except Exception as exc:  # noqa: BLE001
             if _rec is not None and _op:
                 with contextlib.suppress(Exception):
@@ -3086,8 +3344,19 @@ def merge_incremental(old_file: Optional[Path], new_files: list[Path], item: dic
             with contextlib.suppress(Exception):
                 _rec.update_fileop(_op, "TARGET_VERIFIED")
                 _rec.update_fileop(_op, "COMPLETED")
+        if move_mode == "copy":
+            log("  源与目标不在同一块盘：已复制并核对字节，再删除临时文件")
 
-        core_parts = core.build_series_parts([str(p) for p in sources])
+        # P5 / T5.1：落位后再校验一次并写进索引库（落位前后内容可能不同：
+        # 跨盘复制、或替换时有别的进程动过目标）。失败只记录，不回滚——
+        # 此刻旧片已经被替换，回滚反而更危险，交给「需要人工处理」提示人看。
+        placed = _verify_output_file(final_path, cfg, log, require_duration=True)
+        _record_verify(final_path, placed, item)
+        if not placed.get("ok"):
+            with contextlib.suppress(Exception):
+                log(f"  ⚠ 落位后的成片校验没过：{placed.get('detail')}")
+
+        core_parts = core.build_series_parts(_series_paths(core, sources))
         start = item.get("have_upto") or 0
         end = start
         for path in new_files:
@@ -3876,10 +4145,24 @@ def run_item(item: dict, cfg: dict, state: dict, log: Callable,
             used.add(ep)
             target = material_dir / f"{base}-{ep}.mp4"
             if path != target:
+                managed = _managed_mod()
                 if target.exists():
-                    with contextlib.suppress(OSError):
-                        target.unlink()
-                os.replace(path, target)
+                    # P5 / T5.3：同名素材不一定是自己的——可能用户在同一目录放过文件。
+                    # 受管的（以前下过）直接替换；不在清单里的让名字，绝不删。
+                    owned = bool(managed is None or managed.is_managed(target))
+                    if owned:
+                        with contextlib.suppress(OSError):
+                            target.unlink()
+                    else:
+                        paths_mod = _paths_mod()
+                        alt = (paths_mod.unique_path(target) if paths_mod is not None
+                               else target.with_name(f"{target.stem}_1{target.suffix}"))
+                        log(f"  素材 {target.name} 已存在且不是本程序下的，改用 {alt.name}")
+                        target = alt
+                _move_into_place(path, target)
+                if managed is not None:
+                    managed.mark(target, kind=managed.MATERIAL, item_id=str(item.get("id") or ""),
+                                 origin="download")
             renamed.append(target)
 
         def _ep_of_path(p: Path) -> int:
@@ -3930,10 +4213,19 @@ def run_item(item: dict, cfg: dict, state: dict, log: Callable,
             item["merged_file"] = str(old_file)
 
     log(f"  合并：{'旧成片 + ' if old_file else ''}{len(downloaded)} 个新集")
+    # P5：老成片先登记成受管，否则冲突判定会把它当成"别人的文件"而改名
+    _claim_item_output(item)
+    actions = _rule_actions_for(item)
+    naming_template = str(actions.get("naming") or "")
+    rule_dir = str(actions.get("target_dir") or "").strip()
+    if rule_dir and not item.get("output_dir"):
+        item["output_dir"] = rule_dir
+        log(f"  规则指定目标目录：{rule_dir}")
     _mark("VERIFYING", "merge_start", f"合并 {len(downloaded)} 个新集",
           target_path=item.get("merged_file"))
     final_path, start, end = merge_incremental(old_file, downloaded, item, cfg, log,
-                                               _scaled_progress(progress, 0.7, 1.0))
+                                               _scaled_progress(progress, 0.7, 1.0),
+                                               naming_template=naming_template)
     _mark("ORGANIZING", "merge_done", f"新成片 {final_path.name}", target_path=str(final_path))
 
     if old_file and old_file.exists() and old_file.resolve() != final_path.resolve():

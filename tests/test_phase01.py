@@ -143,8 +143,12 @@ FFMPEG = Path(r"D:\ffmpeg-8.0.1-full_build\bin\ffmpeg.exe")
 FFPROBE = Path(r"D:\ffmpeg-8.0.1-full_build\bin\ffprobe.exe")
 
 
-def run_merge_case(mode: str, case_name: str):
-    """准备一个已有成片的目录，跑一次 merge_incremental，返回现场信息。"""
+def run_merge_case(mode: str, case_name: str, claim_existing: bool = False):
+    """准备一个已有成片的目录，跑一次 merge_incremental，返回现场信息。
+
+    `claim_existing=True` 时先把同名文件登记成"受管"（模拟本程序以前产出的成片），
+    这样才能走到「原地覆盖」分支；否则按 P5 规则它属于用户文件，必须让名字。
+    """
     work = TMP / f"case_{mode}"
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True, exist_ok=True)
@@ -157,9 +161,24 @@ def run_merge_case(mode: str, case_name: str):
     existing = work / "测试剧1-2.mp4"
     existing.write_bytes(b"EXISTING-MOVIE-" + b"x" * 1024)
 
+    # 受管清单与校验结果都写进临时库，绝不碰真机 library.db
+    from engine import managed as managed_mod
+    from storage import database as db
+    db.DB_PATH = TMP / "library_phase01.db"
+    if claim_existing:
+        managed_mod.mark(existing, kind=managed_mod.OUTPUT, origin="test")
+
     fake = FakeMergeCore(mode=mode)
     original_merge_core = core.merge_core
     original_replace = os.replace
+    # 校验走真 ffprobe 对这两个假 mp4 必然报错；A 组测的是"替换窗口不丢片"，
+    # 所以把文件校验打桩成通过（校验本身由 test_p5_files 用真视频覆盖）。
+    original_verify = core._verify_output_file
+    original_record = core._record_verify
+    core._verify_output_file = lambda *a, **k: {
+        "ok": True, "status": "OK", "size": 0, "duration": 10.0,
+        "sha256": None, "detail": "测试打桩"}
+    core._record_verify = lambda *a, **k: None
     core.merge_core = lambda: fake
 
     def boom_replace(src, dst):
@@ -185,11 +204,16 @@ def run_merge_case(mode: str, case_name: str):
     finally:
         core.merge_core = original_merge_core
         os.replace = original_replace
+        core._verify_output_file = original_verify
+        core._record_verify = original_record
 
+    unique = work / "测试剧1-2_1.mp4"
     return {
         "error": error,
         "existing_exists": existing.exists(),
         "existing_body": read_text(existing)[:16],
+        "unique_exists": unique.exists(),
+        "unique_body": read_text(unique)[:16],
         "old_exists": old_file.exists(),
         "building": sorted(p.name for p in work.glob(".*building*")),
         "final_exists": existing.exists(),
@@ -219,9 +243,18 @@ def test_merge_paths():
     check("A4 替换前中断：旧成片仍在", r["old_exists"], r)
 
     r = run_merge_case("ok", "正常替换")
-    check("A5 正常替换：同名成片已换成新片", r["existing_exists"] and r["existing_body"].startswith("NEW-MERGED-"), r)
+    check("A5 正常替换：同名但非受管的文件一个字节都没被动",
+          r["existing_exists"] and r["existing_body"].startswith("EXISTING-MOVIE"), r)
+    check("A5 正常替换：新成片改写到唯一名 _1（不覆盖别人的文件）",
+          r["unique_exists"] and r["unique_body"].startswith("NEW-MERGED-"), r)
     check("A5 正常替换：building 不再残留", not r["building"], r)
     check("A5 正常替换：没有报错", r["error"] == "", r)
+
+    r = run_merge_case("ok_managed", "受管文件原地覆盖", claim_existing=True)
+    check("A6 受管文件：同名成片被原地换成新片",
+          r["existing_exists"] and r["existing_body"].startswith("NEW-MERGED-"), r)
+    check("A6 受管文件：没有多出 _1 副本", not r["unique_exists"], r)
+    check("A6 受管文件：没有报错", r["error"] == "", r)
 
 
 # ==========================================================================

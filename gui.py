@@ -578,6 +578,13 @@ class App:
                    command=self.show_recovery).pack(side="left", padx=(6, 0))
         ttk.Button(bar, text="刷新活动日志",
                    command=self.refresh_activity).pack(side="left", padx=(6, 0))
+        # P5：备份入口放在这里——它和"需要人工处理的文件"是同一类事（数据安全）
+        ttk.Button(bar, text="备份索引与清单",
+                   command=self.backup_index).pack(side="right")
+        ttk.Button(bar, text="从备份恢复",
+                   command=self.restore_index).pack(side="right", padx=(0, 6))
+        ttk.Button(bar, text="受管文件",
+                   command=self.show_managed).pack(side="right", padx=(0, 6))
         self.task_hint_var = tk.StringVar(
             value="每轮运行、每条剧的状态与阶段都记在这里；任务只描述过程，不替代磁盘上的文件。")
         ttk.Label(bar, textvariable=self.task_hint_var, style="Hint.TLabel").pack(
@@ -671,6 +678,13 @@ class App:
         if self._task_conn_obj is None:
             self._task_conn_obj = db_lib.open_db()
         return self._task_conn_obj
+
+    def _task_conn_close(self) -> None:
+        """关掉任务页缓存的连接。恢复索引库前必须先关，否则文件被占用写不进去。"""
+        obj, self._task_conn_obj = self._task_conn_obj, None
+        if obj is not None:
+            with contextlib.suppress(Exception):
+                obj.close()
 
     def refresh_tasks(self) -> None:
         """从库里读最近的任务，按时间倒序铺到列表里。"""
@@ -789,6 +803,155 @@ class App:
             f"共 {len(pending)} 条文件替换没能确认结果。程序不会替你动这些文件：\n\n"
             + "\n".join(lines),
             parent=self.root)
+
+    # ---------------------------------------------------------------- 备份（P5）
+    def backup_index(self) -> None:
+        """备份索引库与清单。媒体文件不在备份范围内，弹窗里写清楚。
+
+        用 SQLite 的 Backup API，不需要先关掉界面或停掉引擎。
+        """
+        try:
+            from engine import backup as bk_mod
+            info = bk_mod.backup_database(db_lib.DB_PATH, core.TOOL_DIR)
+            json_files = bk_mod.backup_json(core.TOOL_DIR)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror(APP_TITLE, f"备份失败：{exc}", parent=self.root)
+            return
+        if not info.get("path"):
+            messagebox.showinfo(APP_TITLE, info.get("skipped") or "没有可备份的索引库。",
+                                parent=self.root)
+            return
+        size_mb = float(info.get("bytes") or 0) / 1024 / 1024
+        messagebox.showinfo(
+            APP_TITLE,
+            f"已备份索引库（{size_mb:.2f} MB）与清单 {len(json_files)} 个文件：\n"
+            f"{Path(str(info['path'])).parent}\n\n"
+            f"现有备份 {info.get('kept', 0)} 份（超过 "
+            f"{bk_mod.KEEP_BACKUPS} 份会自动清旧）。\n\n"
+            + bk_mod.describe_policy(core.TOOL_DIR),
+            parent=self.root)
+        self._ui_log(f"[备份] 索引库 → {info['path']}，清单 {len(json_files)} 个")
+
+    # ---------------------------------------------------------------- 受管清单（P5）
+    def show_managed(self) -> None:
+        """受管文件清单：谁能被覆盖由它决定，所以能看、能摘失效记录，但不能在这里删文件。"""
+        try:
+            from engine import managed as managed_mod
+            info = managed_mod.audit()
+            plan = managed_mod.plan_cleanup()
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror(APP_TITLE, f"读取受管清单失败：{exc}", parent=self.root)
+            return
+
+        win = tk.Toplevel(self.root)
+        win.title("受管文件清单")
+        win.transient(self.root)
+        center_window(win, 860, 520, self.root)
+
+        head = ttk.Frame(win, padding=(12, 10))
+        head.pack(fill="x")
+        kinds = "、".join(f"{k} {v}" for k, v in sorted(info["by_kind"].items())) or "无"
+        ttk.Label(head,
+                  text=f"共 {info['total']} 条（{kinds}）；失效记录 {len(info['missing'])} 条，"
+                       f"临时件超时可清 {len(plan['stale_temp'])} 条",
+                  style="Hint.TLabel").pack(anchor="w")
+        ttk.Label(head, text="清单里没有的文件，程序一律当作用户自己的，绝不覆盖。",
+                  style="Hint.TLabel").pack(anchor="w", pady=(2, 0))
+
+        frame = ttk.Frame(win, padding=(12, 0))
+        frame.pack(fill="both", expand=True)
+        columns = ("kind", "path", "state", "last")
+        tree = ttk.Treeview(frame, columns=columns, show="headings", height=12)
+        for key, (text, width, anchor) in {
+            "kind": ("类型", 70, "center"),
+            "path": ("文件", 560, "w"),
+            "state": ("磁盘", 70, "center"),
+            "last": ("最近登记", 150, "center"),
+        }.items():
+            tree.heading(key, text=text)
+            tree.column(key, width=width, anchor=anchor, stretch=(key == "path"))
+        missing_paths = {str(row.get("file_path") or "") for row in info["missing"]}
+        for row in info["rows"]:
+            path = str(row.get("file_path") or "")
+            tree.insert("", "end", values=(
+                row.get("kind") or "",
+                path,
+                "已不在" if path in missing_paths else "在",
+                row.get("last_seen_at") or "",
+            ))
+        bar = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=bar.set)
+        tree.pack(side="left", fill="both", expand=True)
+        bar.pack(side="right", fill="y")
+
+        footer = ttk.Frame(win, padding=(12, 10))
+        footer.pack(fill="x")
+        ttk.Label(footer, textvariable=tk.StringVar(value=managed_mod.describe_policy()),
+                  style="Hint.TLabel", wraplength=700, justify="left").pack(side="left")
+
+        def forget():
+            if not info["missing"]:
+                messagebox.showinfo(APP_TITLE, "没有失效记录要摘。", parent=win)
+                return
+            if not messagebox.askyesno(
+                    APP_TITLE,
+                    f"从清单里摘掉 {len(info['missing'])} 条“文件已不在”的记录？\n"
+                    "只改清单，不碰磁盘上的任何文件。",
+                    parent=win):
+                return
+            got = managed_mod.forget_missing()
+            self._ui_log(f"[受管] 摘掉 {got} 条失效记录")
+            messagebox.showinfo(APP_TITLE, f"已摘掉 {got} 条。", parent=win)
+            win.destroy()
+
+        ttk.Button(footer, text="摘掉失效记录", command=forget).pack(side="right")
+        ttk.Button(footer, text="关闭", command=win.destroy).pack(side="right", padx=(0, 8))
+
+    def restore_index(self) -> None:
+        """从备份恢复索引库。恢复前会先把当前库另存一份，绝不做"唯一副本覆盖"。"""
+        try:
+            from engine import backup as bk_mod
+            rows = bk_mod.list_backups(core.TOOL_DIR)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror(APP_TITLE, f"读取备份列表失败：{exc}", parent=self.root)
+            return
+        if not rows:
+            messagebox.showinfo(APP_TITLE, "还没有备份。先用「备份索引与清单」存一份。",
+                                parent=self.root)
+            return
+        lines = [f"· {Path(r['path']).name}（{r['mtime']}，{r['bytes'] / 1024:.0f} KB）"
+                 for r in rows[:8]]
+        pick = SimpleAsk(
+            self.root, APP_TITLE,
+            "要恢复哪一份备份？恢复会覆盖当前索引库（当前库会先自动另存一份）。\n"
+            + "\n".join(lines) + "\n输入文件名（含 .db），留空取消：",
+            initial=Path(rows[0]["path"]).name).value
+        if not pick:
+            return
+        target = next((r for r in rows if Path(r["path"]).name == pick.strip()), None)
+        if target is None:
+            messagebox.showwarning(APP_TITLE, "没找到这个备份文件。", parent=self.root)
+            return
+        if not messagebox.askyesno(
+                APP_TITLE,
+                f"确认用 {Path(target['path']).name} 覆盖当前索引库？\n"
+                "当前库会先另存一份，媒体文件不受影响。",
+                parent=self.root):
+            return
+        try:
+            with contextlib.suppress(Exception):
+                self._task_conn_close()
+            out = bk_mod.restore_database(target["path"], db_lib.DB_PATH, core.TOOL_DIR)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror(APP_TITLE, f"恢复失败：{exc}", parent=self.root)
+            return
+        messagebox.showinfo(
+            APP_TITLE,
+            f"已恢复，schema v{out.get('schema_version')}。\n"
+            f"恢复前的当前库另存为：{Path(str(out.get('safety_copy') or '')).name}\n"
+            "媒体库页刷新一下即可看到新索引。",
+            parent=self.root)
+        self._ui_log(f"[备份] 已从 {Path(target['path']).name} 恢复索引库")
 
     # ---------------------------------------------------------------- 来源页（P3）
     def _build_source_tab(self) -> None:
@@ -2949,8 +3112,12 @@ class RuleDialog:
         row_name.pack(fill="x", pady=(4, 0))
         ttk.Label(row_name, text="命名模板").pack(side="left")
         ttk.Entry(row_name, textvariable=self.naming, width=30).pack(side="left", padx=(6, 0))
-        ttk.Label(act, text="命名模板留空 = 沿用现有命名（P3 只保存，实际生效在 P4 任务化之后）",
-                  style="Hint.TLabel").pack(anchor="w", pady=(4, 0))
+        # P5：模板从"只保存"变成真正生效，输入时就把问题指出来
+        self.naming_hint = tk.StringVar()
+        ttk.Label(act, textvariable=self.naming_hint, style="Hint.TLabel").pack(
+            anchor="w", pady=(4, 0))
+        self.naming.trace_add("write", lambda *_: self._refresh_naming_hint())
+        self._refresh_naming_hint()
 
         footer = ttk.Frame(body)
         footer.grid(row=base + 2, column=0, columnspan=3, sticky="we", pady=(14, 0))
@@ -2961,10 +3128,28 @@ class RuleDialog:
         body.columnconfigure(1, weight=1)
         self.win.wait_window()
 
+    def _refresh_naming_hint(self) -> None:
+        """模板可用性提示：空=沿用原命名；有错=直接说错在哪；可用=给个示例。"""
+        try:
+            from engine import naming as naming_mod
+            text = naming_mod.describe(self.naming.get())
+        except Exception:  # noqa: BLE001
+            text = "模板模块不可用，将沿用现有命名"
+        self.naming_hint.set(text)
+
     def _save(self) -> None:
         name = self.name_var.get().strip()
         if not name:
             messagebox.showwarning(APP_TITLE, "规则名不能空", parent=self.win)
+            return
+        try:
+            from engine import naming as naming_mod
+            problems = naming_mod.validate(self.naming.get())
+        except Exception:  # noqa: BLE001
+            problems = []
+        if problems:
+            messagebox.showwarning(APP_TITLE, "命名模板有问题：\n" + "\n".join(problems),
+                                   parent=self.win)
             return
         conditions = []
         for ctype, var in (("title_contains", self.title_in),

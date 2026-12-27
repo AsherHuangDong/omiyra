@@ -32,7 +32,7 @@ from typing import Iterable, Optional
 DB_NAME = "library.db"
 DB_PATH = Path(__file__).resolve().parent.parent / DB_NAME
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 # 一次事务里最多等 5 秒锁，超时抛 sqlite3.OperationalError（调用方决定是否重试）
 BUSY_TIMEOUT_MS = 5000
@@ -203,9 +203,25 @@ CREATE INDEX IF NOT EXISTS idx_activity_created ON activity_log(created_at);
 CREATE INDEX IF NOT EXISTS idx_activity_object ON activity_log(object_type, object_id);
 """
 
-MIGRATIONS: tuple[tuple[int, str], ...] = ((1, _MIGRATION_1), (2, _MIGRATION_2),
-                                          (3, _MIGRATION_3))
+# P5（v4）：受管文件清单。只登记"本程序写出/认领的文件"，冲突处理据此判断
+# 能不能覆盖——不在清单里的东西一律不碰。
+_MIGRATION_4 = """
+CREATE TABLE IF NOT EXISTS managed_file (
+    path_key      TEXT PRIMARY KEY,
+    file_path     TEXT NOT NULL,
+    kind          TEXT NOT NULL DEFAULT 'output',
+    item_id       TEXT,
+    origin        TEXT,
+    size_bytes    INTEGER,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_managed_kind ON managed_file(kind);
+CREATE INDEX IF NOT EXISTS idx_managed_item ON managed_file(item_id);
+"""
 
+MIGRATIONS: tuple[tuple[int, str], ...] = ((1, _MIGRATION_1), (2, _MIGRATION_2),
+                                          (3, _MIGRATION_3), (4, _MIGRATION_4))
 _ASSET_SQL = """
     INSERT INTO asset(id, title, season, media_type, kind, have_upto, enabled,
                       source_id, source_item_id, status, meta_json, created_at, updated_at)
@@ -228,6 +244,8 @@ _FILE_SQL = """
     ON CONFLICT(path_key) DO UPDATE SET
         asset_id=excluded.asset_id, file_path=excluded.file_path, filename=excluded.filename,
         extension=excluded.extension, size_bytes=excluded.size_bytes,
+        checksum_algorithm=COALESCE(excluded.checksum_algorithm, file_record.checksum_algorithm),
+        checksum=COALESCE(excluded.checksum, file_record.checksum),
         duration=COALESCE(excluded.duration, file_record.duration),
         width=COALESCE(excluded.width, file_record.width),
         height=COALESCE(excluded.height, file_record.height),
@@ -293,7 +311,7 @@ def open_db(path: Optional[Path] = None) -> sqlite3.Connection:
 def table_counts(conn: sqlite3.Connection) -> dict:
     out = {}
     for name in ("asset", "file_record", "app_setting", "source", "discovered_item",
-                 "task", "task_event", "file_operation", "activity_log",
+                 "task", "task_event", "file_operation", "activity_log", "managed_file",
                  "schema_migrations"):
         try:
             out[name] = int(conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0])
@@ -860,3 +878,72 @@ def list_activity(conn: sqlite3.Connection, limit: int = 200, level: str = "",
     sql += " ORDER BY id DESC LIMIT ?"
     params.append(int(limit))
     return [dict(r) for r in conn.execute(sql, params)]
+
+
+# ---------------------------------------------------------------- 受管文件清单（P5）
+
+MANAGED_KINDS = ("output", "material", "temp")
+
+
+def mark_managed(conn: sqlite3.Connection, file_path, kind: str = "output",
+                 item_id: str = "", origin: str = "", size_bytes: Optional[int] = None) -> str:
+    """登记一个受管文件（本程序写出或认领的）。已登记则刷新 last_seen_at。"""
+    path = str(file_path)
+    key = norm_key(path)
+    ts = now_text()
+    kind = kind if kind in MANAGED_KINDS else "output"
+    with conn:
+        conn.execute(
+            "INSERT INTO managed_file(path_key, file_path, kind, item_id, origin, size_bytes,"
+            " first_seen_at, last_seen_at) VALUES (?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(path_key) DO UPDATE SET file_path=excluded.file_path, "
+            "kind=excluded.kind, item_id=COALESCE(excluded.item_id, managed_file.item_id), "
+            "origin=COALESCE(excluded.origin, managed_file.origin), "
+            "size_bytes=COALESCE(excluded.size_bytes, managed_file.size_bytes), "
+            "last_seen_at=excluded.last_seen_at",
+            (key, path, kind, item_id or None, origin or None, size_bytes, ts, ts),
+        )
+    return key
+
+
+def get_managed(conn: sqlite3.Connection, file_path) -> Optional[dict]:
+    row = conn.execute("SELECT * FROM managed_file WHERE path_key=?",
+                       (norm_key(file_path),)).fetchone()
+    return dict(row) if row else None
+
+
+def is_managed(conn: sqlite3.Connection, file_path) -> bool:
+    return get_managed(conn, file_path) is not None
+
+
+def unmark_managed(conn: sqlite3.Connection, file_path) -> int:
+    with conn:
+        cur = conn.execute("DELETE FROM managed_file WHERE path_key=?", (norm_key(file_path),))
+    return cur.rowcount
+
+
+def list_managed(conn: sqlite3.Connection, kind: str = "", item_id: str = "",
+                 limit: int = 0) -> list[dict]:
+    sql = "SELECT * FROM managed_file"
+    where: list[str] = []
+    params: list = []
+    if kind:
+        where.append("kind=?")
+        params.append(kind)
+    if item_id:
+        where.append("item_id=?")
+        params.append(item_id)
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY last_seen_at DESC"
+    if limit:
+        sql += " LIMIT ?"
+        params.append(int(limit))
+    return [dict(r) for r in conn.execute(sql, params)]
+
+
+def count_managed(conn: sqlite3.Connection) -> dict:
+    out = {}
+    for row in conn.execute("SELECT kind, COUNT(*) FROM managed_file GROUP BY kind"):
+        out[str(row[0])] = int(row[1])
+    return out

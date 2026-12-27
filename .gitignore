@@ -23,6 +23,7 @@ venv/
 # 备份
 watchlist*.bak
 *.backup
+backups/
 dist/*.exe
 library.db
 library.db-wal

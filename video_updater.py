@@ -8,6 +8,10 @@
     python video_updater.py --match        # 把清单里的剧名自动匹配到柚子短剧
     python video_updater.py --status       # 看清单和上次结果
     python video_updater.py --item <id>    # 只处理某一条
+    python video_updater.py --backup       # 备份索引库与清单（不含媒体文件）
+    python video_updater.py --list-backups # 列出已有备份
+    python video_updater.py --restore <文件>  # 从备份恢复索引库（先自保一份当前库）
+    python video_updater.py --managed      # 受管文件清单 + 磁盘对账（不删文件）
 """
 
 from __future__ import annotations
@@ -85,6 +89,68 @@ def cmd_status(cfg: dict, log) -> int:
     return 0
 
 
+def cmd_backup(log) -> int:
+    """备份索引库与清单（P5 / T5.5）。媒体文件不备份。"""
+    from engine import backup as bk
+    info = bk.backup_database(core.TOOL_DIR / "library.db", core.TOOL_DIR)
+    files = bk.backup_json(core.TOOL_DIR)
+    if not info.get("path"):
+        log(info.get("skipped") or "没有可备份的索引库。")
+        return 0
+    log(f"索引库已备份：{info['path']}（{info['bytes'] / 1024 / 1024:.2f} MB，"
+        f"用时 {info['seconds']}s，现有 {info['kept']} 份，清理 {info['pruned']} 份）")
+    log(f"清单与状态已备份 {len(files)} 个文件")
+    log(bk.describe_policy(core.TOOL_DIR))
+    return 0
+
+
+def cmd_restore(path_text: str, log) -> int:
+    """从备份恢复索引库。恢复前会把当前库另存一份。"""
+    from engine import backup as bk
+    try:
+        out = bk.restore_database(path_text, core.TOOL_DIR / "library.db", core.TOOL_DIR)
+    except Exception as exc:  # noqa: BLE001
+        log(f"恢复失败：{exc}")
+        return 1
+    log(f"已恢复，schema v{out['schema_version']}")
+    if out.get("safety_copy"):
+        log(f"恢复前的当前库另存为：{out['safety_copy']}")
+    return 0
+
+
+def cmd_restore_list(log) -> int:
+    from engine import backup as bk
+    rows = bk.list_backups(core.TOOL_DIR)
+    if not rows:
+        log("还没有备份。先跑 --backup。")
+        return 0
+    for row in rows:
+        log(f"{Path(row['path']).name}  {row['mtime']}  {row['bytes'] / 1024:.0f} KB")
+    return 0
+
+
+def cmd_managed(log, forget: bool = False) -> int:
+    """列出受管文件清单并做磁盘对账（P5 / T5.6）。不删任何文件。"""
+    from engine import managed as managed_mod
+    info = managed_mod.audit()
+    if not info["total"]:
+        log("受管清单还是空的（本程序还没登记过自己写出的文件）。")
+        log(managed_mod.describe_policy())
+        return 0
+    kinds = "、".join(f"{k} {v}" for k, v in sorted(info["by_kind"].items()))
+    log(f"受管文件 {info['total']} 条：{kinds}")
+    for row in info["rows"]:
+        gone = "  [文件已不在]" if row in info["missing"] else ""
+        log(f"  [{row.get('kind')}] {row.get('file_path')}{gone}")
+    plan = managed_mod.plan_cleanup()
+    log(f"清理候选：临时件超时 {len(plan['stale_temp'])} 条，失效记录 {len(plan['missing'])} 条"
+        f"（成片与素材不在清理范围）")
+    if forget and plan["missing"]:
+        log(f"已从清单摘掉 {managed_mod.forget_missing()} 条失效记录")
+    log(managed_mod.describe_policy())
+    return 0
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="视频追更管家：每天检查新集，下载并合并回原目录")
     parser.add_argument("--check", action="store_true", help="只检查，不下载不合并")
@@ -92,6 +158,14 @@ def main(argv=None) -> int:
     parser.add_argument("--match", action="store_true", help="自动匹配剧集页链接")
     parser.add_argument("--status", action="store_true", help="显示清单与上次结果")
     parser.add_argument("--item", default="", help="只处理指定条目 ID")
+    parser.add_argument("--backup", action="store_true",
+                        help="备份索引库与清单（不含媒体文件）")
+    parser.add_argument("--restore", default="",
+                        help="从指定备份文件恢复索引库（恢复前自动另存当前库）")
+    parser.add_argument("--list-backups", action="store_true", help="列出已有备份")
+    parser.add_argument("--managed", action="store_true", help="列出受管文件清单并做磁盘对账")
+    parser.add_argument("--forget-missing", action="store_true",
+                        help="配合 --managed：把文件已不在的记录从清单摘掉")
     parser.add_argument("--purge-bin", action="store_true",
                         help="清理回收站：视频保留，其余彻底删除（--check 时只统计）")
     parser.add_argument("--install-purge-task", action="store_true",
@@ -100,6 +174,17 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
 
     log = core.Logger()
+
+    # 备份/恢复不需要清单，先处理，避免"清单为空"把它拦掉
+    if args.list_backups:
+        return cmd_restore_list(log)
+    if args.backup:
+        return cmd_backup(log)
+    if args.restore:
+        return cmd_restore(args.restore, log)
+    if args.managed or args.forget_missing:
+        return cmd_managed(log, forget=args.forget_missing)
+
     cfg = core.load_config()
 
     if args.install_purge_task:

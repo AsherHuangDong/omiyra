@@ -319,3 +319,42 @@ def link_file_to_asset(conn, path_key: str, asset_id: Optional[str]) -> int:
             "UPDATE file_record SET asset_id=?, updated_at=? WHERE path_key=?",
             (asset_id, ts, path_key))
     return cur.rowcount
+
+
+def record_verify(conn, path, result: dict, asset_id: Optional[str] = None) -> str:
+    """把一次校验结果写进 `file_record`（P5 / T5.1）。返回文件记录 id。
+
+    失败也照样写：`file_status` 记成 `BAD`，`last_verified_at` 更新，
+    这样界面能看出"这个文件被查过、确实有问题"，而不是显示成没查过。
+    已有的资产关联不覆盖（`asset_id=None` 时沿用旧值）。
+    """
+    path = Path(path)
+    key = db.norm_key(path)
+    ts = db.now_text()
+    row = conn.execute(
+        "SELECT id, asset_id, created_at FROM file_record WHERE path_key=?", (key,)).fetchone()
+    if row:
+        file_id = str(row["id"])
+        asset = row["asset_id"] if asset_id is None else asset_id
+        created = row["created_at"] or ts
+    else:
+        file_id = "f-" + hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
+        # 不替它编资产 id：file_record.asset_id 有外键，编一个不存在的资产会直接报错。
+        # 让媒体库下次扫描时把这条文件挂到对应资产上（link_file_to_asset 会补）。
+        asset = asset_id
+        created = ts
+    checksum = result.get("sha256")
+    db.upsert_file(conn, {
+        "id": file_id,
+        "asset_id": asset,
+        "file_path": str(path),
+        "path_key": key,
+        "size_bytes": int(result.get("size") or 0) or None,
+        "checksum_algorithm": "sha256" if checksum else None,
+        "checksum": checksum,
+        "duration": result.get("duration"),
+        "file_status": "OK" if result.get("ok") else "BAD",
+        "last_verified_at": ts,
+        "created_at": created,
+    })
+    return file_id
