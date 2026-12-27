@@ -38,6 +38,20 @@ P2–P4 的界面增补按阶段增量做（每阶段只加该阶段对应的一
 
 **目标**：在不改变任何用户可见行为的前提下，建立后续所有阶段依赖的四个边界与一个清单。
 
+### P1 执行状态（2026-12-27）
+
+| 任务 | 状态 | 证据 |
+|---|---|---|
+| T1.1 文档与仓库一致性 | 已实现（仓库改名待用户操作） | `02` 已标摘要、`00` 已记废弃文档、`GLOSSARY.md` 已建、`dist/*.exe` 已移出版本库；**GitHub 仓库改名 `omiyra` 需在网页执行，本地无 gh/token** |
+| T1.2 依赖清单 | 已实现 | `requirements.txt`（requests 2.32.4 / pycryptodome 3.23.0）、`docs/DEPENDENCIES.md` |
+| T1.3 Repository 抽象 | 已实现 | `storage/repository.py`；`gui.py` 16 处读写改道 `repo.*`，残留直调 0 |
+| T1.4 进度契约 | 已实现 | `shared/schema.py` + `updater_core.ProgressBoard` 写 `schema_version`；把版本改成 99 后界面提示「进度版本 v99 比程序支持的 v1 新」且不崩 |
+| T1.5 错误码 | 已实现 | `shared/errors.py` 8 码；真实 `--check` 后 `progress.json` 出现 `code: "NO_UPDATE"` |
+| T1.6 回归基线 | 已实现 | `tests/test_repository.py` 31 项全过；`tests/baseline/snapshot.json`（只存计数与哈希，不含剧名/URL） |
+
+**出口条件达成情况**：旧测试 23 + 15 全过，新测试 31 项全过；界面截图与改造前一致；标签 `v0.1.0-foundation`。
+唯一未闭环项是 GitHub 仓库改名（属外部操作，不影响代码正确性）。
+
 ### T1.1 文档与仓库一致性（0 代码风险）
 
 | 项 | 动作 |

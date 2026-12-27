@@ -1,5 +1,10 @@
 # 视频追更管家
 
+> **产品化进行中**：本项目正按「己间 OMIYRA」的规范（`docs/` 下 00–09 + `PRD.md`）逐步改造为可发布的
+> Windows 桌面软件。现状审查见 `docs/PROJECT_AUDIT.md`、`docs/CURRENT_ARCHITECTURE.md`、
+> `docs/GAP_ANALYSIS.md`，分阶段计划见 `docs/IMPLEMENTATION_PLAN.md`。
+> 界面与计划任务上的品牌名**仍是「视频追更管家」**，改名统一放在 P6，中途不动快捷方式和计划任务。
+
 每天自动检查你追的短剧有没有新集，**下载新集后直接并回原来那个成片**——文件名、所在目录、集数顺序全部保持不变，不产生副本、不新建文件夹。
 
 配套三个本地工具串起来用：聚合影库（找片源）、Telegram 下载器（拿文件）、VideoMerger（无损追加合并）。
@@ -110,7 +115,7 @@ python video_updater.py --status   # 命令行看清单
 | `pycryptodome`（`Crypto.Cipher.AES`） | 3.23.0 | HLS AES-128 分片解密 |
 | `juhe.net` | 聚合影库内部模块 | 片源解析，随 `youzi-dl` 一起提供 |
 
-装依赖：`python -m pip install requests pycryptodome`（`juhe.net` 不用装，指对 `youzi-dl` 目录即可）。
+装依赖：`python -m pip install -r requirements.txt`（等价于 `requests==2.32.4` + `pycryptodome==3.23.0`；`juhe.net` 不用装，指对 `youzi-dl` 目录即可）。外部工具与版本清单见 [`docs/DEPENDENCIES.md`](docs/DEPENDENCIES.md)。
 
 **真正下载+合并**还要有下面这几个外部工具，缺哪个就在设置里指哪个。
 
