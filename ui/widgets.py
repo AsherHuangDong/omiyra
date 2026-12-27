@@ -1,0 +1,111 @@
+# -*- coding: utf-8 -*-
+"""己间 OMIYRA · 可复用小组件（A 方案）
+
+只放"多页重复、且与业务无关"的视觉件。刻意保持薄：一个函数 ≤ 20 行，
+返回的都是标准 ttk/tk 控件，业务代码照旧 `pack`/`grid`/`config`，
+不引入自定义控件类、不藏事件绑定——这样任何一页出问题都能就地改回来。
+
+`04-UX与界面设计规范` §6 要求的那批组件里，这里只落地真正用得上的：
+Header（在 gui 里组装）、DataTable（表头/行高由 theme 统一）、EmptyState、
+FilterBar（各页工具栏用 group_sep 分隔）、StatusBadge（theme 的 Badge 样式）。
+Sidebar / Toast / LoadingIndicator 不做，理由见 docs/UI_UPGRADE_A.md §2.6。
+"""
+
+from __future__ import annotations
+
+import tkinter as tk
+from tkinter import ttk
+
+from . import theme as T
+
+
+def section(parent: tk.Misc, title: str, padding: tuple[int, int] | None = None
+            ) -> tuple[tk.Frame, tk.Frame]:
+    """带 1px 暖灰边 + 标题小字的区块，返回 `(外框, 内容区)`。
+
+    为什么不用 `ttk.LabelFrame`：clam 的 LabelFrame 把标题嵌在边框线上，
+    实测标题会压住边框、内容顶到上沿（`labelmargins` 又不可靠）。
+    这里改成"外框 + 独立标题行"，视觉可控且不需要图片。
+
+    用法：
+        card, body = section(page, "本次运行")
+        card.pack(fill="x")          # 外框负责边框与定位
+        ttk.Label(body, text="…").pack()   # 子控件全部放进 body
+    """
+    padx, pady = padding if padding is not None else (T.px(parent, 14), T.px(parent, 10))
+    box = tk.Frame(parent, background=T.CANVAS, borderwidth=0,
+                   highlightthickness=1, highlightbackground=T.LINE,
+                   highlightcolor=T.LINE)
+    head = tk.Frame(box, background=T.CANVAS)
+    head.pack(fill="x", padx=padx, pady=(T.px(parent, 8), 0))
+    tk.Label(head, text=title, background=T.CANVAS, foreground=T.INK_MID,
+             font=(T.FONT_UI, T.SIZE_SMALL, "bold"), anchor="w").pack(fill="x")
+    body = tk.Frame(box, background=T.CANVAS)
+    body.pack(fill="both", expand=True, padx=padx, pady=(T.px(parent, 6), pady))
+    return box, body
+
+
+def hairline(parent: tk.Misc, pady: tuple[int, int] = (0, 0)) -> tk.Frame:
+    """1px 水平分割线（ttk 的 Separator 在 clam 下高度不可控，用 tk.Frame 更稳）。"""
+    line = tk.Frame(parent, height=1, background=T.LINE, borderwidth=0,
+                    highlightthickness=0)
+    line.pack(fill="x", pady=pady)
+    return line
+
+
+def group_sep(parent: tk.Misc, padx: int = 12) -> ttk.Separator:
+    """工具栏里的竖分割线：用来表达"功能分组"，不占横向文字宽度。"""
+    sep = ttk.Separator(parent, orient="vertical")
+    sep.pack(side="left", fill="y", padx=(padx, padx - 2))
+    return sep
+
+
+def empty_state(parent: tk.Misc, title: str, subtitle: str = "",
+                icon: int = 44, height: int = 0) -> tk.Frame:
+    """空状态：品牌角线图标 + 一句主文案 + 一句次文案。
+
+    调用方负责 `pack`/`place`/`pack_forget`；本函数不接管父容器布局，
+    也不碰任何业务变量（安全地叠在表格或卡片上）。
+    """
+    box = tk.Frame(parent, background=T.CANVAS, borderwidth=0, highlightthickness=0)
+    cv = T.canvas(box, icon, icon)
+    T.draw_mark(cv, icon, T.BRAND)
+    cv.pack(pady=(0, T.px(parent, 10)))
+    tk.Label(box, text=title, background=T.CANVAS, foreground=T.INK,
+             font=(T.FONT_UI, 12, "bold")).pack()
+    if subtitle:
+        tk.Label(box, text=subtitle, background=T.CANVAS, foreground=T.INK_DIM,
+                 font=(T.FONT_UI, T.SIZE_SMALL), justify="center").pack(
+            pady=(T.px(parent, 4), 0))
+    if height:
+        box.configure(height=T.px(parent, height))
+        box.pack_propagate(False)
+    return box
+
+
+def brand_label(parent: tk.Misc, size: int = 32) -> tk.Label | None:
+    """标题行左侧的品牌标记；素材缺失时返回 None（调用方跳过即可，不报错）。"""
+    img = T.brand_mark(parent, size)
+    if img is None:
+        return None
+    label = tk.Label(parent, image=img, background=T.CANVAS, borderwidth=0,
+                     highlightthickness=0)
+    label.image = img            # 必须保引用，否则被 GC 成空白
+    return label
+
+
+def paint_tree_tags(tree: ttk.Treeview) -> None:
+    """统一表格的状态着色：浅底 + 深字（不再整行改字色）。"""
+    for key, bg in T.STATUS_BG.items():
+        tree.tag_configure(f"{key}_row", background=bg, foreground=T.STATUS_FG[key])
+    tree.tag_configure("off", foreground="#9AA09A")
+    tree.tag_configure("behind", foreground=T.WARN)
+
+
+def configure_columns(tree: ttk.Treeview, spec: dict[str, tuple[str, int, str]],
+                      stretch: tuple[str, ...] = ()) -> None:
+    """按 `{key: (表头, 宽度, 对齐)}` 一次性配列（各页原来的 for 循环写法）。"""
+    for key, (text, width, anchor) in spec.items():
+        tree.heading(key, text=text)
+        tree.column(key, width=T.px(tree, width), anchor=anchor,
+                    stretch=(key in stretch))

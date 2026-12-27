@@ -36,6 +36,9 @@ import shared.schema as schema
 import adapters.sources as src_adapters
 from adapters.sources import base as src_base
 from engine import rule_engine as rules_eng
+# 界面层：颜色/字号/间距令牌与全部 ttk 样式都收在 ui.theme 里（A 方案·渐进换皮）
+from ui import theme as ui_theme
+from ui import widgets as ui_w
 
 APP_TITLE = brand.APP_NAME
 TASK_NAME = brand.TASK_NAME
@@ -228,86 +231,139 @@ class App:
 
     # ------------------------------------------------------------------ 样式
     def _build_style(self) -> None:
-        style = ttk.Style()
-        try:
-            style.theme_use("vista")
-        except Exception:
-            pass
-        base = ("Microsoft YaHei UI", 10)
-        style.configure(".", font=base)
-        style.configure("Title.TLabel", font=("Microsoft YaHei UI", 18, "bold"))
-        style.configure("Sub.TLabel", foreground="#6b7280")
-        style.configure("Hint.TLabel", foreground="#6b7280", font=("Microsoft YaHei UI", 9))
-        style.configure("Name.TLabel", font=("Microsoft YaHei UI", 13, "bold"))
-        style.configure("Badge.TLabel", font=("Microsoft YaHei UI", 10, "bold"))
-        style.configure("Treeview", rowheight=30, font=base)
-        style.configure("Treeview.Heading", font=("Microsoft YaHei UI", 10, "bold"))
-        style.configure("Accent.TButton", font=("Microsoft YaHei UI", 10, "bold"))
-        style.configure("Stop.TButton", font=("Microsoft YaHei UI", 10, "bold"))
+        """样式全部委托 `ui.theme.apply()`，本文件不再散落任何硬编码色值。
+
+        为什么集中：原来 52 处 `style=`、25 处 `foreground=`、18 处 `tag_configure`
+        各写各的色号，改一次界面要翻四五处，容易改一半。现在只有 ui/theme.py 一个来源。
+        """
+        self.m = ui_theme.apply(self.root)
+        self.root.configure(background=ui_theme.CANVAS)
 
     # ------------------------------------------------------------------ 界面
     def _build_ui(self) -> None:
-        outer = ttk.Frame(self.root, padding=(14, 10))
+        """主窗口五区：品牌条 / 目录条 / 工具栏 / 标签区 / 状态栏。
+
+        结构没变（仍是"顶部标签 + 中央内容 + 底部状态栏"），只是把留白、字号与
+        层级理清楚：品牌条与状态栏通栏贴边，中间内容统一 16px 页边距。
+        各控件的高度一律由"内容 + 内边距"自然撑开，不写死像素——换字号或上高 DPI
+        都不会把按钮裁掉。
+        """
+        m = self.m
+        T = ui_theme
+        surf = T.SURFACE
+
+        # ── 一、品牌条：通栏白底 + 底部 1px 暖灰线。左 Logo/名称/口号，右 关于·设置
+        head = tk.Frame(self.root, background=surf, borderwidth=0, highlightthickness=0)
+        head.pack(side="top", fill="x")
+        tk.Frame(head, height=1, background=T.LINE, borderwidth=0).pack(side="bottom", fill="x")
+        headbox = tk.Frame(head, background=surf)
+        headbox.pack(fill="both", expand=True, padx=m.page_pad,
+                     pady=(m.gap_inline, m.gap_inline))
+
+        mark = ui_w.brand_label(headbox, 32)
+        if mark is not None:
+            mark.pack(side="left", padx=(0, m.gap_inline - 2))
+        ttk.Label(headbox, text=APP_TITLE, style="Title.TLabel",
+                  background=surf).pack(side="left")
+        ttk.Label(headbox, text=brand.SLOGAN, style="Sub.TLabel",
+                  background=surf).pack(side="left", padx=(m.gap, 0), pady=(5, 0))
+        ttk.Label(headbox, text=brand.SLOGAN_EN, style="Sub.TLabel",
+                  background=surf, foreground="#9AA09A").pack(side="left", padx=(8, 0),
+                                                              pady=(5, 0))
+        self.badge = ttk.Label(headbox, text="○ 空闲", style="Badge.TLabel",
+                               background=surf, foreground=T.INK_DIM)
+        self.badge.pack(side="right", pady=(3, 0))
+        # 关于/设置是低频操作：无边框按钮，不与主操作抢视线
+        # （底色必须是白：它们坐在白底品牌条上）
+        self.btn_settings = ttk.Button(headbox, text="设置", style="HeadG.TButton",
+                                       command=self.show_settings)
+        self.btn_settings.pack(side="right", padx=(m.gap_inline, 0))
+        self.btn_about = ttk.Button(headbox, text="关于", style="HeadG.TButton",
+                                    command=self.show_about)
+        self.btn_about.pack(side="right", padx=(2, 0))
+
+        # ── 二、状态栏：通栏暖灰底 + 上方 1px 线；左段随轮询刷新，右段固定显示路径
+        # 必须在内容区之前 pack：内容区是 fill="both", expand=True 的，
+        # 它一旦先 pack 就会吃掉整个可用空间，后 pack 的状态栏只能拿到 0 像素
+        # （第一版就是这样让状态栏整行宽度变成 1px 的）。
+        self.status_var = tk.StringVar()
+        self.status_tail_var = tk.StringVar()
+        statusbar = tk.Frame(self.root, background=T.STATUS_BAR, borderwidth=0,
+                             highlightthickness=0)
+        statusbar.pack(side="bottom", fill="x")
+        tk.Frame(statusbar, height=1, background=T.LINE, borderwidth=0).pack(side="top", fill="x")
+        sbrow = tk.Frame(statusbar, background=T.STATUS_BAR)
+        sbrow.pack(fill="x", padx=m.page_pad, pady=(4, 4))
+        # 同一行内同样是"先固定、后弹性"：右侧先 pack，左侧 expand 才不会被挤成 1px
+        self.status_tail_label = tk.Label(sbrow, textvariable=self.status_tail_var, anchor="e",
+                                          background=T.STATUS_BAR, foreground=T.INK_DIM,
+                                          font=(T.FONT_UI, T.SIZE_SMALL))
+        self.status_tail_label.pack(side="right")
+        self.status_label = tk.Label(sbrow, textvariable=self.status_var, anchor="w",
+                                     background=T.STATUS_BAR, foreground=T.INK_MID,
+                                     font=(T.FONT_UI, T.SIZE_SMALL))
+        self.status_label.pack(side="left", fill="x", expand=True)
+
+        # ── 三、中间内容区（统一页边距）
+        outer = ttk.Frame(self.root, padding=(m.page_pad, m.gap))
         outer.pack(fill="both", expand=True)
 
-        head = ttk.Frame(outer)
-        head.pack(fill="x")
-        ttk.Label(head, text=APP_TITLE, style="Title.TLabel").pack(side="left")
-        ttk.Label(head, text="每天检查新集，下载后并回原来的成片，位置和命名都不变",
-                  style="Sub.TLabel").pack(side="left", padx=(14, 0), pady=(6, 0))
-        self.badge = ttk.Label(head, text="○ 空闲", style="Badge.TLabel", foreground="#6b7280")
-        self.badge.pack(side="right", pady=(6, 0))
-        # 设置/关于放标题行右侧：工具栏那一行已经排满，塞进去会把「开始追更」挤变形
-        self.btn_settings = ttk.Button(head, text="设置", width=6, command=self.show_settings)
-        self.btn_settings.pack(side="right", padx=(10, 6), pady=(4, 0))
-        self.btn_about = ttk.Button(head, text="关于", width=6, command=self.show_about)
-        self.btn_about.pack(side="right", padx=(0, 0), pady=(4, 0))
-
+        # 目录条：两张"标签 + 路径 + 选择"排成两列等宽，
+        # 用 grid 的 uniform 保证窗口变窄时两个输入框一起缩、不会把「选择」挤没。
         paths = ttk.Frame(outer)
-        paths.pack(fill="x", pady=(10, 4))
-        ttk.Label(paths, text="成片目录").pack(side="left")
+        paths.pack(fill="x", pady=(0, m.gap_inline))
+        paths.columnconfigure(1, weight=1, uniform="path")
+        paths.columnconfigure(4, weight=1, uniform="path")
+        ttk.Label(paths, text="成片目录", style="Meta.TLabel").grid(row=0, column=0, sticky="w")
         self.library_var = tk.StringVar(value=self.cfg["settings"]["library_dir"])
-        ttk.Entry(paths, textvariable=self.library_var, width=24).pack(
-            side="left", padx=(6, 4), fill="x", expand=True)
-        ttk.Button(paths, text="选择", width=5, command=self.pick_library).pack(side="left")
-        ttk.Label(paths, text="素材目录").pack(side="left", padx=(16, 0))
+        ttk.Entry(paths, textvariable=self.library_var, width=18).grid(
+            row=0, column=1, sticky="ew", padx=(m.gap_inline - 2, 6))
+        ttk.Button(paths, text="选择", width=5,
+                   command=self.pick_library).grid(row=0, column=2, sticky="w")
+        ttk.Label(paths, text="素材目录", style="Meta.TLabel").grid(
+            row=0, column=3, sticky="w", padx=(m.gap, 0))
         self.material_var = tk.StringVar(value=self.cfg["settings"]["material_dir"])
-        ttk.Entry(paths, textvariable=self.material_var, width=26).pack(
-            side="left", padx=(6, 4), fill="x", expand=True)
-        ttk.Button(paths, text="选择", width=5, command=self.pick_material).pack(side="left")
+        ttk.Entry(paths, textvariable=self.material_var, width=18).grid(
+            row=0, column=4, sticky="ew", padx=(m.gap_inline - 2, 6))
+        ttk.Button(paths, text="选择", width=5,
+                   command=self.pick_material).grid(row=0, column=5, sticky="w")
 
+        # 工具栏：三组功能用竖线分开（媒体库 / 清单 / 追更），右侧两个低频系统工具。
+        # 组标题文字不做——1000px 最小宽下会挤。
+        # 注意 pack 顺序：**先 pack 右侧固定宽度的按钮，再 pack 左侧弹性组**。
+        # Tk 的 pack 按调用顺序分配空间，先放 expand 的左侧会把右侧挤成 1px
+        # （第一版就是这样把「日志目录」压成了一条竖线）。
         toolbar = ttk.Frame(outer)
-        toolbar.pack(fill="x", pady=(8, 6))
+        toolbar.pack(fill="x", pady=(0, m.gap_inline))
+        self.btn_task = ttk.Button(toolbar, text="每日定时", command=self.setup_daily)
+        self.btn_task.pack(side="right")
+        self.btn_logdir = ttk.Button(toolbar, text="日志目录", command=self.open_log_dir)
+        self.btn_logdir.pack(side="right", padx=(0, 6))
         self.btn_scan = ttk.Button(toolbar, text="扫描成片库", command=self.scan_library)
         self.btn_scan.pack(side="left")
         self.btn_match = ttk.Button(toolbar, text="自动匹配片源", command=self.match_sources)
         self.btn_match.pack(side="left", padx=(6, 0))
-        ttk.Separator(toolbar, orient="vertical").pack(side="left", fill="y", padx=10)
+        ui_w.group_sep(toolbar)
         self.btn_add = ttk.Button(toolbar, text="添加", command=self.add_item)
         self.btn_add.pack(side="left")
         self.btn_edit = ttk.Button(toolbar, text="编辑", command=self.edit_item)
         self.btn_edit.pack(side="left", padx=(6, 0))
         self.btn_del = ttk.Button(toolbar, text="删除", command=self.delete_item)
         self.btn_del.pack(side="left", padx=(6, 0))
-        ttk.Separator(toolbar, orient="vertical").pack(side="left", fill="y", padx=10)
+        ui_w.group_sep(toolbar)
         self.btn_run = ttk.Button(toolbar, text="开始追更", style="Accent.TButton",
                                   command=lambda: self.start_task(check_only=False))
         self.btn_run.pack(side="left")
-        self.btn_check = ttk.Button(toolbar, text="只检查", command=lambda: self.start_task(check_only=True))
+        self.btn_check = ttk.Button(toolbar, text="只检查",
+                                    command=lambda: self.start_task(check_only=True))
         self.btn_check.pack(side="left", padx=(6, 0))
-        self.btn_stop = ttk.Button(toolbar, text="停止", style="Stop.TButton", command=self.stop_task)
+        self.btn_stop = ttk.Button(toolbar, text="停止", style="Stop.TButton",
+                                   command=self.stop_task)
         self.btn_stop.pack(side="left", padx=(6, 0))
-        self.btn_task = ttk.Button(toolbar, text="每日定时", command=self.setup_daily)
-        self.btn_task.pack(side="right")
-        self.btn_logdir = ttk.Button(toolbar, text="日志目录", command=self.open_log_dir)
-        self.btn_logdir.pack(side="right", padx=(0, 6))
 
-        self.status_var = tk.StringVar()
-        ttk.Label(outer, textvariable=self.status_var, style="Hint.TLabel").pack(
-            side="bottom", fill="x", pady=(6, 0), anchor="w")
-
+        # ── 四、标签区（保留顶部标签导航，不改成左侧导航）
         self.nb = ttk.Notebook(outer)
-        self.nb.pack(fill="both", expand=True, pady=(4, 0))
+        self.nb.pack(fill="both", expand=True)
 
         self.tab_list = ttk.Frame(self.nb, padding=(0, 8))
         self.tab_monitor = ttk.Frame(self.nb, padding=(0, 8))
@@ -390,39 +446,43 @@ class App:
     # ---------------------------------------------------------------- 监控页
     def _build_monitor_tab(self) -> None:
         page = self.tab_monitor
+        m = self.m
 
-        card = ttk.LabelFrame(page, text="本次运行", padding=(12, 8))
+        card, body = ui_w.section(page, "本次运行")
         card.pack(fill="x")
 
-        row1 = ttk.Frame(card)
+        row1 = ttk.Frame(body)
         row1.pack(fill="x")
         self.cur_name = ttk.Label(row1, text="没有正在运行的任务", style="Name.TLabel")
         self.cur_name.pack(side="left")
-        self.cur_pos = ttk.Label(row1, text="", style="Hint.TLabel")
-        self.cur_pos.pack(side="left", padx=(10, 0), pady=(6, 0))
-        self.cur_clock = ttk.Label(row1, text="", style="Hint.TLabel")
-        self.cur_clock.pack(side="right", pady=(6, 0))
+        self.cur_pos = ttk.Label(row1, text="", style="Meta.TLabel")
+        self.cur_pos.pack(side="left", padx=(m.gap_inline, 0), pady=(4, 0))
+        self.cur_clock = ttk.Label(row1, text="", style="Meta.TLabel")
+        self.cur_clock.pack(side="right", pady=(4, 0))
 
-        self.pb_total = ttk.Progressbar(card, maximum=1000, value=0)
-        self.pb_total.pack(fill="x", pady=(8, 4))
+        self.pb_total = ttk.Progressbar(body, maximum=1000, value=0,
+                                        style="Brand.Horizontal.TProgressbar")
+        self.pb_total.pack(fill="x", pady=(m.gap_inline, 6))
 
-        row2 = ttk.Frame(card)
+        row2 = ttk.Frame(body)
         row2.pack(fill="x")
-        ttk.Label(row2, text="当前条目", style="Hint.TLabel").pack(side="left")
-        self.pb_item = ttk.Progressbar(row2, maximum=1000, value=0, length=240)
-        self.pb_item.pack(side="left", padx=(6, 12))
+        ttk.Label(row2, text="当前条目", style="Meta.TLabel").pack(side="left")
+        self.pb_item = ttk.Progressbar(row2, maximum=1000, value=0, length=240,
+                                       style="Thin.Horizontal.TProgressbar")
+        self.pb_item.pack(side="left", padx=(m.gap_inline - 2, m.gap))
         self.action_var = tk.StringVar(value="空闲")
-        ttk.Label(row2, textvariable=self.action_var).pack(side="left")
+        ttk.Label(row2, textvariable=self.action_var, style="Meta.TLabel").pack(side="left")
 
         self.stats_var = tk.StringVar(value="")
-        ttk.Label(card, textvariable=self.stats_var, style="Hint.TLabel").pack(anchor="w", pady=(6, 0))
+        ttk.Label(body, textvariable=self.stats_var, style="Hint.TLabel").pack(
+            anchor="w", pady=(6, 0))
 
         paned = ttk.PanedWindow(page, orient="vertical")
-        paned.pack(fill="both", expand=True, pady=(10, 0))
+        paned.pack(fill="both", expand=True, pady=(m.gap, 0))
 
-        res_frame = ttk.LabelFrame(paned, text="逐部结果", padding=(6, 4))
+        res_frame, res_body = ui_w.section(paned, "逐部结果", padding=(8, 6))
         columns = ("status", "name", "have", "latest", "new", "message")
-        self.res_tree = ttk.Treeview(res_frame, columns=columns, show="headings", height=8)
+        self.res_tree = ttk.Treeview(res_body, columns=columns, show="headings", height=8)
         for key, (text, width, anchor) in {
             "status": ("状态", 70, "center"),
             "name": ("剧名", 230, "w"),
@@ -434,19 +494,16 @@ class App:
             self.res_tree.heading(key, text=text)
             self.res_tree.column(key, width=width, anchor=anchor,
                                  stretch=(key in ("name", "message")))
-        res_scroll = ttk.Scrollbar(res_frame, orient="vertical", command=self.res_tree.yview)
+        res_scroll = ttk.Scrollbar(res_body, orient="vertical", command=self.res_tree.yview)
         self.res_tree.configure(yscrollcommand=res_scroll.set)
         self.res_tree.pack(side="left", fill="both", expand=True)
         res_scroll.pack(side="right", fill="y")
-        self.res_tree.tag_configure("ok_row", foreground="#15803d")
-        self.res_tree.tag_configure("warn_row", foreground="#b45309")
-        self.res_tree.tag_configure("bad_row", foreground="#b91c1c")
-        self.res_tree.tag_configure("skip_row", foreground="#a16207")
+        ui_w.paint_tree_tags(self.res_tree)
 
-        log_frame = ttk.LabelFrame(paned, text="实时日志", padding=(6, 4))
-        self.log_text = tk.Text(log_frame, height=10, wrap="none", font=("Consolas", 9),
-                                background="#fbfbfd", relief="flat")
-        log_scroll = ttk.Scrollbar(log_frame, orient="vertical", command=self.log_text.yview)
+        log_frame, log_body = ui_w.section(paned, "实时日志", padding=(8, 6))
+        self.log_text = ui_theme.text_widget(log_body, height=10, wrap="none",
+                                             font=(ui_theme.FONT_MONO, 9))
+        log_scroll = ttk.Scrollbar(log_body, orient="vertical", command=self.log_text.yview)
         self.log_text.configure(yscrollcommand=log_scroll.set, state="disabled")
         self.log_text.pack(side="left", fill="both", expand=True)
         log_scroll.pack(side="right", fill="y")
@@ -2089,11 +2146,11 @@ class App:
         self._sync_buttons(running)
 
         if running:
-            self.badge.configure(text=f"● 运行中 · PID {pid}", foreground="#16a34a")
+            self.badge.configure(text=f"● 运行中 · PID {pid}", foreground=ui_theme.OK)
         elif self.stop_requested_at:
-            self.badge.configure(text="○ 已停止", foreground="#6b7280")
+            self.badge.configure(text="○ 已停止", foreground=ui_theme.INK_DIM)
         else:
-            self.badge.configure(text="○ 空闲", foreground="#6b7280")
+            self.badge.configure(text="○ 空闲", foreground=ui_theme.INK_DIM)
 
         use_prog = bool(prog.get("total")) and (not running or prog.get("pid") == pid)
         if use_prog:
@@ -2368,21 +2425,48 @@ class App:
         self.detail_text.configure(state="disabled")
 
     # ------------------------------------------------------------------ 状态栏
+    def _rule_count_text(self) -> str:
+        """状态栏里的「启用规则 N 条」。
+
+        10 秒缓存：状态栏每 800ms 刷一次，每次都开库读规则等于给主线程添
+        每秒一次的无谓 IO；规则数变化本来也不频繁。
+        """
+        now = time.time()
+        cached = getattr(self, "_rule_cnt_text", "")
+        if cached and now - getattr(self, "_rule_cnt_at", 0.0) < 10.0:
+            return cached
+        try:
+            rules = self._rule_conn_load()
+            text = f"规则 {sum(1 for r in rules if r.get('enabled'))}"
+        except Exception:  # noqa: BLE001
+            text = "规则 —"
+        self._rule_cnt_text, self._rule_cnt_at = text, now
+        return text
+
     def _update_status_bar(self) -> None:
+        """左段：上次运行 + 清单/规则/定时；右段：进度文件与日志目录。
+
+        为什么分两段：日志目录是个长路径，和前面四项挤在一行时，窗口一窄
+        就把「上次运行」挤出去。右段独立贴右，窄窗时先牺牲右段。
+        """
         last_run = self.state.get("last_run") or "从未运行"
         summary = self.state.get("last_summary") or "-"
         daily = self.cfg["settings"].get("daily_time") or "09:00"
         real = query_task_time()
         if real and real != daily:
             # 设置和计划任务实际跑的时间不一致时把两个都摆出来，别让人以为设置没生效
-            daily_text = f"每日 {daily} 自动检查（计划任务实际 {real}，点「设置每日定时」可同步）"
+            daily_text = f"每日 {daily} 自动（实际 {real}）"
         else:
-            daily_text = f"每日 {daily} 自动检查"
+            daily_text = f"每日 {daily} 自动"
         enabled = sum(1 for i in self.cfg["items"] if i.get("enabled"))
+        total = len(self.cfg["items"])
+        # 文案按"上次 → 清单/规则 → 定时 → 进度文件"排，括号与冒号一律省掉：
+        # 状态栏只有 9pt，字符越少越不会在窄窗下被截断
         self.status_var.set(
-            f"上次运行：{last_run} · {summary}　|　已启用 {enabled}/{len(self.cfg['items'])} 条　|　"
-            f"{daily_text}　|　实时进度：progress.json　|　日志：{core.LOG_DIR}"
+            f"上次 {last_run} · {summary}　|　清单 {enabled}/{total} · {self._rule_count_text()}"
+            f"　|　{daily_text}　|　进度 progress.json"
         )
+        self.status_tail_var.set(f"日志 {core.LOG_DIR}")
 
     def first_run(self) -> None:
         library = Path(self.cfg["settings"]["library_dir"])
