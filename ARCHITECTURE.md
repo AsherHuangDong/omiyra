@@ -42,7 +42,7 @@ app.py ──┬─ 无 --engine → gui.main()            界面进程（python
 - 界面和引擎**永远是两个进程**。界面点"开始追更"→ `core.engine_cmd("--check"|...)` → `subprocess.Popen`。
 - 好处：关窗口不中断追更；引擎崩了界面还在，能读日志报错。
 - 两个进程通过**文件**通信：`progress.json`（引擎写、界面读）、`logs\<日期>.log`（引擎写、界面 tail）、`.running.lock`（`RunLock` + `pid_alive` 判活）。
-- GUI 每 1 秒 `poll()`：读 progress → 刷新进度条/当前条目 → tail 日志 → `_reload_if_changed()`（watchlist 被引擎改了就重载表格）。
+- GUI 每 **800 毫秒**（`gui.py:894` 的 `after(800, self.poll)`）`poll()`：读 progress → 刷新进度条/当前条目 → tail 日志 → `_reload_if_changed()`（watchlist 被引擎改了就重载表格）。
 
 | 文件 | 谁写 | 内容 |
 | --- | --- | --- |
@@ -98,6 +98,16 @@ others:[{source_id,latest}]  # 落选的源及其集数
 ### 3.3 进度语义
 
 `global_pct = (index-1 + current.pct) / total`。`stats` 五桶：`ok / updated / failed / skipped / new_episodes`。界面显示的"第几/共几"全部来自这里，不自己算。
+
+### 3.4 清单写入（Phase 0.1 起）
+
+`watchlist.json` 是唯一真相，写入规则：
+
+- **跨进程锁**：`watchlist.json.lock`（独占创建，进程崩溃留下的陈旧锁超过 90 秒自动接管）。GUI 与引擎同时写不会互相覆盖。
+- **修订号** `rev`：每次写入自增。界面整份写回时若发现内存里的 `_rev` 落后于磁盘 `rev`，先按 `id` 做并集（磁盘独有的条目保住），并往 `logs/config-warnings.log` 记一条，不再静默覆盖。
+- **原子落盘**：`write_json` 一直是「写 `.tmp` → `os.replace`」。
+- **删除走 `delete_item(id)`**：只从磁盘摘掉这一条，不整份覆盖；界面「删除」按钮走的就是它。
+- 拿不到锁时降级为无锁写入（仍是原子写），并记一条告警——宁可留下痕迹，也不让界面卡死。
 
 ---
 
@@ -195,11 +205,20 @@ match_queries        生成搜索用的多组关键词
 
 | 链路 | 入口 | 机制 |
 | --- | --- | --- |
-| 聚合影库 | `download_catalog` → `download_by_spec` | 站源 spec 描述直链/HLS，`hls_download_to` 自实现拉流：分片并发 `episode_jobs`、AES-128 分片解密（`_unpad_aes` 自实现，不依赖第三方库）、失败重试 `_http_get(tries=4)`、进度按 `_scaled_progress` 映射到全局 |
+| 聚合影库 | `download_catalog` → `download_by_spec` | 站源 spec 描述直链/HLS，`hls_download_to` 拉流：分片并发 `episode_jobs`、AES-128 分片解密、失败重试 `_http_get(tries=4)`、进度按 `_scaled_progress` 映射到全局。**实际依赖**：`requests` 2.32.4（`_http_get`）、`pycryptodome` 3.23.0（`from Crypto.Cipher import AES`，PKCS#7 去填充由本文件 `_unpad_aes` 做）、聚合影库内部模块 `juhe.net`（`parse_playlist`/`pick_variant`）——三者都是**函数内延迟导入**，不是自实现 |
 | 野果/直链 | `download_youzi` | 直链下载 + 重试 |
 | Telegram | `download_telegram` → `tdl` 子进程 | `_tg_locate` 取到消息 → `run_tdl` 下载 → 时长校验 → 重建为「剧名-集数」命名 |
 
 下载产物一律先落 `.work\` 或素材目录，校验通过才参与合并；合并完 `cleanup_downloaded` 清理。
+
+### 7.1 HLS 分片断点续传（Phase 0.1 起）
+
+- 目录：`.work\segs\<剧名-集数>-<身份指纹8位>\`，指纹 = `provider + source_id + 集号 + 分片总数`（不含会过期的 URL/token，所以 CDN 换 token 不影响续传）。
+- `manifest.json` 记 `identity`、`updated_at`、每个已完成分片的真实大小 `sizes`。
+- 复用前先比对 `identity`：对不上（换源、站点改了分片数）就清空重下；同一「剧名-集数」下别的身份目录一并清掉，避免越积越多。
+- 分片先写 `.part` 再 `os.replace` 原子改名；复用时还要求文件大小与 `sizes` 一致，写坏的会被删掉重下。
+- 整集成功 → 目录删掉；整集失败 → 目录保留、manifest 更新，下一轮只补缺的（最多 3 轮）。
+- GC 按「每集目录内最新 mtime」判断，超过 `gc_keep_hours` 才清；正在下载的目录 mtime 一直在动，不会被误删。
 
 ---
 
@@ -214,7 +233,9 @@ match_queries        生成搜索用的多组关键词
    - 新成片体积 < 旧片 → 放弃并记日志（`_old_movie_really_superseded` 会给出 `why`）；
    - 通过后才原子替换到 `item_output_dir`。
 4. 自检：时长 ≈ 旧 + 新（容差内），集数 = `have_upto + len(new)`。
-5. 收尾：`_drop_old_files`（`trash_mode=delete` → `delete_forever`，**不进回收站**）、`cleanup_downloaded`。
+5. 收尾：`_drop_old_files`（`trash_mode=delete` → `delete_forever`，**正常路径不进回收站**；但 `delete_forever` 失败时会用 `merge_core().delete_files_to_recycle_bin` 兜底，所以"永不进回收站"这句话不成立）、`cleanup_downloaded`。
+
+**替换语义（Phase 0.1 修正）**：`merge_incremental` 现在是「自检通过 → 直接 `os.replace(building, final_path)`」，不再先 `final_path.unlink()`。旧的"先删后替换"会开出「旧文件已删、新文件未落位」的窗口，此刻崩溃/断电就只剩 building，而 `finally` 还会把 building 一起清掉。注意 `os.replace` 本身在 NTFS 上是原子覆盖，多一次 `unlink` 没有任何收益。
 
 ---
 
@@ -222,7 +243,7 @@ match_queries        生成搜索用的多组关键词
 
 | 函数 | 干什么 | 触发 |
 | --- | --- | --- |
-| `gc_work_dir(max_age_hours)` | 清 `.work\` 里超龄中间件；`0` = 全清 | 每轮开跑 / 收尾 / 界面启动 |
+| `gc_work_dir(max_age_hours)` | 清 `.work\` 里超龄中间件。**不是无差别全清**：保留 `_GC_KEEP_SUFFIX`（`.py/.png/.bat/.ps1/.ico`）、`_GC_KEEP_PREFIX`（`watchlist`）与所有非 `hls_/vmerge_/tmp` 开头的目录；`segs`（断点续传分片）按"每集目录各自的最新 mtime"判断，下载中的不会被清；`max_age_hours=0` 只表示"阈值为 0（本轮之外的都算超龄）"，白名单依旧生效 | 每轮开跑 / 收尾 / 界面启动 |
 | `gc_logs` | 日志保留 `log_keep_days`（30）天；回收站清单只留 100 份 | 每轮 |
 | `delete_forever` | 直接永久删（`shutil.rmtree`/`unlink`），失败降级只读重试 | 删旧片、删素材 |
 | `scan_recycle_bin` | 遍历各盘 `$Recycle.Bin`，读 `$I` 元数据拿原始路径；**保留视频扩展名**，其余列出；`purge_own_videos=True` 时连"自己产物目录里的视频"一起删 | 每次清理 |
@@ -272,6 +293,21 @@ RES_DIR  = _MEIPASS（frozen）/ TOOL_DIR               # 只读资源（icon）
   - `VIDEO_UPDATER_JUHE_DIR`、`VIDEO_UPDATER_VIDEOMERGER_DIR`、`VIDEO_UPDATER_TDL_EXE`、`VIDEO_UPDATER_TGSEARCH_EXE`、`VIDEO_UPDATER_PYTHON`
 - 打包：`build_exe.ps1`，`--onefile --windowed --icon <绝对路径> --add-data "<绝对路径>;."`。**必须用 `pwsh` 跑**（powershell 5.1 读 UTF-8 中文会语法错）。
 - onefile 会 fork 引导进程：`Start-Process` 拿到的进程 `MainWindowHandle=0`，真实窗口在子进程里，按进程名枚举。
+
+### 12.1 运行时依赖（As-Is，实测）
+
+只写标准库是不成立的，真实情况是三条外部依赖 + 四个外部可执行文件：
+
+| 依赖 | 版本/位置 | 用在哪 | 是否进包 |
+| --- | --- | --- | --- |
+| `requests` | 2.32.4 | `_http_get` / `_http_bytes` / `_http_text`（影库与 HLS 全部走它） | 已进包（实测 exe 跑 `--engine --check` 成功） |
+| `pycryptodome` | 3.23.0 | `from Crypto.Cipher import AES`（HLS AES-128 分片解密） | 包内可见 42 个 Crypto `.pyd`；**解密路径尚未端到端实测** |
+| `juhe.net` | `D:\tools\youzi-dl\juhe\net.py` | `parse_playlist` / `pick_variant` | 随聚合影库目录提供，靠 `sys.path` 注入 |
+| `VideoMerger.merge_core` | `D:\tools\VideoMerger` | 探测、拼接、时基统一、自检 | 同上 |
+| `ffmpeg` / `ffprobe` | `D:\ffmpeg-8.0.1-full_build\bin` | 合并与探测 | 外部 |
+| `tdl.exe` / `tgsearch.exe` | `C:\tdl`、`D:\tools\telegram-downloader\bin` | Telegram 下载与频道搜索 | 外部 |
+
+因此「界面和清单管理不依赖任何东西」只对**纯清单操作**成立；一旦检查或下载，`requests` 与 `juhe.net` 就是硬依赖。
 
 ---
 

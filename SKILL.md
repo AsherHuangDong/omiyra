@@ -6,6 +6,7 @@ description: 使用与维护「视频追更管家」——按剧名每天自动�
 # 视频追更管家（Tkinter + 本地三件套）
 
 > 动手前先读同目录 `ARCHITECTURE.md`：进程模型、`items[]` 全字段、一次追更的 10 步时序、检查/合并/GC 各层函数、并发模型、打包适配、关键常量都在里面。本文件只做速查。
+> 只想知道"以后要长什么样"看 `docs/PRODUCT_ARCHITECTURE.md`（To-Be）；想知道"为什么这么改"看 `docs/PHASE_0_1_PLAN.md` 与 `docs/PRODUCTIZATION_AUDIT.md`。**两份文档不要混读**：As-Is 与 To-Be 混在一起正是上一版出错的原因。
 
 ## 工具定位
 
@@ -29,7 +30,8 @@ description: 使用与维护「视频追更管家」——按剧名每天自动�
   - `D:\tools\telegram-downloader\bin\tgsearch.exe`（频道搜索）
   - `C:\tdl\tdl.exe`（Telegram 下载）
   - `D:\ffmpeg-8.0.1-full_build\bin\{ffmpeg,ffprobe}.exe`
-- 数据文件（都在工程根/exe 旁边）：`watchlist.json`（清单+设置）、`state.json`、`progress.json`、`runs.json`、`check_cache.json`、`logs\<日期>.log`、`logs\recycle_purge_*.log`、`.work\`（临时件）、`.running.lock`
+- 数据文件（都在工程根/exe 旁边）：`watchlist.json`（清单+设置，带 `rev` 修订号）、`state.json`、`progress.json`、`runs.json`、`check_cache.json`、`logs\<日期>.log`、`logs\config-warnings.log`（清单写入冲突/降级告警）、`logs\recycle_purge_*.log`、`.work\`（临时件）、`.work\segs\<剧名-集数>-<指纹>\`（断点分片缓存 + manifest）、`.running.lock`
+- **Python 依赖（不是纯标准库）**：`requests` 2.32.4、`pycryptodome` 3.23.0（`Crypto.Cipher.AES`）、聚合影库内部模块 `juhe.net`；都是函数内延迟导入
 - 计划任务：`视频追更管家`（每日追更）、`视频追更管家-回收站自动清理`（每小时，当前账号 + 最高权限）
 
 ## 常用操作
@@ -63,7 +65,9 @@ description: 使用与维护「视频追更管家」——按剧名每天自动�
 
 ## 护栏（踩过的坑，勿回退）
 
-- **配置并发写**：引擎/子进程收尾写回必须 `save_config(cfg, keep_disk_settings=True)`，否则「每日定时」会被旧值盖回去。
+- **配置并发写**：引擎/子进程收尾写回必须 `save_config(cfg, keep_disk_settings=True)`，否则「每日定时」会被旧值盖回去。写清单一律经过 `config_lock()`（跨进程锁 + `rev`），**不要绕过它手写 `write_json`**。
+- **删条目走 `delete_item(id)`**：整份 `save_config` 覆盖会把别处新增的条目一起抹掉。
+- **合并替换不要先删**：`os.replace` 本身原子覆盖，先 `unlink` 只会开出「旧文件已删、新文件没落位」的窗口。
 - **计划任务权限**：已有的每日任务是 `/RL HIGHEST` 建的，普通权限 `schtasks /Create /F` 覆盖不了（拒绝访问）→ `register_task` 失败要自动提权重试。
 - **判定任务是否注册**：用 `schtasks /Query /FO CSV /NH` 全表找名字，不要用 `/Query /TN <具体名>`（SYSTEM 任务的 DACL 会拒）。
 - **回收站**：普通权限删不动 `$Recycle.Bin`（PermissionError），清理只能交给最高权限后台任务；非视频才删，别的视频一律留。

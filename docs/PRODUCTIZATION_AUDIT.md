@@ -354,8 +354,8 @@ PENDING → DOWNLOADED → VALIDATED → MERGED → BACKUP_CREATED → REPLACED 
 
 | # | 风险 | 依据 | 影响 | 缓解 |
 | --- | --- | --- | --- | --- |
-| R1 | 先删后替换的丢片窗口 | `:2770-2774` | 用户成片彻底丢失 | Phase 3 第一条修；改用两次 `os.replace` + 恢复点 |
-| R2 | 配置整份覆盖、约束只在 UI 层 | `save_config` `:568`、`gui.py:515` | 清单被旧副本覆盖，条目消失 | 迁 SQLite，行级更新 + 单写事务 |
+| R1 | 先删后替换的窗口 | `:2770-2774` | ~~用户成片彻底丢失~~ → **更正**（见 §15.1）：丢的是「与目标同名的既存文件」，旧片同名时会先改名为 `*_new.mp4` 规避；但崩溃时目标与 `building` 会同时消失 | ✅ Phase 0.1 已修：去掉 `unlink`，直接 `os.replace`（原子覆盖） |
+| R2 | 配置整份覆盖、约束只在 UI 层 | `save_config` `:568`、`gui.py:515` | 清单被旧副本覆盖，条目消失 | ✅ Phase 0.1 已缓解：跨进程锁 + `rev` + 旧快照并集 + `delete_item`；彻底解决仍靠 Phase 1 SQLite 行级更新 |
 | R3 | HLS AES 解密未真机验证 | `:1580` `from Crypto.Cipher import AES` | 加密分片的源在打包版可能整集下载失败 | 用一个真实有 AES-128 的源跑一次 `--check`+单集下载验证；打包加 `--hidden-import` 保障 |
 | R4 | 依赖聚合影库内部模块 `juhe.net` | `:1581`、`merge_core()` `:629` | 上游改内部 API 即断，且新用户必须同时装三个工程 | Provider 化时把 HLS 解析收敛为本项目自有实现或 pin 版本 |
 | R5 | 个人路径进默认配置 | `:149-150`、`:508-509` | 别人装完指向 `F:\girls`、`C:\Users\黄东\...` | 首次启动向导 + 空默认值 |
@@ -363,7 +363,7 @@ PENDING → DOWNLOADED → VALIDATED → MERGED → BACKUP_CREATED → REPLACED 
 | R7 | 全局缓存单例 | §3.2 | 任何并行化改造都会出现不可复现的错乱 | 收敛为带锁的 CacheRegistry |
 | R8 | 站点/频道可用性波动 | 实测：`1a2ae1b166c-78823` 今日柚子站解析失败、靠野果兜底 | 单源失效即漏追 | 源健康度 SLI + 多源交叉验证（后续版本） |
 | R9 | 计划任务权限 | `register_task` 提权重试、`schtasks /Query /TN` 对 SYSTEM 任务报拒绝访问 | 定时不生效、回收站清不掉 | 保持"当前账号 + HIGHEST"、判定用全表查询（已有实现，勿回退） |
-| R10 | 断点分片目录不在垃圾回收白名单内 | 工作副本改动把分片放 `.work\segs\<剧名-集数>\`，而 `gc_work_dir` 只清 `_GC_DIR_PREFIX = ("hls_","vmerge_","tmp")`（`:2935`） | 下载失败的集，分片会永久留在 `.work\segs`，逐集累积 | 把 `segs` 加进 `_GC_DIR_PREFIX`，或给断点缓存单独设保留天数（见 §14） |
+| R10 | 断点分片目录不在垃圾回收白名单内 | 工作副本改动把分片放 `.work\segs\<剧名-集数>\`，而 `gc_work_dir` 只清 `_GC_DIR_PREFIX = ("hls_","vmerge_","tmp")`（`:2935`） | 下载失败的集，分片会永久留在 `.work\segs`，逐集累积 | ✅ Phase 0.1 已修：`segs` 单独分支按「每集目录最新 mtime」清理，并给缓存加 manifest 身份 + 大小校验（见 §15.3） |
 
 ---
 
@@ -490,3 +490,43 @@ watchlist.json 130,774 B / state.json 21,804 B / runs.json 1,026,544 B / check_c
 ```
 
 审计执行人：Doubao（MainAgent）｜ 报告位置：`docs/PRODUCTIZATION_AUDIT.md`｜ 未修改任何业务代码
+
+---
+
+## 15. Phase 0.1 执行记录与更正（2026-12-27）
+
+> 本章是**事后补记**：审计本身已完成，这里记录三件事——更正一处说过头的描述、落地了四处安全修复、以及它们各自的实测证据。
+> 对齐文档见 `docs/PHASE_0_1_PLAN.md`，目标架构见 `docs/PRODUCT_ARCHITECTURE.md`。
+
+### 15.1 更正：R1 的影响面被高估
+
+原文写「整部剧成片彻底丢失」，复核代码后不成立：`merge_incremental` 在 `final_path.exists() and old_file and final_path.samefile(old_file)` 时会改用 `*_new.mp4`，旧成片不会进入 `unlink` 分支。
+
+准确表述：**丢的是「与目标同名的既存文件」**（例如用户自己放进去的同名成片、或上次崩溃残留），崩溃时该文件与 `building` 会同时消失。
+修复方式也与最初的「两次 `os.replace`」不同——ChatGPT 指出两次 `replace` 之间仍有「正式路径不存在」窗口，除非配状态机与启动恢复，否则不如只去掉 `unlink`。**最终采用后者**，备份与事务留给 Phase 3。
+
+### 15.2 已落地的四处修复
+
+| 位置 | 改了什么 |
+| --- | --- |
+| `merge_incremental` | 去掉 `final_path.unlink()`，改为「自检通过 → 直接 `os.replace`」。失败时旧片原样保留，`building` 由 `finally` 清掉 |
+| `config_lock` / `save_config` / `delete_item` | 跨进程锁（独占锁文件 + 90 秒陈旧接管）、`rev` 自增、界面写回遇版本不一致按 id 并集、拿不到锁降级写入并记 `logs/config-warnings.log`；界面「删除」改走 `delete_item(id)`，不再整份覆盖 |
+| `hls_download_to` | 分片缓存目录带身份指纹（provider + source + 集号 + 分片数），`manifest.json` 记身份与每片大小；分片 `.part` → `os.replace`；复用时大小不符即重下；换源或分片数变化则清空重下，并清掉同集旧身份目录 |
+| `gc_work_dir` | `segs` 单独分支：按每集目录的最新 mtime 判断，只有整集都超时才删；目录空了连 `segs` 一起回收 |
+
+### 15.3 实测证据
+
+```
+python tests\test_phase01.py     → 23 项全过（合并替换 5 类故障 + 清单写入 7 类，含并发 30 轮）
+python tests\test_seg_cache.py   → 15 项全过（离线：断点保留 / 只补缺片 / 换源清空 / GC 边界）
+python video_updater.py --check --item 1a2ae1b166c-78823
+   → exit=0，6.1s，[柚子短剧] 共 4 集 … 已是最新：本地第 4 集，站点第 4 集
+watchlist.json → items=134（与备份一致，零增零减），新增 rev=2；无残留锁文件
+```
+
+### 15.4 仍未验证 / 仍未解决
+
+- **HLS AES-128 解密路径**在打包版里尚未端到端跑过（只有「Crypto 已进包」这一个证据）。
+- 配置并发保护只在单机双进程范围内成立；多实例同时写仍是「锁 + 并集」的缓解，不是数据库级保证 → Phase 1 彻底解决。
+- 合并仍是「先建后换」，没有备份与崩溃恢复 → Phase 3。
+
