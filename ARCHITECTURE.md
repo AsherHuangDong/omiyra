@@ -327,6 +327,24 @@ match_queries        生成搜索用的多组关键词
 
 为什么条目级不并行：每条都要回写 `have_upto`/`merged_file` 到同一份 `watchlist.json`，并发生成写冲突；而且下载带宽是共享的，多开只增加失败率。真正的加速手段是**缓存 + 预读**（130 部从 72s 降到 ~30s 就是这么来的），不是多线程堆并发。
 
+### 10.1 待跑队列（v1.12.0 · `engine/pending.py`）
+
+任务在跑的时候用户还想继续添加，但**不能起第二个 worker**：两个 worker 会抢同一份
+`.work` 中间件、同一份日志与同一批下载分片。所以"能继续加"做成排队：
+
+1. `add_item` 不再被 `_guard_running()` 拦住；新条目先 `repo.save_config` 落盘
+   （写盘有跨进程锁 + rev 并集，worker 收尾写回不会把它抹掉）。
+2. `_start_or_queue(item_id, name)`：`core.running_pid()` 为 0 就直接 `start_task`；
+   不为 0 就把 id 放进 `self.pending_ids`（内存列表，纯函数 `pending.add` 去重）。
+3. `_refresh_monitor` 每 800ms 轮询，检测到 `_was_running and not running` 且队列非空 →
+   `_run_next_pending()`：出队首 → 条目已被删/已停用则跳过 → `start_task(only_id=…)`；
+   起不来（worker 还没退干净）就把 id 放回队首，下一轮再试。
+4. 可见性：清单「上次结果」列写「排队中（第 N 位）」+ `queued` tag 浅蓝底；
+   状态栏由 `_update_status_bar` 拼「排队 N 条：…」；实时日志 `_ui_note` 补一行。
+5. 语义边界：`stop_task` 主动停止会 `pending.clear()`（停完不该自己又开跑）；
+   `delete_item` 会用 `pending.drop` 把该 id 从队列里摘掉；队列不落盘，
+   界面关掉即失效，清单本身不受影响。
+
 ---
 
 ## 11. 定时任务

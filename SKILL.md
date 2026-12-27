@@ -62,6 +62,7 @@ description: 使用与维护「视频追更管家」——按剧名每天自动�
   - 垃圾回收：`gc_work_dir(max_age_hours=0)`、`gc_logs`、`delete_forever`、`scan_recycle_bin` / `purge_recycle_bin` / `purge_task_exists` / `run_purge_task` / `register_purge_task`
 - `engine/episodes.py`（v1.10.0 集级账本）：`write` / `load` / `missing` / `summary` / `rows_from_segments` / `record_merge` / `estimate_from_duration` / `rebuild_from_logs`。`episode` 表（schema v7，只增不改）；界面是清单页右键「看集表…」（`EpisodeLedgerDialog`）
 - `engine/family.py`（v1.11.0 版本族谱）：`parts` / `build` / `family_of` / `describe` / `conflicts`。基名 = `normalize_title(strip_season(split_title_tag(name)[0]))`，版本标记与季各自独立成条；界面是清单页右键「看族谱…」（`FamilyDialog`），体检报「同族重复」。**改 `split_title_tag` 必跑 `tests/test_family_tree.py`**
+- `engine/pending.py`（v1.12.0 待跑队列）：`add` / `take` / `drop` / `clear` / `label`。运行中新增的条目不另起 worker，进 `App.pending_ids`，本轮结束由 `_run_next_pending()` 接上；队列只在界面内存里，`stop_task` 会清空
 - `gui.py`：`App`（三标签页）、`SmartAddDialog`（一个剧名 + 资源库）、`center_window()`、`_silent_gc()`（启动静默清理）、`setup_daily()` / `register_task()` / `query_task_time()`
 - `app.py`：`--engine` 转发到 `video_updater.main()`，并把 `None` 的 stdout/stderr 接到 devnull
 

@@ -43,6 +43,7 @@ from engine import audit as audit_engine
 from engine import episodes as ep_engine
 from engine import verify as verify_mod
 from engine import family as family_mod
+from engine import pending as pending_mod
 # 界面层：颜色/字号/间距令牌与全部 ttk 样式都收在 ui.theme 里（A 方案·渐进换皮）
 from ui import theme as ui_theme
 from ui import widgets as ui_w
@@ -267,6 +268,9 @@ class App:
         self.last_items_sig = ""
         self.last_runs_sig = ""
         self.stop_requested_at = 0.0
+        # 运行中新增的条目排在这里，当前这轮结束后由界面接上（始终只有一个 worker）
+        self.pending_ids: list[str] = []
+        self._was_running = False
 
         root.title(APP_TITLE)
         center_window(root, 1180, 820)
@@ -767,6 +771,8 @@ class App:
         # 行色收进 theme 令牌：这两处原来各写一遍裸十六进制，改主题时要满文件找
         self.tree.tag_configure("off", foreground=ui_theme.INK_DIM)
         self.tree.tag_configure("behind", foreground=ui_theme.WARN)
+        # 待跑队列里的条目：品牌浅蓝底，和"落后要更新"的橙色区分开
+        self.tree.tag_configure("queued", background=ui_theme.BRAND_SOFT)
         self.list_empty = ui_w.empty_state(
             frame, "追更清单还是空的",
             "点上方「添加」输入剧名，或「自动匹配片源」找本地剧",
@@ -2527,6 +2533,12 @@ class App:
             if behind:
                 tags.append("behind")
                 behind_n += 1
+            note_text = item.get("last_result") or item.get("note") or ""
+            # 队列里的条目在「上次结果」列直接写排队名次：添加完马上能看见"我在后面等"
+            if str(item.get("id")) in (self.pending_ids or []):
+                tags.append("queued")
+                pos = self.pending_ids.index(str(item["id"])) + 1
+                note_text = f"排队中（第 {pos} 位）" + (f" · {note_text}" if note_text else "")
             self.tree.insert("", "end", iid=item["id"], values=(
                 "是" if item.get("enabled") else "否",
                 item.get("name") or "",
@@ -2535,7 +2547,7 @@ class App:
                 latest_text,
                 source,
                 # 还没跑过检查时，把备注（比如自动匹配的「疑似…请核对」）显示出来
-                item.get("last_result") or item.get("note") or "",
+                note_text,
             ), tags=tuple(tags))
         self._toggle_overlay(getattr(self, "list_empty", None), not self.cfg["items"])
         with contextlib.suppress(Exception):
@@ -2676,34 +2688,86 @@ class App:
 
         加完直接开跑这一条（检查→下载→合并），不用再点「开始追更」；
         清单里已经有同一部剧时不再重复添加，改成追更已有那条。
+
+        任务正在跑的时候也**允许继续添加**：新条目落盘后进待跑队列，
+        本轮结束由界面自动接着跑（不另起第二个 worker，避免两个进程抢中间件）。
         """
-        if self._guard_running():
-            return
         dlg = SmartAddDialog(self.root, self.cfg)
         if not dlg.result:
             return
         new = dlg.result
         name = (new.get("name") or "").strip()
         dup, score = core.find_same_item(self.cfg, name, int(new.get("season") or 1))
+        running = bool(core.running_pid())
         if dup:
             have = int(dup.get("have_upto") or 0)
             state_text = f"本地已到第 {have} 集" if have else "本地还没有集数"
             self.refresh_table()
             self._focus_item(dup["id"])
-            messagebox.showinfo(
-                APP_TITLE,
-                f"「{dup.get('name')}」已经在清单里了（{state_text}），没有重复添加。\n\n"
-                f"要给它加别的片源就点「编辑」在条目里加；\n"
-                f"现在直接开始追更这一条。",
-                parent=self.root)
-            self.start_task(check_only=False, only_id=dup["id"])
+            if not running:
+                messagebox.showinfo(
+                    APP_TITLE,
+                    f"「{dup.get('name')}」已经在清单里了（{state_text}），没有重复添加。\n\n"
+                    f"要给它加别的片源就点「编辑」在条目里加；\n"
+                    f"现在直接开始追更这一条。",
+                    parent=self.root)
+            self._start_or_queue(dup["id"], str(dup.get("name") or name), state_text)
             return
         self.cfg["items"].append(new)
         repo.save_config(self.cfg, keep_disk_settings=True)
         self.refresh_table()
         self._focus_item(new["id"])
+        self._start_or_queue(new["id"], name)
+
+    def _start_or_queue(self, item_id: str, name: str, extra: str = "") -> None:
+        """有空跑就立刻跑这一条；正在跑就排到队尾，本轮结束后自动接上。"""
+        item_id = str(item_id or "")
+        if not item_id:
+            return
+        if core.running_pid():
+            self.pending_ids = pending_mod.add(self.pending_ids, item_id)
+            self.status_var.set(
+                f"「{name}」已加入清单{('（' + extra + '）') if extra else ''}，"
+                f"排在当前任务之后（{len(self.pending_ids)} 条等待）")
+            self._ui_note(f"待跑队列 +1：《{name}》 当前任务结束后自动开始。")
+            self.refresh_table()          # 让清单里这一行显示"排队中（第 N 位）"
+            self._focus_item(item_id)
+            return
         self.status_var.set(f"已添加「{name}」，正在检查并追更…")
-        self.start_task(check_only=False, only_id=new["id"])
+        self.start_task(check_only=False, only_id=item_id)
+
+    def _ui_note(self, text: str) -> None:
+        """往运行监控的实时日志里补一行界面自己的提示（不落盘、不打断）。"""
+        try:
+            self.log_text.configure(state="normal")
+            self.log_text.insert("end", f"[界面] {text}\n")
+            self.log_text.configure(state="disabled")
+            self.log_text.see("end")
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _run_next_pending(self) -> None:
+        """上一轮刚结束：把队首那一条接着跑（同一时刻仍然只有一个 worker）。"""
+        while self.pending_ids:
+            item_id, rest = pending_mod.take(self.pending_ids)
+            self.pending_ids = rest
+            item = next((i for i in self.cfg["items"] if str(i.get("id") or "") == item_id), None)
+            if item is None:
+                self._ui_note(f"队列里的条目已经不在清单里，跳过（{len(self.pending_ids)} 条还在等）")
+                continue
+            name = str(item.get("name") or item_id)
+            if not item.get("enabled"):
+                self._ui_note(f"《{name}》被停用了，跳过不跑")
+                continue
+            self._ui_note(f"接着跑队列里的：《{name}》（后面还有 {len(self.pending_ids)} 条）")
+            self.status_var.set(f"接着追更「{name}」…")
+            self.refresh_table()          # 队首出队后，清单里的"排队中"名次要跟着变
+            if self.start_task(check_only=False, only_id=item_id):
+                return
+            # 起不来（多半是 worker 还没退干净）：放回队首，下一轮再试，别把条目弄丢
+            self.pending_ids = pending_mod.add(self.pending_ids, item_id)
+            self._ui_note(f"《{name}》这次没起来，留在队列里等下一次")
+            return
 
     def edit_item(self) -> None:
         item = self.selected_item()
@@ -2728,6 +2792,8 @@ class App:
         if not messagebox.askyesno(APP_TITLE, f"从清单里删除「{item['name']}」？\n（不会删除任何视频文件）"):
             return
         repo.delete_item(item["id"], self.cfg)
+        # 它要是在待跑队列里，一起拿掉，免得排到它时找不到条目
+        self.pending_ids = pending_mod.drop(self.pending_ids, str(item.get("id") or ""))
         self.refresh_table()
 
     # ------------------------------------------------------------ 行右键菜单
@@ -2849,8 +2915,7 @@ class App:
         title = str(values[0]).strip()
         if not title:
             return
-        if self._guard_running():
-            return
+        # 这里只往清单里加一条，不启动任务：运行中也可以加（写盘有跨进程锁与 id 并集）
         try:
             season = int(values[1] or 1)
         except (TypeError, ValueError):
@@ -2875,18 +2940,18 @@ class App:
         self.status_var.set(f"已把「{title}」加入追更清单")
 
     # ------------------------------------------------------------ 启动/停止
-    def start_task(self, check_only: bool, only_id: str = "") -> None:
+    def start_task(self, check_only: bool, only_id: str = "") -> bool:
         pid = core.running_pid()
         if pid:
             messagebox.showinfo(APP_TITLE, f"已经有一个任务在跑（PID {pid}）。\n在「运行监控」里能看到它。")
             self.nb.select(self.tab_monitor)
-            return
+            return False
         enabled = [i for i in self.cfg["items"] if i.get("enabled")]
         if only_id:
             enabled = [i for i in self.cfg["items"] if i["id"] == only_id] or enabled
         if not enabled:
             messagebox.showinfo(APP_TITLE, "没有启用的条目。先编辑条目并勾选「启用」。")
-            return
+            return False
         self._sync_settings()
 
         # 文件名在资源管理器里改过的话，先对账再跑，否则会守着不存在的旧路径
@@ -2911,7 +2976,7 @@ class App:
                              close_fds=True)
         except Exception as exc:  # noqa: BLE001
             messagebox.showerror(APP_TITLE, f"启动失败：{exc}")
-            return
+            return False
 
         self.nb.select(self.tab_monitor)
         if not check_only:
@@ -2929,6 +2994,7 @@ class App:
         self._paint_stats([])
         self.last_items_sig = ""
         self.root.after(800, self.poll_once_soon)
+        return True
 
     def poll_once_soon(self) -> None:
         self._tail_log()
@@ -2946,6 +3012,11 @@ class App:
                        capture_output=True,
                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         self.stop_requested_at = time.time()
+        # 主动停止 = 不想再跑了：排队中的条目一起取消（否则停完又自己开跑，吓人）
+        if self.pending_ids:
+            gone = len(self.pending_ids)
+            self.pending_ids = pending_mod.clear()
+            self._ui_note(f"已停止，排队中的 {gone} 条一并取消（还可以再点「开始追更」）")
         self.action_var.set("正在停止…")
 
     def setup_daily(self) -> None:
@@ -3165,6 +3236,12 @@ class App:
         prog = core.load_progress()
         running = pid > 0
         self._sync_buttons(running)
+        # 排队接续：上一轮刚结束、队列里还有条目 → 立刻开下一条（同一个 worker 位置）
+        if self._was_running and not running and self.pending_ids:
+            self._run_next_pending()
+            pid = core.running_pid()
+            running = pid > 0
+        self._was_running = running
 
         if running:
             self.badge.configure(text=f"● 运行中 · {pid}", foreground="#9CC3E8")
@@ -3420,8 +3497,10 @@ class App:
     def _sync_buttons(self, running: bool) -> None:
         edit_state = "disabled" if running else "normal"
         # 编辑/删除已不在工具栏，这两个按钮对象也随之取消（改走行右键菜单）
-        for btn in (self.btn_scan, self.btn_match, self.btn_add):
+        for btn in (self.btn_scan, self.btn_match):
             btn.configure(state=edit_state)
+        # 「添加」运行中也保持可用：新增的条目进待跑队列，本轮结束自动接上
+        self.btn_add.configure(state="normal")
         self.btn_run.configure(state=edit_state)
         self.btn_check.configure(state=edit_state)
         self.btn_stop.configure(state="normal" if running else "disabled")
@@ -3582,12 +3661,14 @@ class App:
             self.head_daily_var.set(head_text)
         enabled = sum(1 for i in self.cfg["items"] if i.get("enabled"))
         total = len(self.cfg["items"])
-        # 文案按"上次 → 清单/规则 → 定时 → 进度文件"排，括号与冒号一律省掉：
+        # 文案按"上次 → 清单/规则 → 定时 → 排队 → 进度文件"排，括号与冒号一律省掉：
         # 状态栏只有 9pt，字符越少越不会在窄窗下被截断
-        self.status_var.set(
-            f"{last_text} · 清单 {enabled}/{total} · {self._rule_count_text()}"
-            f" · {daily_text} · 进度 progress.json"
-        )
+        bits = [last_text, f"清单 {enabled}/{total}", self._rule_count_text(), daily_text]
+        queue_text = pending_mod.label(self.pending_ids, self.cfg["items"], limit=1)
+        if queue_text:
+            bits.append(queue_text)          # 运行中排着的条目要一直看得见
+        bits.append("进度 progress.json")
+        self.status_var.set(" · ".join(bits))
         self.status_tail_var.set(f"日志 {core.LOG_DIR}")
 
     def first_run(self) -> None:
