@@ -25,11 +25,11 @@ shared/               契约与 schema
 packaging/            构建与安装：build_icon.py、version_info.txt、install.ps1、
                       uninstall.ps1、brand_migrate.ps1
 assets/               omiyra.ico 与各尺寸 PNG/SVG（由 build_icon.py 生成）
-tests/                八套测试
+tests/                九套测试
 docs/                 10 份规范 + 各阶段方案与审查报告
 ```
 
-## 3. 测试（八套，287 项）
+## 3. 测试（九套，294 项）
 
 ```powershell
 $py = 'C:\Users\黄东\AppData\Local\Programs\Python\Python312\python.exe'
@@ -41,7 +41,12 @@ $py = 'C:\Users\黄东\AppData\Local\Programs\Python\Python312\python.exe'
 & $py tests\test_p4_tasks.py           # 51
 & $py tests\test_p4_engine_wiring.py   # 4
 & $py tests\test_p5_files.py           # 81
+& $py tests\test_p7_gate.py            # 7（同源闸门 / 并发检查 / 索引库路径）
 ```
+
+`tests/test_p7_gate.py` 里的"索引库跟着数据目录走"是给打包版兜底的回归：
+`storage/database.py` 的默认路径必须等于 `core.TOOL_DIR/library.db`，不能落到 `_internal\`。
+界面逻辑（设置校验、任务页重试分支）用 `.work/test_p7_ui.py` 离线跑，不并入版本库。
 
 用 `VIDEO_UPDATER_TASKS` 指向临时目录做数据隔离；不要在测试里删真实素材。
 改完先 `& $py -m compileall -q <改过的文件>`，再跑受影响的那几套。
@@ -65,6 +70,9 @@ pwsh -File packaging\install.ps1 -WhatIf  # 只打印步骤
   会一路拆错参；`install.ps1` 里的 `Invoke-App` 已统一处理，别绕开它。
 - 计划任务跑 exe 时必须 `--engine`：`OMIYRA.exe --quiet` 会被当成"打开界面"。
 - `--set-aumid` / `--inspect` 都不会弹异常框（异常写日志），否则会卡死安装器。
+- 索引库路径必须跟着 `TOOL_DIR`（`storage.default_db_path()`）；**别改回 `__file__` 推算**，
+  onedir 下那会算到 `_internal\library.db`，界面和引擎各用一个库，任务页永远空。
+- 版本号要一起改四处：`brand.VERSION`、`packaging/version_info.txt`、`CHANGELOG.md`、git tag。
 
 ## 5. 提交与发布
 
