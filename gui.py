@@ -268,8 +268,8 @@ class App:
         ttk.Label(headbox, text=brand.SLOGAN, style="Sub.TLabel",
                   background=surf).pack(side="left", padx=(m.gap, 0), pady=(5, 0))
         ttk.Label(headbox, text=brand.SLOGAN_EN, style="Sub.TLabel",
-                  background=surf, foreground="#9AA09A").pack(side="left", padx=(8, 0),
-                                                              pady=(5, 0))
+                  background=surf, foreground=T.INK_DIM).pack(side="left", padx=(8, 0),
+                                                               pady=(5, 0))
         self.badge = ttk.Label(headbox, text="○ 空闲", style="Badge.TLabel",
                                background=surf, foreground=T.INK_DIM)
         self.badge.pack(side="right", pady=(3, 0))
@@ -2627,10 +2627,20 @@ class ItemDialog:
         self.win = tk.Toplevel(parent)
         self.win.title("编辑追更条目" if item else "添加追更条目")
         self.win.transient(parent)
-        center_window(self.win, 640, 580, parent)
+        center_window(self.win, 640, 640, parent)
         self.win.grab_set()
+        ui_theme.style_dialog(self.win)
 
         pad = {"padx": 12, "pady": 6}
+        # footer 先 pack 到底部：表单 16 行在 580 高里已经放不下，
+        # 原先把 footer 放在 body 的 grid 末尾，按钮会被整体裁到窗口外
+        footer = ttk.Frame(self.win, padding=(14, 0, 14, 12))
+        footer.pack(side="bottom", fill="x")
+        # 主操作贴最右（Windows 惯例）：先 pack 的贴边，所以保存先 pack
+        ttk.Button(footer, text="保存", width=9, style="Accent.TButton",
+                   command=self._save).pack(side="right")
+        ttk.Button(footer, text="取消", width=9,
+                   command=self.win.destroy).pack(side="right", padx=(0, 8))
         body = ttk.Frame(self.win, padding=14)
         body.pack(fill="both", expand=True)
 
@@ -2710,11 +2720,6 @@ class ItemDialog:
         ttk.Label(body, text="备注").grid(row=15, column=0, sticky="w", **pad)
         ttk.Entry(body, textvariable=self.note_var, width=44).grid(row=15, column=1, columnspan=3,
                                                                    sticky="we", **pad)
-
-        footer = ttk.Frame(body)
-        footer.grid(row=16, column=0, columnspan=4, sticky="e", pady=(16, 0))
-        ttk.Button(footer, text="取消", width=9, command=self.win.destroy).pack(side="right")
-        ttk.Button(footer, text="保存", width=9, command=self._save).pack(side="right", padx=(0, 8))
 
         body.columnconfigure(1, weight=1)
         self._toggle()
@@ -2822,7 +2827,15 @@ class SmartAddDialog:
         self.win.transient(parent)
         center_window(self.win, 820, 540, parent)
         self.win.grab_set()
+        ui_theme.style_dialog(self.win)
         self.win.protocol("WM_DELETE_WINDOW", self._close)
+
+        # 表格是弹性区，footer 必须在它之前 pack 到底部，否则会被表格挤成 0 高
+        footer = ttk.Frame(self.win, padding=(14, 0, 14, 12))
+        footer.pack(side="bottom", fill="x")
+        ttk.Button(footer, text="添加选中", width=10, style="Accent.TButton",
+                   command=self._add).pack(side="right")
+        ttk.Button(footer, text="取消", width=9, command=self._close).pack(side="right", padx=(0, 8))
 
         body = ttk.Frame(self.win, padding=14)
         body.pack(fill="both", expand=True)
@@ -2869,6 +2882,11 @@ class SmartAddDialog:
             self.tv.column(col, width=width, anchor=anchor)
         self.tv.pack(fill="both", expand=True)
         self.tv.bind("<Double-1>", lambda e: self._add())
+        # 空表格先给一句人话：不然一进来就是一片白，像界面没加载完
+        self.tv_empty = ui_w.empty_state(
+            self.tv, "还没有候选", "填剧名回车，搜到的剧会列在这里", icon=36,
+            bg=ui_theme.SURFACE)
+        self.tv_empty.place(relx=0.5, rely=0.42, anchor="center")
 
         self.local_var = tk.BooleanVar(value=False)
         loc = ttk.Frame(body)
@@ -2878,11 +2896,6 @@ class SmartAddDialog:
         self.chk_local = ttk.Checkbutton(loc, text="接着往后续集", variable=self.local_var,
                                          state="disabled")
         self.chk_local.pack(side="right")
-
-        footer = ttk.Frame(body)
-        footer.pack(fill="x", pady=(14, 0))
-        ttk.Button(footer, text="取消", width=9, command=self._close).pack(side="right")
-        ttk.Button(footer, text="添加选中", width=10, command=self._add).pack(side="right", padx=(0, 8))
 
         self.win.wait_window()
 
@@ -2923,6 +2936,7 @@ class SmartAddDialog:
             self.ent_chat.focus_set()
             return
         self.btn_search.configure(state="disabled")
+        self.tv_empty.place_forget()
         self.tv.delete(*self.tv.get_children())
         self.hits = []
         self.local = None
@@ -3062,6 +3076,7 @@ class AboutDialog:
         self.win.transient(app.root)
         center_window(self.win, 620, 460, app.root)
         self.win.grab_set()
+        ui_theme.style_dialog(self.win)
         frame = ttk.Frame(self.win, padding=20)
         frame.pack(fill="both", expand=True)
 
@@ -3147,13 +3162,15 @@ class SettingsDialog:
         self.win.transient(app.root)
         center_window(self.win, 860, 620, app.root)
         self.win.grab_set()
+        ui_theme.style_dialog(self.win)
 
         body = ttk.Frame(self.win, padding=16)
         body.pack(fill="both", expand=True)
-        left = ttk.LabelFrame(body, text="目录与清理", padding=12)
-        left.pack(side="left", fill="both", expand=True, padx=(0, 8))
-        right = ttk.LabelFrame(body, text="性能与可靠性", padding=12)
-        right.pack(side="left", fill="both", expand=True)
+        # clam 下 LabelFrame 的标题会压着边框线，换成自绘 section（同主界面卡片）
+        left_card, left = ui_w.section(body, "目录与清理", padding=(12, 10))
+        left_card.pack(side="left", fill="both", expand=True, padx=(0, 8))
+        right_card, right = ui_w.section(body, "性能与可靠性", padding=(12, 10))
+        right_card.pack(side="left", fill="both", expand=True)
 
         # ---- 左栏：目录、画质、清理
         self.lib_var = tk.StringVar(value=s.get("library_dir") or "")
@@ -3229,9 +3246,10 @@ class SettingsDialog:
         foot = ttk.Frame(self.win, padding=(16, 0, 16, 14))
         foot.pack(fill="x")
         self.err_var = tk.StringVar(value="")
-        ttk.Label(foot, textvariable=self.err_var, foreground="#b91c1c",
+        ttk.Label(foot, textvariable=self.err_var, foreground=ui_theme.DANGER,
                   wraplength=560).pack(side="left")
-        ttk.Button(foot, text="保存", command=self.save).pack(side="right")
+        ttk.Button(foot, text="保存", style="Accent.TButton",
+                   command=self.save).pack(side="right")
         ttk.Button(foot, text="取消", command=self.win.destroy).pack(side="right", padx=(0, 6))
         ttk.Button(foot, text="关于", command=lambda: AboutDialog(self.app)).pack(side="right", padx=(0, 12))
 
@@ -3324,8 +3342,8 @@ class WelcomeWizard:
         self.tree.column("#0", width=180, stretch=False)
         self.tree.column("state", width=80, stretch=False)
         self.tree.column("path", width=440)
-        self.tree.tag_configure("bad", foreground="#b91c1c")
-        self.tree.tag_configure("ok", foreground="#15803d")
+        self.tree.tag_configure("bad", foreground=ui_theme.DANGER)
+        # 找到的项不再染绿：整屏绿字之后，"缺（必需）"那几行就不显眼了
         sb = ttk.Scrollbar(table, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.pack(side="left", fill="both", expand=True)
@@ -3360,6 +3378,7 @@ class WelcomeWizard:
                    command=lambda: self._finish(then_scan=True)).pack(side="right")
         self.win.protocol("WM_DELETE_WINDOW", lambda: self._finish(then_scan=False))
         self.win.grab_set()
+        ui_theme.style_dialog(self.win)
         self._refresh()
 
     def _pick(self, var: tk.StringVar) -> None:
@@ -3425,6 +3444,7 @@ class SimpleAsk:
         self.win.transient(parent)
         center_window(self.win, 380, 160, parent)
         self.win.grab_set()
+        ui_theme.style_dialog(self.win)
         frame = ttk.Frame(self.win, padding=16)
         frame.pack(fill="both", expand=True)
         ttk.Label(frame, text=prompt).pack(anchor="w")
@@ -3434,8 +3454,9 @@ class SimpleAsk:
         entry.focus_set()
         row = ttk.Frame(frame)
         row.pack(fill="x")
-        ttk.Button(row, text="取消", command=self.win.destroy).pack(side="right")
-        ttk.Button(row, text="确定", command=self._ok).pack(side="right", padx=(0, 8))
+        ttk.Button(row, text="确定", style="Accent.TButton",
+                   command=self._ok).pack(side="right")
+        ttk.Button(row, text="取消", command=self.win.destroy).pack(side="right", padx=(0, 8))
         self.win.bind("<Return>", lambda e: self._ok())
         self.win.wait_window()
 
@@ -3540,6 +3561,7 @@ class SourceDialog:
         self.win.transient(parent)
         center_window(self.win, 640, 430, parent)
         self.win.grab_set()
+        ui_theme.style_dialog(self.win)
 
         body = ttk.Frame(self.win, padding=14)
         body.pack(fill="both", expand=True)
@@ -3591,9 +3613,9 @@ class SourceDialog:
 
         footer = ttk.Frame(body)
         footer.grid(row=8, column=0, columnspan=3, sticky="we", pady=(14, 0))
-        ttk.Button(footer, text="取消", width=9, command=self._close).pack(side="right")
         ttk.Button(footer, text="保存", width=9, style="Accent.TButton",
-                   command=self._save).pack(side="right", padx=(0, 8))
+                   command=self._save).pack(side="right")
+        ttk.Button(footer, text="取消", width=9, command=self._close).pack(side="right", padx=(0, 8))
 
         body.columnconfigure(1, weight=1)
         self._sync_fields()
@@ -3649,9 +3671,16 @@ class RuleDialog:
         self.win = tk.Toplevel(parent)
         self.win.title("编辑规则" if rule else "新增规则")
         self.win.transient(parent)
-        center_window(self.win, 680, 520, parent)
+        center_window(self.win, 680, 580, parent)
         self.win.grab_set()
+        ui_theme.style_dialog(self.win)
 
+        # 同 ItemDialog：footer 固定底部，避免行数一多按钮被裁出窗口
+        footer = ttk.Frame(self.win, padding=(14, 0, 14, 12))
+        footer.pack(side="bottom", fill="x")
+        ttk.Button(footer, text="保存", width=9, style="Accent.TButton",
+                   command=self._save).pack(side="right")
+        ttk.Button(footer, text="取消", width=9, command=self._close).pack(side="right", padx=(0, 8))
         body = ttk.Frame(self.win, padding=14)
         body.pack(fill="both", expand=True)
         pad = {"padx": 10, "pady": 5}
@@ -3721,12 +3750,6 @@ class RuleDialog:
             anchor="w", pady=(4, 0))
         self.naming.trace_add("write", lambda *_: self._refresh_naming_hint())
         self._refresh_naming_hint()
-
-        footer = ttk.Frame(body)
-        footer.grid(row=base + 2, column=0, columnspan=3, sticky="we", pady=(14, 0))
-        ttk.Button(footer, text="取消", width=9, command=self._close).pack(side="right")
-        ttk.Button(footer, text="保存", width=9, style="Accent.TButton",
-                   command=self._save).pack(side="right", padx=(0, 8))
 
         body.columnconfigure(1, weight=1)
         self.win.wait_window()
@@ -3799,8 +3822,10 @@ class RuleTestDialog:
         self.win = tk.Toplevel(parent)
         self.win.title("规则测试（不建任务）")
         self.win.transient(parent)
-        center_window(self.win, 720, 540, parent)
+        # 720 宽装不下「标题/文件名/大小/来源」这一行（来源下拉被切到窗口外），放到 820
+        center_window(self.win, 820, 560, parent)
         self.win.grab_set()
+        ui_theme.style_dialog(self.win)
 
         body = ttk.Frame(self.win, padding=14)
         body.pack(fill="both", expand=True)
@@ -3829,7 +3854,7 @@ class RuleTestDialog:
 
         frame = ttk.Frame(body)
         frame.pack(fill="both", expand=True, pady=(8, 0))
-        self.out = tk.Text(frame, wrap="word", font=("Consolas", 9), height=18)
+        self.out = ui_theme.text_widget(frame, wrap="word", font=("Consolas", 9), height=18)
         out_scroll = ttk.Scrollbar(frame, orient="vertical", command=self.out.yview)
         self.out.configure(yscrollcommand=out_scroll.set)
         self.out.pack(side="left", fill="both", expand=True)

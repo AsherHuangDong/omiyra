@@ -363,3 +363,17 @@ def text_widget(parent: tk.Misc, **kw) -> tk.Text:
 def canvas(parent: tk.Misc, width: int, height: int, **kw) -> tk.Canvas:
     return tk.Canvas(parent, width=width, height=height, background=CANVAS,
                      highlightthickness=0, borderwidth=0, **kw)
+
+
+def style_dialog(win: tk.Toplevel) -> tk.Toplevel:
+    """给 Toplevel 套统一底色。
+
+    ttk 控件（Frame/Label/Entry/Button）在 `apply()` 之后已经自动跟随主题，
+    所以这里只需要处理 tk 这一层：默认 Toplevel 是系统灰白，放在米白界面
+    旁边会显得像另一个软件。图标交给 `transient()` 继承父窗口，不单独设。
+    """
+    try:
+        win.configure(background=CANVAS)
+    except tk.TclError:
+        pass
+    return win
