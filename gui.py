@@ -662,8 +662,7 @@ class App:
             return
         if not messagebox.askyesno(APP_TITLE, f"从清单里删除「{item['name']}」？\n（不会删除任何视频文件）"):
             return
-        self.cfg["items"] = [i for i in self.cfg["items"] if i["id"] != item["id"]]
-        core.save_config(self.cfg)
+        core.delete_item(item["id"], self.cfg)
         self.refresh_table()
 
     # ------------------------------------------------------------ 启动/停止

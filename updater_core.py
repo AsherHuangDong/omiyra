@@ -562,7 +562,91 @@ def load_config() -> dict:
     for key, val in base.items():
         cfg["settings"].setdefault(key, val)
     cfg.setdefault("items", [])
+    cfg["_rev"] = config_rev(cfg)
     return cfg
+
+
+class ConfigBusy(RuntimeError):
+    """清单文件被另一个进程占着，锁没在超时内拿到。"""
+
+
+CONFIG_LOCK = CONFIG_FILE.with_name(CONFIG_FILE.name + ".lock")
+
+
+@contextlib.contextmanager
+def config_lock(timeout: float = 8.0):
+    """跨进程排他锁。
+
+    GUI 和后台引擎是两个进程，都可能在同一时刻写 watchlist.json。
+    没有锁时后写的一方整份覆盖前一方，条目的新增和进度更新会悄悄丢掉。
+    这里用独占创建的锁文件；进程崩掉留下的陈旧锁（超过 90 秒没动）自动接管。
+    """
+    deadline = time.time() + timeout
+    handle = -1
+    while True:
+        try:
+            handle = os.open(str(CONFIG_LOCK), os.O_CREAT | os.O_EXCL | os.O_RDWR)
+            os.write(handle, f"{os.getpid()} {time.time():.0f}".encode("utf-8"))
+            break
+        except FileExistsError:
+            age = 1e9
+            with contextlib.suppress(OSError):
+                age = time.time() - CONFIG_LOCK.stat().st_mtime
+            if age > 90:
+                with contextlib.suppress(OSError):
+                    CONFIG_LOCK.unlink()
+                continue
+            if time.time() > deadline:
+                raise ConfigBusy(f"清单锁被占用超过 {timeout:.0f} 秒：{CONFIG_LOCK}")
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        if handle >= 0:
+            with contextlib.suppress(OSError):
+                os.close(handle)
+        with contextlib.suppress(OSError):
+            CONFIG_LOCK.unlink()
+
+
+def config_note(message: str) -> None:
+    """清单写入的异常情况记一笔：不打断主流程，但必须留痕。"""
+    with contextlib.suppress(OSError):
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        with open(LOG_DIR / "config-warnings.log", "a", encoding="utf-8") as fh:
+            fh.write(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {message}\n")
+
+
+def config_rev(cfg: dict) -> int:
+    try:
+        return int(cfg.get("rev") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def union_items(disk_items: list, mem_items: list) -> list:
+    """按 id 合并两份清单：同 id 以内存为准，磁盘独有的（别处新加的）保留。
+
+    只在「界面整份写回」时用：界面是用户意图的权威，但磁盘上可能已经有
+    后台刚记下的新条目，不能因为内存快照旧就把它一起抹掉。
+    """
+    mem_by_id = {str(i.get("id")): i for i in mem_items if isinstance(i, dict)}
+    out: list = []
+    seen: set = set()
+    for disk_item in disk_items:
+        if not isinstance(disk_item, dict):
+            continue
+        key = str(disk_item.get("id"))
+        out.append(mem_by_id.get(key, disk_item))
+        seen.add(key)
+    for mem_item in mem_items:
+        if not isinstance(mem_item, dict):
+            continue
+        key = str(mem_item.get("id"))
+        if key not in seen:
+            out.append(mem_item)
+            seen.add(key)
+    return out
 
 
 def save_config(cfg: dict, keep_disk_settings: bool = False) -> None:
@@ -572,13 +656,74 @@ def save_config(cfg: dict, keep_disk_settings: bool = False) -> None:
     写回必须用它：否则会拿进程启动时读到的旧 settings（比如 `daily_time=09:00`）
     把 GUI 刚改的「每日定时」盖回去，表现就是「设完定时，重开又变回 9 点」。
     清单条目（items）仍按内存里的写，那是后台真正在更新的内容。
+
+    写入保护（Phase 0.1）：跨进程锁 + 修订号自增 + 临时文件原子替换。
+    界面整份写回时若发现磁盘修订号比内存新，先按 id 做并集，防止
+    「后台刚记下的新条目被界面旧快照抹掉」。
     """
-    if keep_disk_settings:
+    payload = {k: v for k, v in cfg.items() if not str(k).startswith("_")}
+    try:
+        with config_lock():
+            disk = read_json(CONFIG_FILE, None)
+            disk = disk if isinstance(disk, dict) else {}
+            disk_rev = config_rev(disk)
+            if keep_disk_settings:
+                if isinstance(disk.get("settings"), dict):
+                    payload["settings"] = disk["settings"]
+            else:
+                try:
+                    mem_rev = int(cfg.get("_rev") or 0)
+                except (TypeError, ValueError):
+                    mem_rev = 0
+                if mem_rev and disk_rev and mem_rev != disk_rev:
+                    config_note(
+                        f"清单版本不一致（内存 {mem_rev} / 磁盘 {disk_rev}），"
+                        f"按 id 合并后写入 {len(payload.get('items') or [])} 条"
+                    )
+                    payload["items"] = union_items(
+                        list(disk.get("items") or []), list(payload.get("items") or [])
+                    )
+            payload["rev"] = disk_rev + 1
+            write_json(CONFIG_FILE, payload)
+    except ConfigBusy as exc:
+        config_note(f"写清单拿不到锁，降级为无锁写入：{exc}")
         disk = read_json(CONFIG_FILE, None)
-        if isinstance(disk, dict) and isinstance(disk.get("settings"), dict):
-            cfg = dict(cfg)
-            cfg["settings"] = disk["settings"]
-    write_json(CONFIG_FILE, cfg)
+        disk = disk if isinstance(disk, dict) else {}
+        if keep_disk_settings and isinstance(disk.get("settings"), dict):
+            payload["settings"] = disk["settings"]
+        payload["rev"] = config_rev(disk) + 1
+        write_json(CONFIG_FILE, payload)
+    cfg["rev"] = payload["rev"]
+    cfg["_rev"] = payload["rev"]
+
+
+def delete_item(item_id: str, cfg: Optional[dict] = None) -> bool:
+    """从磁盘清单里精确删掉一条（用户主动删除）。
+
+    必须走这里、而不是改完内存再整份 save_config：整份覆盖会把别处
+    （后台子进程 / CLI）刚写进去的条目一起抹掉。
+    """
+    if isinstance(cfg, dict):
+        cfg["items"] = [i for i in cfg["items"] if str(i.get("id")) != str(item_id)]
+    removed = False
+    try:
+        with config_lock():
+            disk = read_json(CONFIG_FILE, None)
+            if isinstance(disk, dict):
+                items = list(disk.get("items") or [])
+                kept = [i for i in items if str(i.get("id")) != str(item_id)]
+                if len(kept) != len(items):
+                    disk["items"] = kept
+                    disk["rev"] = config_rev(disk) + 1
+                    write_json(CONFIG_FILE, disk)
+                    removed = True
+                    if isinstance(cfg, dict):
+                        cfg["rev"] = disk["rev"]
+                        cfg["_rev"] = disk["rev"]
+    except ConfigBusy as exc:
+        config_note(f"删除条目 {item_id} 拿不到锁：{exc}")
+        return False
+    return removed
 
 
 def load_state() -> dict:
@@ -1573,9 +1718,64 @@ def _unpad_aes(data: bytes) -> bytes:
     return data[: len(data) - (len(data) % 16)]
 
 
+SEG_CACHE_DIR = "segs"
+
+
+def seg_cache_dir(cache_key: str, identity: dict) -> Path:
+    """分片缓存目录：`segs/<剧名-集数>-<身份指纹 8 位>`。
+
+    指纹由「哪个片源 + 哪一集 + 分片总数」决定，不含会过期的 URL 和 token。
+    """
+    digest = hashlib.sha1(
+        json.dumps(identity, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()[:8]
+    return TMP_DIR / SEG_CACHE_DIR / f"{safe_name(cache_key, 64)}-{digest}"
+
+
+def seg_manifest_matches(cache: Path, identity: dict) -> bool:
+    try:
+        data = json.loads((cache / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and data.get("identity") == identity
+
+
+def write_seg_manifest(cache: Path, identity: dict, sizes: Optional[dict] = None) -> None:
+    data = {
+        "identity": identity,
+        "updated_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    if sizes is not None:
+        data["sizes"] = {str(k): int(v) for k, v in sizes.items()}
+    with contextlib.suppress(OSError):
+        (cache / "manifest.json").write_text(
+            json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8"
+        )
+
+
+def read_seg_sizes(cache: Path) -> dict[int, int]:
+    try:
+        data = json.loads((cache / "manifest.json").read_text(encoding="utf-8"))
+        raw = data.get("sizes") or {}
+        return {int(k): int(v) for k, v in raw.items()}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
+
+
+def seg_sizes_on_disk(cache: Path, count: int) -> dict[int, int]:
+    out: dict[int, int] = {}
+    for i in range(count):
+        part = cache / f"{i:05d}.ts"
+        with contextlib.suppress(OSError):
+            if part.exists():
+                out[i] = part.stat().st_size
+    return out
+
+
 def hls_download_to(spec, dest: Path, cfg: dict, log: Callable,
                     on_progress: Optional[Callable] = None,
-                    jobs: int = 8) -> Path:
+                    jobs: int = 8, cache_key: str = "",
+                    cache_identity: Optional[dict] = None) -> Path:
     """把一次 PlaySpec（HLS 或直链）落到 dest。分片并行、AES-128 解密、FFmpeg 无损封装。"""
     from Crypto.Cipher import AES  # noqa: PLC0415
     from juhe.net import parse_playlist, pick_variant  # noqa: PLC0415
@@ -1626,47 +1826,106 @@ def hls_download_to(spec, dest: Path, cfg: dict, log: Callable,
         raise RuntimeError("播放列表没有分片")
     total_dur = sum(float(s.duration or 0) for s in segs)
 
-    cache = Path(tempfile.mkdtemp(prefix="hls_", dir=str(TMP_DIR if TMP_DIR.exists() else None)))
+    reuse_cache = bool(str(cache_key or "").strip())
+    identity = dict(cache_identity or {})
+    identity.setdefault("key", str(cache_key))
+    identity["segments"] = len(segs)
+    known_sizes: dict[int, int] = {}
+    if reuse_cache:
+        # 同一集固定用同一个分片目录：这次没下完，下次接着补，不从头再来。
+        # 目录名带身份指纹：换源（切片边界不同）或分片数变了就对不上，宁可整集重下，
+        # 也不能拿别的源的分片拼出一部花屏的片子。
+        cache = seg_cache_dir(str(cache_key), identity)
+        # 同一个「剧名-集数」下若留着别的身份的目录（以前换过源、或站点改了分片数），
+        # 直接清掉：既不会拿错分片拼，也不让它越积越多。
+        root = cache.parent
+        with contextlib.suppress(OSError):
+            for old in root.glob(f"{safe_name(str(cache_key), 64)}-*"):
+                if old.is_dir() and old != cache:
+                    shutil.rmtree(old, ignore_errors=True)
+                    log("  清掉旧身份的同集分片缓存（换过源或分片数变了）")
+        if cache.exists() and not seg_manifest_matches(cache, identity):
+            log("  分片缓存身份对不上（换了源或分片数变了），清空重下")
+            shutil.rmtree(cache, ignore_errors=True)
+        cache.mkdir(parents=True, exist_ok=True)
+        write_seg_manifest(cache, identity)
+        known_sizes = read_seg_sizes(cache)
+    else:
+        cache = Path(tempfile.mkdtemp(prefix="hls_", dir=str(TMP_DIR if TMP_DIR.exists() else None)))
+    ok = False
     try:
         init_data = _http_bytes(pl.map_uri, headers) if pl.map_uri else b""
         done_units = [1 if init_data else 0]
         got_bytes = [len(init_data)]
         done_dur = [0.0]
+        done_idx: set[int] = set()
         lock = threading.Lock()
         t0 = time.time()
+        reused = sum(1 for i in range(len(segs))
+                     if (cache / f"{i:05d}.ts").exists()
+                     and (cache / f"{i:05d}.ts").stat().st_size > 0)
+        if reused:
+            log(f"  断点续传：{reused}/{len(segs)} 个分片已在缓存，只补缺的")
 
         def fetch(idx_seg):
+            """单个分片：命中缓存直接用；出错只返回错误，不抛断整集。"""
             idx, seg = idx_seg
             part = cache / f"{idx:05d}.ts"
             if part.exists() and part.stat().st_size > 0:
-                return part, part.stat().st_size, float(seg.duration or 0), True
-            data = _http_bytes(seg.url, headers)
-            if seg.key and str(seg.key.method).upper() == "AES-128" and seg.key.uri:
-                key = get_key(seg.key.uri)
-                iv = seg.key.iv or int(seg.seq or 0).to_bytes(16, "big")
-                data = _unpad_aes(AES.new(key, AES.MODE_CBC, iv).decrypt(data))
-            tmp = part.with_name(part.name + ".part")
-            with open(tmp, "wb") as fh:
-                fh.write(data)
-            os.replace(tmp, part)
-            return part, len(data), float(seg.duration or 0), False
+                size_now = part.stat().st_size
+                expect = known_sizes.get(idx)
+                if expect is None or int(expect) == size_now:
+                    return idx, size_now, float(seg.duration or 0), True, ""
+                # 大小跟 manifest 记的不一致：上一次写坏了，删掉重下
+                with contextlib.suppress(OSError):
+                    part.unlink()
+            try:
+                data = _http_bytes(seg.url, headers)
+                if seg.key and str(seg.key.method).upper() == "AES-128" and seg.key.uri:
+                    key = get_key(seg.key.uri)
+                    iv = seg.key.iv or int(seg.seq or 0).to_bytes(16, "big")
+                    data = _unpad_aes(AES.new(key, AES.MODE_CBC, iv).decrypt(data))
+                tmp = part.with_name(part.name + ".part")
+                with open(tmp, "wb") as fh:
+                    fh.write(data)
+                os.replace(tmp, part)
+            except Exception as exc:  # noqa: BLE001
+                return idx, 0, 0.0, False, str(exc)[:120]
+            return idx, len(data), float(seg.duration or 0), False, ""
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(jobs or 6))) as pool:
-            futures = [pool.submit(fetch, (i, s)) for i, s in enumerate(segs)]
-            for fut in concurrent.futures.as_completed(futures):
-                _path, size, duration, cached = fut.result()
-                with lock:
-                    done_units[0] += 1
-                    got_bytes[0] += 0 if cached else size
-                    done_dur[0] += duration
-                    if total_dur > 0:
-                        frac = done_dur[0] / total_dur
-                    else:
-                        frac = done_units[0] / max(1, len(segs) + (1 if init_data else 0))
-                    speed = got_bytes[0] / max(0.01, time.time() - t0)
-                    if on_progress:
-                        on_progress(min(0.96, frac),
-                                    f"分片 {done_units[0]}/{len(segs)} · {human_size(got_bytes[0])} · {human_size(speed)}/s")
+        pending = list(enumerate(segs))
+        attempt = 0
+        while pending and attempt < 3:
+            attempt += 1
+            if attempt > 1:
+                log(f"  补下 {len(pending)} 个缺失分片（第 {attempt} 轮）…")
+                time.sleep(min(3.0, 0.8 * attempt))
+            failed = []
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(jobs or 6))) as pool:
+                futures = [pool.submit(fetch, t) for t in pending]
+                for fut in concurrent.futures.as_completed(futures):
+                    idx, size, duration, cached, err = fut.result()
+                    if err:
+                        failed.append((idx, segs[idx]))
+                        continue
+                    with lock:
+                        if idx in done_idx:
+                            continue
+                        done_idx.add(idx)
+                        done_units[0] += 1
+                        got_bytes[0] += 0 if cached else size
+                        done_dur[0] += duration
+                        if total_dur > 0:
+                            frac = done_dur[0] / total_dur
+                        else:
+                            frac = done_units[0] / max(1, len(segs) + (1 if init_data else 0))
+                        speed = got_bytes[0] / max(0.01, time.time() - t0)
+                        if on_progress:
+                            on_progress(min(0.96, frac),
+                                        f"分片 {done_units[0]}/{len(segs)} · {human_size(got_bytes[0])} · {human_size(speed)}/s")
+            pending = failed
+        if pending:
+            raise RuntimeError(f"{len(pending)} 个分片下载失败，分片已留着供下次续传：{cache}")
 
         concat = cache / "all.ts"
         with open(concat, "wb") as out:
@@ -1699,9 +1958,14 @@ def hls_download_to(spec, dest: Path, cfg: dict, log: Callable,
         if not tmp_out.exists() or tmp_out.stat().st_size < 256 * 1024:
             raise RuntimeError("封装后的文件异常（过小）")
         os.replace(tmp_out, dest)
+        ok = True
         return dest
     finally:
-        shutil.rmtree(cache, ignore_errors=True)
+        if ok or not reuse_cache:
+            shutil.rmtree(cache, ignore_errors=True)
+        else:
+            # 没下完：把已完成分片的真实大小记进 manifest，下次只补缺的、并能识别写坏的
+            write_seg_manifest(cache, identity, seg_sizes_on_disk(cache, len(segs)))
 
 
 def download_by_spec(item: dict, targets: list[EpisodeRef], cfg: dict,
@@ -1750,7 +2014,11 @@ def download_by_spec(item: dict, targets: list[EpisodeRef], cfg: dict,
 
         log(f"  下载第 {ep.index} 集（{pos}/{total}）…")
         try:
-            hls_download_to(spec, target, cfg, log, on_sub, jobs)
+            hls_download_to(spec, target, cfg, log, on_sub, jobs,
+                            cache_key=f"{name}-{ep.index}",
+                            cache_identity={"provider": "juhe",
+                                            "source": source_id,
+                                            "episode": ep.index})
         except Exception as exc:  # noqa: BLE001
             raise RuntimeError(f"第 {ep.index} 集下载失败：{exc}") from exc
         if not target.exists():
@@ -2730,10 +2998,10 @@ def merge_incremental(old_file: Optional[Path], new_files: list[Path], item: dic
                 if core.write_mp4_chapters(str(building), chapters):
                     log(f"  已写入 {len(chapters)} 个章节")
 
-        if final_path.exists():
-            # 同名旧文件：新片已经过自检，直接替换掉，不再往回收站丢
-            with contextlib.suppress(OSError):
-                final_path.unlink()
+        # 不先删旧片：os.replace 在 NTFS 上本身就是原子覆盖。
+        # 先 unlink 会开出「旧片已删、新片未落位」的丢片窗口——此刻崩溃/断电，
+        # 整部剧的成片就没了（building 随后还会被 finally 清掉）。
+        # 若目标被播放器占用导致替换失败，异常直接抛出、旧片原样保留。
         os.replace(building, final_path)
 
         core_parts = core.build_series_parts([str(p) for p in sources])
@@ -2870,6 +3138,36 @@ _GC_KEEP_PREFIX = ("watchlist",)
 _GC_DIR_PREFIX = ("hls_", "vmerge_", "tmp")
 
 
+def _gc_seg_cache(root: Path, deadline: float) -> tuple[int, int]:
+    """只清 segs 下「整集分片都超过时限」的目录。
+
+    下载中的任务会不停写分片，目录里最新的 mtime 一直在动，所以不会被误清；
+    只认 segs 自己的子目录，绝不按通配符去碰别处。
+    """
+    removed = freed = 0
+    try:
+        children = [p for p in root.glob("*") if p.is_dir()]
+    except OSError:
+        return 0, 0
+    for child in children:
+        try:
+            newest = max((p.stat().st_mtime for p in child.glob("*")), default=None)
+            newest = child.stat().st_mtime if newest is None else newest
+        except OSError:
+            continue
+        if newest > deadline:
+            continue
+        size = _dir_size(child)
+        shutil.rmtree(child, ignore_errors=True)
+        if not child.exists():
+            removed += 1
+            freed += size
+    with contextlib.suppress(OSError):
+        if not any(root.iterdir()):
+            root.rmdir()
+    return removed, freed
+
+
 def gc_work_dir(cfg: dict, log: Optional[Callable] = None,
                 max_age_hours: Optional[float] = None) -> dict:
     """清 .work 里上一轮留下的中间件（频道搜索 JSON、临时日志、HLS 缓存目录）。
@@ -2887,13 +3185,20 @@ def gc_work_dir(cfg: dict, log: Optional[Callable] = None,
     except OSError:
         return {"removed": 0, "freed": 0}
     for entry in entries:
+        name = entry.name
+        # segs 必须单独看：目录本身可能刚被写过（新的一集在下载），
+        # 但里面别的集可能早就过期，要按每个子目录各自的时间判断。
+        if entry.is_dir() and name == SEG_CACHE_DIR:
+            removed_seg, freed_seg = _gc_seg_cache(entry, deadline)
+            removed += removed_seg
+            freed += freed_seg
+            continue
         try:
             stamp = entry.stat().st_mtime
         except OSError:
             continue
         if stamp > deadline:
             continue
-        name = entry.name
         if entry.is_dir():
             if name.startswith(_GC_DIR_PREFIX):
                 size = _dir_size(entry)
