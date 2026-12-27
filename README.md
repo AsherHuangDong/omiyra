@@ -1,18 +1,19 @@
-# 视频追更管家
+# 己间 OMIYRA
 
-> **产品化进行中**：本项目正按「己间 OMIYRA」的规范（`docs/` 下 00–09 + `PRD.md`）逐步改造为可发布的
-> Windows 桌面软件。现状审查见 `docs/PROJECT_AUDIT.md`、`docs/CURRENT_ARCHITECTURE.md`、
-> `docs/GAP_ANALYSIS.md`，分阶段计划见 `docs/IMPLEMENTATION_PLAN.md`。
-> 界面与计划任务上的品牌名**仍是「视频追更管家」**，改名统一放在 P6，中途不动快捷方式和计划任务。
+> 让数字，拥有自己的位置。A SPACE OF YOUR OWN.
+>
+> **v1.0.0 已发布**：品牌从「视频追更管家」迁到「己间 OMIYRA」，可安装、可卸载、带首启环境自检。
+> 安装与使用看 `USER_GUIDE.md`，开发看 `DEVELOPMENT.md`，发布门槛取证看 `docs/RELEASE_CHECKLIST.md`，
+> 变更历史看 `CHANGELOG.md`。
 
 每天自动检查你追的短剧有没有新集，**下载新集后直接并回原来那个成片**——文件名、所在目录、集数顺序全部保持不变，不产生副本、不新建文件夹。
 
 配套三个本地工具串起来用：聚合影库（找片源）、Telegram 下载器（拿文件）、VideoMerger（无损追加合并）。
 
-- 界面：Tkinter 单窗口（清单 / 运行监控 / 运行历史）
+- 界面：Tkinter 单窗口（七个标签：清单 / 监控 / 历史 / 媒体库 / 来源 / 规则 / 任务）
 - 引擎：`updater_core.py`（检查、下载、合并、垃圾回收）
-- 入口：`app.py` → 打包成 `视频追更管家.exe`（免装 Python）
-- 数据：全部在程序旁边的 json 里，不联网、不上传
+- 入口：`app.py` → 打包成 `OMIYRA.exe`（onedir，装上就能用，不要求装 Python）
+- 数据：清单、索引库、备份、日志都在程序同一目录，不联网、不上传
 
 ---
 
@@ -83,21 +84,32 @@
 
 ## 快速开始
 
-### 方式一：直接用 exe（推荐，免装 Python）
+### 方式一：安装（推荐，免装 Python）
 
-1. 到 [Releases](../../releases) 或仓库里的 `dist/` 拿 `视频追更管家.exe`。
-2. **放在一个固定目录**（比如 `D:\tools\视频追更管家\`），双击运行。
-3. 第一次打开后：`设置`里填成片目录、素材目录 → `扫描成片库` 生成清单 → `设置每日定时`。
+```powershell
+pwsh -File packaging\install.ps1                 # 装到 %LOCALAPPDATA%\Programs\OMIYRA
+pwsh -File packaging\install.ps1 -WhatIf         # 只看会做什么
+```
 
-> exe 是单文件，配置（`watchlist.json`）、日志（`logs\`）都写在 **exe 旁边**。
-> 想换机器就整个文件夹拷走，配置跟着走。
+安装器会先备份数据、再装程序、再回填，首装可从旧目录导入清单并做三值比对（条目数 / rev / 库版本）。
+桌面与开始菜单会得到「己间 OMIYRA」；每日检查由计划任务 `OMIYRA` 负责（需要一次管理员提权才能设为最高权限）。
+
+第一次打开会弹「环境检查」，把 ffmpeg / VideoMerger / 聚合影库 / tdl 等逐项列出来，缺哪项写清怎么补。
+**缺东西也能进主界面**，只是相关功能会报错。随时可重跑：
+
+```powershell
+OMIYRA.exe --preflight      # 结果写 <安装目录>\preflight.txt，有必需项缺失时退出码 3
+```
+
+> 程序与数据（`watchlist.json`、`library.db`、`backups\`、`logs\`）在**同一个目录**。
+> 想换机器就整个目录拷走；卸载默认只删程序、保留数据。
 
 ### 方式二：源码运行
 
 ```powershell
 git clone https://github.com/AsherHuangDong/omiyra.git
-cd video-updater
-python gui.py            # 打开界面
+cd omiyra
+python gui.py            # 打开界面（加 --wizard 强制看环境检查）
 python video_updater.py --status   # 命令行看清单
 ```
 
@@ -184,11 +196,14 @@ python video_updater.py --managed    # 受管文件清单 + 磁盘对账（只�
 python video_updater.py --forget-missing      # 把"文件已不在"的记录从清单摘掉
 ```
 
-exe 版把命令挂在 `--engine` 后面：
+exe 版把命令挂在 `--engine` 后面，另有三条诊断命令：
 
 ```powershell
-视频追更管家.exe --engine --status
-视频追更管家.exe --engine --check
+OMIYRA.exe --engine --status
+OMIYRA.exe --engine --check
+OMIYRA.exe --diag                    # 任务栏身份与各路径 → diag.txt
+OMIYRA.exe --preflight               # 环境体检 → preflight.txt
+OMIYRA.exe --inspect <目录>          # 数据摘要 → <目录>\inspect.json
 ```
 
 ---
@@ -196,22 +211,24 @@ exe 版把命令挂在 `--engine` 后面：
 ## 目录结构
 
 ```
-视频追更管家\
-├─ app.py                  # 统一入口（GUI / --engine 引擎）
-├─ gui.py                  # 界面
+omiyra\
+├─ app.py                  # 统一入口（GUI / --engine / --diag / --preflight / --inspect）
+├─ gui.py                  # 界面 + 首启环境向导
+├─ brand.py                # 品牌常量唯一来源
 ├─ updater_core.py         # 引擎：检查、下载、合并、垃圾回收
 ├─ video_updater.py        # 命令行入口
-├─ icon.ico
-├─ build_exe.ps1           # 一键打包 exe
-├─ install_daily_task.ps1  # 装桌面快捷方式 + 每日计划任务
-├─ SKILL.md                # 给 AI Agent 用的速查卡
-├─ ARCHITECTURE.md         # 给 AI Agent 用的完整实现说明（进程/数据/时序/算法）
+├─ engine\                 # fileops / verify / naming / paths / backup / managed / scheduler / rule_engine / preflight
+├─ storage\  shared\  adapters\   # 索引库、契约、片源适配器
+├─ assets\                 # omiyra.ico 与各尺寸图标（build_icon.py 生成）
+├─ packaging\              # build_icon.py / version_info.txt / install.ps1 / uninstall.ps1 / brand_migrate.ps1
+├─ tests\                  # 八套测试，287 项
+├─ build_exe.ps1           # 一键打包（onedir，带版本资源）
 ├─ watchlist.json          # 追更清单（不进版本库）
 ├─ state.json / progress.json / runs.json / check_cache.json
 ├─ logs\                   # 每天一个日志 + 回收站清理清单
 ├─ backups\                # 索引库与清单的备份（最多 10 份，不进版本库）
 ├─ .work\                  # 临时件（自动清）
-└─ dist\视频追更管家.exe    # 打包产物
+└─ dist\OMIYRA\            # 打包产物（OMIYRA.exe + _internal + assets）
 ```
 
 ---
@@ -253,19 +270,22 @@ v1.2 修了：以前命中第一条就返回。现在按正文里的剧名分组
 
 ---
 
-## 打包 exe
+## 打包与安装
 
 ```powershell
-pwsh -ExecutionPolicy Bypass -File build_exe.ps1
-# 产物：dist\视频追更管家.exe（约 20 MB，单文件，免 Python）
+pwsh -ExecutionPolicy Bypass -File build_exe.ps1        # 产物：dist\OMIYRA\（onedir，45 MB 上下）
+pwsh -File packaging\install.ps1                        # 装到 %LOCALAPPDATA%\Programs\OMIYRA
 ```
 
 打包要点（踩过的坑）：
 
 - 用 `app.py` 作入口，`--engine` 转发到引擎；`--windowed` 无控制台，`stdout` 是 `None`，入口里接到 `devnull` 才不会 print 崩。
-- **数据目录必须用 exe 所在目录**，不能用 `__file__`——onefile 模式下那是临时解包目录，写进去关掉就没了（`updater_core.FROZEN` / `TOOL_DIR`）。
-- 图标这类只读资源从 `core.RES_DIR`（`_MEIPASS`）取。
-- 子进程不能再用 `video_updater.py`，统一走 `core.engine_cmd()`：源码版 `pythonw video_updater.py …`，exe 版 `exe --engine …`。
+- **数据目录必须用 exe 所在目录**，不能用 `__file__`——打包后那是解包目录，写进去关掉就没了（`updater_core.FROZEN` / `TOOL_DIR`）。
+- **onedir 不是 onefile**：onefile 每次启动都要解包，启动慢；onedir 的只读资源在 `core.RES_DIR`（`_internal`）。
+- 子进程不能再用 `video_updater.py`，统一走 `core.engine_cmd()`：源码版 `pythonw video_updater.py …`，exe 版 `exe --engine …`；
+  计划任务里写的是 `OMIYRA.exe --engine --quiet`（少了 `--engine` 会被当成"打开界面"，一跑就弹窗）。
+- 每次 `build_exe.ps1` 都会重建 `dist\OMIYRA`，手工塞进去的数据会被清掉 → 安装器必须"先备份数据、装程序、再回填"。
+- windowed exe 没有 stdout：诊断一律写文件（`diag.txt` / `preflight.txt` / `inspect.json`）。
 
 ---
 
@@ -291,4 +311,5 @@ pwsh -ExecutionPolicy Bypass -File build_exe.ps1
 
 ## 许可
 
-个人自用工具，代码公开供参考。片源、下载内容请自行确认合法性。
+个人自用作品，保留所有权利（见 `LICENSE.txt`）；随包与外部依赖的许可分别见
+`THIRD_PARTY_LICENSES.md`。片源、下载内容请自行确认合法性。
