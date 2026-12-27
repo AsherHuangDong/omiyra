@@ -1,0 +1,4360 @@
+# -*- coding: utf-8 -*-
+"""视频追更管家 · 核心引擎
+
+把三个本地工具串成一条每天可自动执行的追更链路：
+
+1. 聚合影库（D:\\tools\\youzi-dl）：检查短剧站点上有没有新集，下载缺的集；
+2. Telegram 下载器 / tdl（C:\\tdl\\tdl.exe）：检查指定频道的新视频，下载到固定素材目录；
+3. VideoMerger（D:\\tools\\VideoMerger）：把「已有成片 + 新集」增量合并，
+   仍以「剧名1-N.mp4」写回原来的目录，位置和命名体系保持不变。
+
+设计约束（与三个工具现有的硬规则保持一致）：
+- 素材固定落在同一个素材目录，成片固定写回原目录，不新建剧集文件夹；
+- 合并复用 VideoMerger 的 merge_core（探测、规格统一、时间基、concat、自检），
+  不自己另写一套 FFmpeg 拼接；
+- 任何一步失败都保留素材与旧成片，下次只补做没完成的部分；
+- 所有写操作先写临时文件，成功后原子替换，绝不产生「(1)」副本。
+"""
+
+from __future__ import annotations
+
+import contextlib
+import concurrent.futures
+import ctypes
+import difflib
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Callable, Iterable, Optional
+
+# --------------------------------------------------------------------------
+# 固定环境（与三个工具的实际安装位置一致）
+# --------------------------------------------------------------------------
+# 打包成 exe 后 __file__ 指向 PyInstaller 的临时解包目录，数据写进去关掉就没了，
+# 所以一律以「程序所在目录」为准：源码跑就是脚本目录，exe 跑就是 exe 所在目录。
+FROZEN = bool(getattr(sys, "frozen", False))
+APP_EXE = Path(sys.executable).resolve() if FROZEN else None
+TOOL_DIR = (Path(sys.executable).resolve().parent if FROZEN
+            else Path(__file__).resolve().parent)
+# 打进 exe 的只读资源（图标等）在 _MEIPASS，源码运行时就是项目目录
+RES_DIR = Path(getattr(sys, "_MEIPASS", TOOL_DIR))
+CONFIG_FILE = TOOL_DIR / "watchlist.json"
+STATE_FILE = TOOL_DIR / "state.json"
+LOG_DIR = TOOL_DIR / "logs"
+TMP_DIR = TOOL_DIR / ".work"
+
+def _first_existing(candidates: list[Path], env_key: str = "") -> Path:
+    """按顺序挑第一个存在的路径；一个都没有就返回第一个（后面会报缺依赖）。
+
+    换机器时不用改代码：环境变量优先，其次「和本工具同级 / 上级的同名项目」，
+    最后才是原机器上的绝对路径。
+    """
+    env = os.environ.get(env_key) if env_key else ""
+    if env:
+        given = Path(env)
+        with contextlib.suppress(OSError):
+            if given.exists():
+                return given
+    for cand in candidates:
+        with contextlib.suppress(OSError):
+            if cand.exists():
+                return cand
+    return candidates[0]
+
+
+def _which(name: str) -> Path:
+    found = shutil.which(name)
+    return Path(found) if found else Path(name)
+
+
+# 四个配套工具的安装位置：同级目录 → 常见安装盘 → 原机器路径
+_NEIGHBORS = [TOOL_DIR, TOOL_DIR.parent, TOOL_DIR / "vendor", TOOL_DIR.parent / "vendor"]
+
+JUHE_DIR = _first_existing(
+    [d / "youzi-dl" for d in _NEIGHBORS] + [Path(r"D:\tools\youzi-dl"), Path(r"C:\tools\youzi-dl")],
+    "VIDEO_UPDATER_JUHE_DIR")
+VIDEOMERGER_DIR = _first_existing(
+    [d / "VideoMerger" for d in _NEIGHBORS] + [Path(r"D:\tools\VideoMerger"),
+                                               Path(r"C:\tools\VideoMerger")],
+    "VIDEO_UPDATER_VIDEOMERGER_DIR")
+TDL_EXE = _first_existing(
+    [d / "tdl" / "tdl.exe" for d in _NEIGHBORS] + [Path(r"C:\tdl\tdl.exe")],
+    "VIDEO_UPDATER_TDL_EXE") if not shutil.which("tdl") else _which("tdl")
+# Telegram 下载器自带的频道搜索（messages.search）：关键词交给服务端筛，
+# 不用把频道几千条历史整段导出再本地找——频道动辄几万条，整段导出既慢又会被限速。
+TGSEARCH_EXE = _first_existing(
+    [d / "telegram-downloader" / "bin" / "tgsearch.exe" for d in _NEIGHBORS]
+    + [Path(r"D:\tools\telegram-downloader\bin\tgsearch.exe")],
+    "VIDEO_UPDATER_TGSEARCH_EXE")
+
+
+def _find_python() -> Path:
+    """找一台机器上的 python.exe：环境变量 → 本机常见装法 → PATH。
+
+    源码运行时子进程要用它；打包成 exe 后子进程用的是 exe 自己（见 `engine_cmd`），
+    所以找不到也不影响 exe 正常跑，只是「外部脚本调试」这类边缘功能不可用。
+    """
+    env = os.environ.get("VIDEO_UPDATER_PYTHON") or os.environ.get("PYTHON")
+    if env and Path(env).exists():
+        return Path(env)
+    local = Path(os.environ.get("LOCALAPPDATA") or "")
+    candidates = [
+        Path(r"C:\Users\黄东\AppData\Local\Programs\Python\Python312\python.exe"),
+        local / "Programs" / "Python" / "Python312" / "python.exe",
+        local / "Programs" / "Python" / "Python311" / "python.exe",
+        local / "Programs" / "Python" / "Python313" / "python.exe",
+        Path(r"C:\Python312\python.exe"),
+        Path(r"C:\Python311\python.exe"),
+    ]
+    for cand in candidates:
+        with contextlib.suppress(OSError):
+            if cand.exists():
+                return cand
+    found = shutil.which("python") or shutil.which("python3")
+    if found:
+        return Path(found)
+    return Path(sys.executable)
+
+
+PYTHON_EXE = _find_python()
+
+
+def engine_cmd(*args: str) -> list[str]:
+    """拼出「跑引擎命令行」的子进程命令。
+
+    源码运行：`pythonw video_updater.py <args>`（用 pythonw 不闪黑框）；
+    exe 运行：`视频追更管家.exe --engine <args>`（exe 自己就是解释器 + 脚本）。
+    """
+    if FROZEN:
+        return [str(APP_EXE), "--engine", *args]
+    exe = PYTHON_EXE
+    pyw = exe.with_name("pythonw.exe")
+    with contextlib.suppress(OSError):
+        if pyw.exists():
+            exe = pyw
+    return [str(exe), str(TOOL_DIR / "video_updater.py"), *args]
+
+
+FFMPEG_DEFAULT = Path(r"D:\ffmpeg-8.0.1-full_build\bin\ffmpeg.exe")
+FFPROBE_DEFAULT = Path(r"D:\ffmpeg-8.0.1-full_build\bin\ffprobe.exe")
+
+VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".m4v", ".ts", ".webm", ".avi"}
+
+CN_NUM = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7,
+          "八": 8, "九": 9, "十": 10, "十一": 11, "十二": 12}
+
+ILLEGAL = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+# --------------------------------------------------------------------------
+# 基础工具
+# --------------------------------------------------------------------------
+def now_text() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def safe_name(text: str, limit: int = 90) -> str:
+    text = ILLEGAL.sub("", str(text or "")).strip(" ._-")
+    return text[:limit] or "未命名"
+
+
+def human_size(num: float) -> str:
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if abs(num) < 1024 or unit == "TB":
+            return f"{num:.1f}{unit}" if unit != "B" else f"{int(num)}B"
+        num /= 1024
+    return f"{num:.1f}TB"
+
+
+def human_duration(seconds: float) -> str:
+    seconds = max(0, int(seconds or 0))
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+def read_json(path: Path, default):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return default
+
+
+def write_json(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+class Logger:
+    """同时写文件、控制台与 GUI 回调。"""
+
+    def __init__(self, sink: Optional[Callable[[str], None]] = None) -> None:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        self.path = LOG_DIR / f"{datetime.now():%Y-%m-%d}.log"
+        self.sink = sink
+        self._lock = threading.Lock()
+
+    def __call__(self, message: str = "") -> None:
+        line = f"[{datetime.now():%H:%M:%S}] {message}"
+        with self._lock:
+            try:
+                with open(self.path, "a", encoding="utf-8") as fh:
+                    fh.write(line + "\n")
+            except OSError:
+                pass
+        if self.sink:
+            try:
+                self.sink(line)
+            except Exception:
+                pass
+        # pythonw（计划任务）下 sys.stdout 是 None，直接 print 会抛异常
+        if sys.stdout is not None:
+            with contextlib.suppress(Exception):
+                print(line, flush=True)
+
+
+class RunLock:
+    """防止 GUI 手动检查与计划任务同时跑，避免两路同时合并同一个文件。"""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.acquired = False
+
+    def __enter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            pid = 0
+            try:
+                pid = int(self.path.read_text(encoding="utf-8").strip() or 0)
+            except Exception:
+                pid = 0
+            if pid and pid_alive(pid):
+                raise RuntimeError(f"已经有一个追更任务在运行（PID {pid}），本次跳过。")
+            with contextlib.suppress(OSError):
+                self.path.unlink()
+            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.write(fd, str(os.getpid()).encode("ascii"))
+        os.close(fd)
+        self.acquired = True
+        return self
+
+    def __exit__(self, *exc):
+        if self.acquired:
+            with contextlib.suppress(OSError):
+                self.path.unlink()
+        return False
+
+
+def pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return False
+        code = ctypes.c_ulong(0)
+        ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+        ctypes.windll.kernel32.CloseHandle(handle)
+        return code.value == 259  # STILL_ACTIVE
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+# --------------------------------------------------------------------------
+# 实时运行状态：progress.json / runs.json
+# 客户端只读这些文件，所以计划任务、命令行、窗口里触发的运行都能被同一个界面看到
+# --------------------------------------------------------------------------
+PROGRESS_FILE = TOOL_DIR / "progress.json"
+RUNS_FILE = TOOL_DIR / "runs.json"
+LOCK_FILE = TOOL_DIR / ".running.lock"
+MAX_RUNS = 50
+
+
+def load_progress() -> dict:
+    data = read_json(PROGRESS_FILE, {})
+    return data if isinstance(data, dict) else {}
+
+
+def running_pid() -> int:
+    """正在运行的追更任务 PID；锁文件里的进程确实还活着才算。"""
+    try:
+        raw = LOCK_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        return 0
+    pid = int(raw) if raw.isdigit() else 0
+    return pid if pid_alive(pid) else 0
+
+
+def latest_log_path() -> Optional[Path]:
+    try:
+        files = [p for p in LOG_DIR.glob("*.log") if p.is_file()]
+    except OSError:
+        return None
+    if not files:
+        return None
+    return max(files, key=lambda p: p.stat().st_mtime)
+
+
+def read_log_tail(path: Optional[Path], max_bytes: int = 400_000) -> str:
+    if not path:
+        return ""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - max_bytes))
+            return fh.read()
+    except OSError:
+        return ""
+
+
+def append_run_record(record: dict) -> None:
+    runs = read_json(RUNS_FILE, [])
+    if not isinstance(runs, list):
+        runs = []
+    runs.insert(0, record)
+    write_json(RUNS_FILE, runs[:MAX_RUNS])
+
+
+def load_runs() -> list[dict]:
+    runs = read_json(RUNS_FILE, [])
+    return runs if isinstance(runs, list) else []
+
+
+class ProgressBoard:
+    """把本轮运行的实时状态写到 progress.json（原子替换）。"""
+
+    def __init__(self, mode: str = "full", dry_run: bool = False, total: int = 0) -> None:
+        self._lock = threading.Lock()
+        self._last = 0.0
+        self.data = {
+            "pid": os.getpid(),
+            "mode": mode,
+            "dry_run": bool(dry_run),
+            "started_at": now_text(),
+            "updated_at": now_text(),
+            "total": int(total),
+            "index": 0,
+            "done": 0,
+            "global_pct": 0.0,
+            "current": {},
+            "stats": {"ok": 0, "updated": 0, "failed": 0, "skipped": 0, "new_episodes": 0},
+            "items": [],
+            "finished": False,
+            "summary": "",
+        }
+
+    def _flush(self, force: bool = False) -> None:
+        now = time.time()
+        if not force and now - self._last < 0.4:
+            return
+        self._last = now
+        self.data["updated_at"] = now_text()
+        with contextlib.suppress(Exception):
+            write_json(PROGRESS_FILE, self.data)
+
+    def start(self) -> None:
+        self._flush(force=True)
+
+    def item_start(self, item: dict, pos: int) -> None:
+        with self._lock:
+            self.data["index"] = pos
+            self.data["global_pct"] = (pos - 1) / max(1, self.data["total"])
+            self.data["current"] = {
+                "id": item.get("id"),
+                "name": item.get("name") or "",
+                "text": "检查更新…",
+                "pct": 0.0,
+            }
+        self._flush(force=True)
+
+    def set(self, fraction: float, text: str) -> None:
+        with self._lock:
+            cur = self.data.setdefault("current", {})
+            cur["pct"] = max(0.0, min(1.0, float(fraction)))
+            if text:
+                cur["text"] = str(text)
+            base = max(0, int(self.data["index"]) - 1)
+            self.data["global_pct"] = (base + cur["pct"]) / max(1, self.data["total"])
+        self._flush()
+
+    def prefetch(self, fraction: float, text: str) -> None:
+        """预读剧集页阶段：条目序号还没开始，只更新当前项和它的进度。"""
+        with self._lock:
+            cur = self.data.setdefault("current", {})
+            cur["id"] = ""
+            cur["name"] = "预读剧集页"
+            cur["pct"] = max(0.0, min(1.0, float(fraction)))
+            if text:
+                cur["text"] = str(text)
+        self._flush()
+
+    def item_done(self, result: dict) -> None:
+        status = str(result.get("status") or "ok")
+        new = int(result.get("new") or 0)
+        with self._lock:
+            self.data["done"] = int(self.data["done"]) + 1
+            stats = self.data["stats"]
+            if status == "error":
+                stats["failed"] += 1
+            elif new:
+                stats["updated"] += 1
+                stats["new_episodes"] += new
+            elif status == "skip":
+                stats["skipped"] += 1
+            else:
+                stats["ok"] += 1
+            self.data["items"].append({
+                "id": result.get("id"),
+                "name": result.get("name") or "",
+                "status": status,
+                "message": result.get("message") or "",
+                "new": new,
+                # 界面要「本地到第几集 / 源上最新第几集」，两个数字都带上
+                "have": int(result.get("have") or 0),
+                "latest": int(result.get("latest") or 0),
+            })
+            self.data["global_pct"] = self.data["done"] / max(1, self.data["total"])
+            self.data["current"] = {}
+        self._flush(force=True)
+
+    def finish(self, summary: str = "") -> None:
+        with self._lock:
+            self.data["finished"] = True
+            self.data["finished_at"] = now_text()
+            self.data["summary"] = summary
+            self.data["current"] = {}
+            self.data["global_pct"] = 1.0
+            snapshot = json.loads(json.dumps(self.data, ensure_ascii=False))
+        self._flush(force=True)
+        snapshot.pop("pid", None)
+        append_run_record(snapshot)
+
+
+def parse_log_progress(text: str) -> dict:
+    """从日志末尾推断当前进度，给没写 progress.json 的进程兜底。"""
+    info = {"index": 0, "total": 0, "name": "", "phase": "", "detail": ""}
+    if not text:
+        return info
+    lines = text.splitlines()[-600:]
+    head = re.compile(r"【(\d+)/(\d+)】(.+?)（")
+    for line in lines:
+        m = head.search(line)
+        if m:
+            info["index"] = int(m.group(1))
+            info["total"] = int(m.group(2))
+            info["name"] = m.group(3).strip()
+    for line in reversed(lines):
+        body = re.sub(r"^\[\d{2}:\d{2}:\d{2}\]\s?", "", line).strip()
+        if not body:
+            continue
+        if "✓ 完成" in body:
+            info["phase"], info["detail"] = "完成", body
+            break
+        if "合并" in body or "逐段" in body or "统一规格" in body:
+            info["phase"], info["detail"] = "合并", body
+            break
+        if "下载第" in body or "集下载" in body or "分片" in body:
+            info["phase"], info["detail"] = "下载", body
+            break
+        if body.startswith("发现") or "已是最新" in body or body.startswith("检查"):
+            info["phase"], info["detail"] = "检查", body
+            break
+    if not info["detail"]:
+        for line in reversed(lines):
+            body = re.sub(r"^\[\d{2}:\d{2}:\d{2}\]\s?", "", line).strip()
+            if body and not body.startswith("【"):
+                info["detail"] = body
+                break
+    return info
+
+
+# --------------------------------------------------------------------------
+# 配置 / 状态
+# --------------------------------------------------------------------------
+def default_config() -> dict:
+    ffmpeg = FFMPEG_DEFAULT if FFMPEG_DEFAULT.exists() else None
+    ffprobe = FFPROBE_DEFAULT if FFPROBE_DEFAULT.exists() else None
+    vm_config = read_json(VIDEOMERGER_DIR / "config.json", {}) if VIDEOMERGER_DIR.exists() else {}
+    if vm_config.get("ffmpeg") and Path(vm_config["ffmpeg"]).exists():
+        ffmpeg = Path(vm_config["ffmpeg"])
+    if ffmpeg:
+        candidate = ffmpeg.with_name("ffprobe.exe")
+        if candidate.exists():
+            ffprobe = candidate
+    return {
+        "version": 1,
+        "settings": {
+            "material_dir": r"C:\Users\黄东\Downloads\Telegram Desktop",
+            "library_dir": r"F:\girls",
+            "daily_time": "09:00",
+            "ffmpeg": str(ffmpeg or ""),
+            "ffprobe": str(ffprobe or ""),
+            "crf": 16,
+            "preset": "medium",
+            "use_nvenc": True,
+            "delete_sources": True,
+            "quality": "",
+            "episode_jobs": 8,
+            # 剧集页并发：实测同一批 208 个地址，6 路 30 秒、12 路 9.5 秒、20 路 7.4 秒，
+            # 12 路是「快」和「不给站点压力」的平衡点
+            "detail_workers": 12,
+            # 「只检查」时同时处理几部（读页面+解析，剧集页已预读，纯内存操作）
+            "check_workers": 4,
+            # 「只检查」之后这么久内点「开始追更」，直接用上次的检查结果
+            "reuse_check_minutes": 20,
+            # 每轮追更结束后：回收站里的视频留着，其余彻底删除
+            "purge_recycle_bin": True,
+            # 追更自己产生的旧成片/下载素材怎么处理：
+            # delete=直接删（不进回收站，省得每轮都要手动去清），recycle=丢进回收站
+            "trash_mode": "delete",
+            # 每轮结束后清 .work 里超过这么多小时的中间件（频道搜索 JSON、临时日志、HLS 缓存）
+            "gc_keep_hours": 2,
+            # 运行日志保留天数（logs\*.log）
+            "log_keep_days": 30,
+            # 清回收站时，把本工具过去丢进去的旧成片也一起彻底删（别人删的视频不动）
+            "purge_own_videos": True,
+            "telegram_limit": 1000,
+            "telegram_near_span": 8,
+            # 频道搜索（下载器自带的 messages.search）：一次要凑够多少条命中、
+            # 单次最多等多久。命中里带整组相册，找集数够了；不用窗口翻历史。
+            "telegram_search_limit": 100,
+            "telegram_search_timeout": 60,
+            # 一次追更最多补几集：频道里一下放出几十集时别一口气拉满带宽，
+            # 剩下的下一轮接着补（0=不限）
+            "telegram_max_per_run": 5,
+            "tgsearch_exe": str(TGSEARCH_EXE),
+            "tdl_exe": str(TDL_EXE),
+            "tdl_namespace": "default",
+            "keep_season_folder": True,
+        },
+        "items": [],
+    }
+
+
+def load_config() -> dict:
+    cfg = read_json(CONFIG_FILE, None)
+    if not isinstance(cfg, dict):
+        cfg = default_config()
+        write_json(CONFIG_FILE, cfg)
+    cfg.setdefault("settings", {})
+    base = default_config()["settings"]
+    for key, val in base.items():
+        cfg["settings"].setdefault(key, val)
+    cfg.setdefault("items", [])
+    return cfg
+
+
+def save_config(cfg: dict, keep_disk_settings: bool = False) -> None:
+    """写回清单。
+
+    `keep_disk_settings=True` 时 settings 以磁盘上的为准——引擎/后台子进程收尾
+    写回必须用它：否则会拿进程启动时读到的旧 settings（比如 `daily_time=09:00`）
+    把 GUI 刚改的「每日定时」盖回去，表现就是「设完定时，重开又变回 9 点」。
+    清单条目（items）仍按内存里的写，那是后台真正在更新的内容。
+    """
+    if keep_disk_settings:
+        disk = read_json(CONFIG_FILE, None)
+        if isinstance(disk, dict) and isinstance(disk.get("settings"), dict):
+            cfg = dict(cfg)
+            cfg["settings"] = disk["settings"]
+    write_json(CONFIG_FILE, cfg)
+
+
+def load_state() -> dict:
+    state = read_json(STATE_FILE, {})
+    if not isinstance(state, dict):
+        state = {}
+    state.setdefault("items", {})
+    state.setdefault("last_run", "")
+    state.setdefault("last_summary", "")
+    return state
+
+
+def save_state(state: dict) -> None:
+    write_json(STATE_FILE, state)
+
+
+def new_item(name: str, **kw) -> dict:
+    item = {
+        "id": f"{int(time.time() * 1000):x}-{abs(hash(name)) % 100000:05d}",
+        "name": name,
+        "kind": "youzi",
+        "enabled": False,
+        "url": "",
+        "source_id": "youzi",
+        # 同一部剧在其他源上的地址（自动匹配时存下来，检查时谁的集数最全用谁）
+        "sources": [],
+        "sources_at": "",
+        "season": 1,
+        "merged_file": "",
+        "have_upto": 0,
+        "material_dir": "",
+        "output_dir": "",
+        "auto_merge": True,
+        "match": "",
+        "telegram_chat": "",
+        "last_message_id": 0,
+        "last_check": "",
+        "last_result": "",
+        "note": "",
+    }
+    item.update(kw)
+    return item
+
+
+# --------------------------------------------------------------------------
+# 成片库：从文件名解析剧名与集数（复用 VideoMerger 的解析规则）
+# --------------------------------------------------------------------------
+def merge_core():
+    if str(VIDEOMERGER_DIR) not in sys.path:
+        sys.path.insert(0, str(VIDEOMERGER_DIR))
+    import merge_core as core  # noqa: PLC0415
+    return core
+
+
+def season_from_name(text: str) -> int:
+    # 站内季名可能是「第2季」「第 2 季」「第三季」，空格要容忍
+    m = re.search(r"第\s*([一二三四五六七八九十\d]+)\s*季", text or "")
+    if m:
+        raw = m.group(1)
+        if raw.isdigit():
+            return int(raw)
+        return CN_NUM.get(raw, 0)
+    m = re.search(r"\bS(\d{1,2})\b", text or "", re.I)
+    if m:
+        return int(m.group(1))
+    return 0
+
+
+def strip_season(text: str) -> str:
+    text = re.sub(r"第[一二三四五六七八九十\d]+季", "", text or "")
+    text = re.sub(r"\bS\d{1,2}\b", "", text, flags=re.I)
+    return text.strip(" -_·.。")
+
+
+def parse_merged_file(path: Path) -> Optional[dict]:
+    """把「剧名1-15.mp4」拆成剧名 / 起集 / 止集 / 季。只认已有区间的成片。"""
+    core = merge_core()
+    info = core.parse_episode_number(path.stem)
+    if info.number is None or info.number_end is None:
+        return None
+    base = info.series_base or strip_season(info.base)
+    if not base:
+        return None
+    season = season_from_name(info.base) or season_from_name(info.season or "") or 1
+    return {
+        "name": base,
+        "search_name": strip_season(base) or base,
+        "start": min(info.number, info.number_end),
+        "end": max(info.number, info.number_end),
+        "season": season,
+        "path": str(path),
+    }
+
+
+# 成片库按目录缓存：一次运行里 reconcile / dedupe / 扫描会反复走同一批目录，
+# 目录没变（mtime 没动）就直接用上次解析出来的结果。文件越攒越多时这一步最省时间。
+_LIB_DIR_CACHE: dict[str, tuple[float, list[dict]]] = {}
+
+
+def _scan_one_dir(folder: Path) -> list[dict]:
+    try:
+        stamp = folder.stat().st_mtime
+    except OSError:
+        return []
+    key = str(folder)
+    hit = _LIB_DIR_CACHE.get(key)
+    if hit and abs(hit[0] - stamp) < 1e-6:
+        return hit[1]
+    rows: list[dict] = []
+    try:
+        entries = list(folder.iterdir())
+    except OSError:
+        return []
+    for entry in entries:
+        if entry.is_file() and entry.suffix.lower() in VIDEO_EXTS:
+            parsed = parse_merged_file(entry)
+            if parsed:
+                rows.append(parsed)
+    _LIB_DIR_CACHE[key] = (stamp, rows)
+    return rows
+
+
+def scan_library(library_dir: Path, max_depth: int = 2) -> list[dict]:
+    """扫描成片库，返回带集数区间的成片（同一部剧取集数最大的那个文件）。"""
+    found: list[dict] = []
+    if not library_dir.exists():
+        return found
+    stack = [(library_dir, 0)]
+    while stack:
+        folder, depth = stack.pop()
+        try:
+            entries = list(folder.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.is_dir() and depth < max_depth:
+                stack.append((entry, depth + 1))
+        found.extend(_scan_one_dir(folder))
+    best: dict[str, dict] = {}
+    for item in found:
+        key = f"{item['name']}|{item['season']}"
+        old = best.get(key)
+        if old is None or item["end"] > old["end"]:
+            best[key] = item
+    result = sorted(best.values(), key=lambda x: x["path"])
+    return result
+
+
+def refresh_item_from_file(item: dict) -> None:
+    path = Path(item.get("merged_file") or "")
+    if not path.exists():
+        return
+    parsed = parse_merged_file(path)
+    if not parsed:
+        return
+    item["name"] = item.get("name") or parsed["name"]
+    item["have_upto"] = max(int(item.get("have_upto") or 0), parsed["end"])
+    item["output_dir"] = item.get("output_dir") or str(path.parent)
+    item["season"] = int(item.get("season") or parsed["season"] or 1)
+
+
+def reconcile_items(cfg: dict, library: Optional[Path] = None,
+                    log: Optional[Callable] = None) -> list[dict]:
+    """把清单跟磁盘对账：成片在文件管理器里被改名后，条目接回真实的那个文件。
+
+    只在原路径已经不存在时才动，找的是同目录（或名字高度相似）、集数没变少的成片；
+    找不到就保持原样，绝不拿别的文件凑数。
+    """
+    items = [i for i in cfg["items"] if i.get("kind") != "telegram"]
+    alive: set[str] = set()
+    missing: list[dict] = []
+    for item in items:
+        raw = str(item.get("merged_file") or "")
+        if not raw:
+            continue
+        path = Path(raw)
+        if path.is_file():
+            with contextlib.suppress(OSError):
+                alive.add(str(path.resolve()))
+        else:
+            missing.append(item)
+    if not missing:
+        return []
+    lib = Path(library or cfg["settings"].get("library_dir") or "")
+    pool = scan_library(lib) if lib and lib.exists() else []
+    if not pool:
+        return []
+
+    changes: list[dict] = []
+    for item in missing:
+        base = normalize_title(strip_season(item.get("name") or "") or item.get("name") or "")
+        want_dir = str(item.get("output_dir") or "")
+        have = int(item.get("have_upto") or 0)
+        best = None
+        for row in pool:
+            key = str(Path(row["path"]).resolve())
+            if key in alive:
+                continue
+            new_base = normalize_title(row["name"])
+            score = name_similarity(strip_season(item.get("name") or "") or item.get("name") or "",
+                                    row["name"], loose=True)
+            if score < 0.72:            # 名字差太多的一律不认，避免认错成别的剧
+                continue
+            if int(row["end"]) < have:      # 集数变少的多半是别的文件
+                continue
+            same_dir = bool(want_dir) and Path(row["path"]).parent == Path(want_dir)
+            rank = (1 if same_dir else 0, round(score, 4), int(row["end"]))
+            if best is None or rank > best[0]:
+                best = (rank, row, score)
+        if not best:
+            continue
+        _rank, row, score = best
+        old = str(item.get("merged_file") or "")
+        item["merged_file"] = row["path"]
+        item["output_dir"] = str(Path(row["path"]).parent)
+        item["have_upto"] = max(have, int(row["end"]))
+        # 名字也跟上，但不许因此丢掉「第几季」（季名单独存着，改了反而乱）
+        if (score >= 0.85
+                and int(item.get("season") or 1) == int(row.get("season") or 1)
+                and season_from_name(item.get("name") or "") == 0
+                and season_from_name(row["name"]) == 0):
+            item["name"] = row["name"]
+        alive.add(str(Path(row["path"]).resolve()))
+        changes.append({"id": item["id"], "name": item.get("name"), "old": old,
+                        "new": row["path"], "score": round(score, 2)})
+        if log:
+            log(f"  成片已按磁盘更新：{Path(old).name} → {Path(row['path']).name}")
+    return changes
+
+
+CARRY_FIELDS = ("url", "source_id", "source_title", "sources", "sources_at", "match",
+                "telegram_chat", "last_message_id", "season", "note", "last_result")
+
+
+def find_same_item(cfg: dict, name: str, season: int = 1,
+                   exclude_id: str = "") -> tuple[Optional[dict], float]:
+    """清单里是不是已经有同一部剧（写法不同也算）。返回 (条目, 相似度)。
+
+    添加条目之前过一道：同一部剧同一季不该重复加，否则会变成两条各追一半。
+    归一化后同名直接算 1.0；其余按 name_similarity 判，≥0.92 认为同一部。
+    季号不同视为两部作品，各追各的。
+    """
+    want = normalize_title(strip_season(name or "")) or normalize_title(name or "")
+    best: Optional[dict] = None
+    best_score = 0.0
+    for item in cfg.get("items") or []:
+        if exclude_id and item.get("id") == exclude_id:
+            continue
+        if int(item.get("season") or 1) != int(season or 1):
+            continue
+        other = strip_season(item.get("name") or "")
+        got = normalize_title(other)
+        if want and got and (want == got or want == normalize_title(item.get("name") or "")):
+            return item, 1.0
+        score = name_similarity(name or "", item.get("name") or "")
+        if score > best_score:
+            best, best_score = item, score
+    if best is not None and best_score >= 0.92:
+        return best, best_score
+    return None, 0.0
+
+
+def find_similar_item(cfg: dict, name: str, season: int = 1,
+                      floor: float = 0.5, ceil: float = 0.92) -> tuple[Optional[dict], float]:
+    """清单里有没有名字相近、但又不完全同的条目——只用来提示核对，不做拦截。
+
+    「黄果版 / 51版」这类版本标记按设计算另一版，不并条目；但用户很可能就是想追同一部，
+    所以添加前把相近的那条摆出来，让他自己决定是新建还是去编辑已有的。
+    """
+    best: Optional[dict] = None
+    best_score = 0.0
+    for item in cfg.get("items") or []:
+        if int(item.get("season") or 1) != int(season or 1):
+            continue
+        other = item.get("name") or ""
+        score = max(score_title(name or "", other), name_similarity(name or "", other))
+        if best_score < score < ceil:
+            best, best_score = item, score
+    if best is not None and best_score >= floor:
+        return best, best_score
+    return None, 0.0
+
+
+def dedupe_items(cfg: dict, log: Optional[Callable] = None) -> list[dict]:
+    """合并「同一部剧、同一季、本来就是一个文件」的重复条目。
+
+    改名之后再做一次扫描，很容易留下「旧名空壳 + 新名实体」两份。这里把这种成对的
+    合成一条：保留能继续追更的那条，名字和路径跟磁盘上的真实文件走。
+    两个文件都真实存在、或者两边都配了源的，一律不动。
+    """
+    items = cfg["items"]
+    buckets: dict[str, list[dict]] = {}
+    for idx, item in enumerate(items):
+        raw = str(item.get("merged_file") or "")
+        if not raw or item.get("kind") == "telegram":
+            continue
+        parent = str(Path(raw).parent).lower()
+        buckets.setdefault(parent, []).append(item)
+
+    removed: list[dict] = []
+    dropped_ids: set[str] = set()
+    for rows in buckets.values():
+        for i in range(len(rows)):
+            keep = rows[i]
+            if keep["id"] in dropped_ids:
+                continue
+            for j in range(i + 1, len(rows)):
+                other = rows[j]
+                if other["id"] in dropped_ids:
+                    continue
+                pa = Path(str(keep.get("merged_file") or ""))
+                pb = Path(str(other.get("merged_file") or ""))
+                if pa.is_file() and pb.is_file():
+                    continue                      # 两个真实文件都在，不动
+                if int(keep.get("season") or 1) != int(other.get("season") or 1):
+                    continue
+                score = name_similarity(keep.get("name") or "", other.get("name") or "")
+                if score < 0.92:
+                    continue
+                if abs(int(keep.get("have_upto") or 0) - int(other.get("have_upto") or 0)) > 2:
+                    continue
+                if keep.get("url") and other.get("url"):
+                    continue                      # 两边都配了源：用户有意的多版本
+                # 谁留下：能追更的 > 文件还在的 > 排前面的
+                rank_a = (1 if keep.get("url") else 0, 1 if pa.is_file() else 0)
+                rank_b = (1 if other.get("url") else 0, 1 if pb.is_file() else 0)
+                if rank_b > rank_a:
+                    keep, other = other, keep
+                    pa, pb = pb, pa
+                if not keep.get("url"):
+                    for field in CARRY_FIELDS:
+                        if not keep.get(field) and other.get(field):
+                            keep[field] = other[field]
+                if other.get("enabled"):
+                    keep["enabled"] = True
+                keep["have_upto"] = max(int(keep.get("have_upto") or 0),
+                                        int(other.get("have_upto") or 0))
+                if pb.is_file() and not pa.is_file():
+                    keep["merged_file"] = str(pb)
+                    keep["output_dir"] = str(pb.parent)
+                    if not keep.get("url"):        # 纯本地条目，名字跟磁盘走
+                        keep["name"] = other.get("name")
+                elif pa.is_file() and not keep.get("output_dir"):
+                    keep["output_dir"] = str(pa.parent)
+                # 集数一律以磁盘上那个文件为准，别让旧记录虚高
+                final = Path(str(keep.get("merged_file") or ""))
+                if final.is_file():
+                    parsed = parse_merged_file(final)
+                    if parsed:
+                        keep["have_upto"] = int(parsed["end"])
+                dropped_ids.add(other["id"])
+                removed.append({"kept": keep.get("name"), "dropped": other.get("name"),
+                                "file": Path(str(keep.get("merged_file") or "")).name})
+                if log:
+                    log(f"  重复条目已合并：「{other.get('name')}」并入「{keep.get('name')}」")
+    if removed:
+        cfg["items"] = [i for i in items if i["id"] not in dropped_ids]
+    return removed
+
+
+# --------------------------------------------------------------------------
+# 检查结果
+# --------------------------------------------------------------------------
+@dataclass
+class EpisodeRef:
+    index: int
+    name: str
+    url: str
+    locked: bool = False
+    episode_id: int = 0
+    duration: int = 0
+
+
+@dataclass
+class CheckResult:
+    latest: int = 0
+    episodes: list[EpisodeRef] = field(default_factory=list)
+    title: str = ""
+    note: str = ""
+    error: str = ""
+    new_messages: list[dict] = field(default_factory=list)
+    # 频道类源：这批消息里最新的消息 ID（用于记基线，别和集数混在一起）
+    latest_msg: int = 0
+    # 多源：这次实际选中的源（集数最全的那个）与其余候选的集数
+    source_id: str = ""
+    source_url: str = ""
+    source_title: str = ""
+    others: list[dict] = field(default_factory=list)
+
+
+# --------------------------------------------------------------------------
+# 检查结果复用
+# 刚点过「只检查」，紧接着点「开始追更」时不必把 100 多部重新查一遍：
+# 把每条的上次检查结果（集数、每集地址）落到 check_cache.json，
+# 在 settings.reuse_check_minutes（默认 20 分钟）内直接拿来用。
+# --------------------------------------------------------------------------
+CHECK_CACHE_FILE = TOOL_DIR / "check_cache.json"
+_CHECK_CACHE: dict[str, dict] = {}
+_CHECK_CACHE_LOADED = False
+
+
+def reuse_minutes(cfg: Optional[dict] = None) -> int:
+    settings = (cfg or {}).get("settings") or {}
+    try:
+        return max(0, int(settings.get("reuse_check_minutes", 20)))
+    except (TypeError, ValueError):
+        return 20
+
+
+def _check_key(item: dict) -> str:
+    """链接或季号改了就不再复用（改了多少就查多少）。"""
+    return "|".join([
+        str(item.get("id") or ""),
+        normalize_series_url(item.get("url") or ""),
+        str(int(item.get("season") or 0)),
+    ])
+
+
+def _load_check_cache() -> None:
+    global _CHECK_CACHE, _CHECK_CACHE_LOADED
+    if _CHECK_CACHE_LOADED:
+        return
+    _CHECK_CACHE_LOADED = True
+    data = read_json(CHECK_CACHE_FILE, None)
+    if isinstance(data, dict) and isinstance(data.get("items"), dict):
+        _CHECK_CACHE = {k: v for k, v in data["items"].items() if isinstance(v, dict)}
+
+
+def clear_check_cache() -> None:
+    global _CHECK_CACHE, _CHECK_CACHE_LOADED
+    _CHECK_CACHE = {}
+    _CHECK_CACHE_LOADED = True
+    with contextlib.suppress(OSError):
+        CHECK_CACHE_FILE.unlink()
+
+
+def save_check_result(item: dict, result: "CheckResult") -> None:
+    if result.error or not result.episodes or item.get("kind") == "telegram":
+        return
+    _load_check_cache()
+    _CHECK_CACHE[_check_key(item)] = {
+        "at": time.time(),
+        "latest": int(result.latest or 0),
+        "episodes": [asdict(e) for e in result.episodes],
+        "title": result.title,
+        "note": result.note,
+        "source_id": result.source_id,
+        "source_url": result.source_url,
+        "source_title": result.source_title,
+        "others": list(result.others or []),
+    }
+    with contextlib.suppress(Exception):
+        write_json(CHECK_CACHE_FILE, {"at": time.time(), "items": _CHECK_CACHE})
+
+
+def cached_check_result(item: dict, cfg: Optional[dict] = None,
+                        minutes: Optional[int] = None) -> Optional["CheckResult"]:
+    """TTL 内同一条目的检查结果；过期、改过链接或没查过都返回 None。"""
+    _load_check_cache()
+    row = _CHECK_CACHE.get(_check_key(item))
+    if not isinstance(row, dict):
+        return None
+    limit = (reuse_minutes(cfg) if minutes is None else minutes) * 60
+    if limit <= 0:
+        return None
+    age = time.time() - float(row.get("at") or 0)
+    if age < 0 or age > limit:
+        return None
+    try:
+        episodes = [EpisodeRef(**e) for e in (row.get("episodes") or [])]
+    except (TypeError, ValueError):
+        return None
+    if not episodes:
+        return None
+    return CheckResult(
+        latest=int(row.get("latest") or 0), episodes=episodes,
+        title=row.get("title") or "", note=row.get("note") or "",
+        source_id=row.get("source_id") or "", source_url=row.get("source_url") or "",
+        source_title=row.get("source_title") or "",
+        others=list(row.get("others") or []))
+
+
+
+# --------------------------------------------------------------------------
+# 聚合影库：检查与下载
+# --------------------------------------------------------------------------
+_juhe_ready = False
+
+
+def juhe_catalog():
+    global _juhe_ready
+    if str(JUHE_DIR) not in sys.path:
+        sys.path.insert(0, str(JUHE_DIR))
+    from juhe.catalog import CatalogService  # noqa: PLC0415
+    from juhe.config import Settings  # noqa: PLC0415
+    if not _juhe_ready:
+        _juhe_ready = True
+    return CatalogService(Settings())
+
+
+# 剧集页结果缓存：一次运行里同一地址只请求一次（清单里同名剧不同条目会共用）。
+_DETAIL_CACHE: dict[tuple[str, str], tuple[float, object]] = {}
+_DETAIL_ERRORS: dict[tuple[str, str], str] = {}
+_DETAIL_TTL = 900.0
+
+# 片源显示名（界面上「来源」列与日志共用）
+SRC_LABELS = {"youzi": "柚子短剧", "yeguo": "野果短剧"}
+
+# 各片源的域名。手填/粘贴链接时最常出的错是：链接是野果的，来源还留在柚子，
+# 于是用柚子的解析器去读野果的页面，页面能打开但一集都解析不出来。
+SRC_DOMAINS = {"youzi": ("youzidj.com",), "yeguo": ("yeguodj.com",)}
+
+
+def source_id_of_url(url: str) -> str:
+    """从剧集页地址判断它属于哪个源；判断不出来返回空串。"""
+    text = (url or "").strip().lower()
+    if not text:
+        return ""
+    for sid, domains in SRC_DOMAINS.items():
+        for dom in domains:
+            if dom in text:
+                return sid
+    return ""
+
+
+def fix_item_source(item: dict) -> str:
+    """条目链接属于哪个源，就把 source_id 纠正成那个源。返回被改成的源（没改返回空串）。"""
+    want = source_id_of_url(item.get("url") or "")
+    if not want or want == item.get("source_id"):
+        return ""
+    item["source_id"] = want
+    item["sources"] = []          # 候选池是按源缓存的，源换了要重新找
+    item["sources_at"] = ""
+    return want
+
+
+def clear_detail_cache() -> None:
+    _DETAIL_CACHE.clear()
+    _DETAIL_ERRORS.clear()
+
+
+def _cached_detail(catalog, source_id: str, url: str, ttl: float = _DETAIL_TTL):
+    key = (source_id, url)
+    err = _DETAIL_ERRORS.get(key)
+    if err:
+        raise RuntimeError(err)
+    hit = _DETAIL_CACHE.get(key)
+    now = time.time()
+    if hit and now - hit[0] < ttl:
+        return hit[1]
+    detail = catalog.detail(source_id, url)
+    if len(_DETAIL_CACHE) > 600:
+        _DETAIL_CACHE.clear()
+    _DETAIL_CACHE[key] = (now, detail)
+    return detail
+
+
+def _sources_stale(item: dict, days: float = 7) -> bool:
+    """候选源列表是否需要刷新（没建过、或超过一周没更新）。"""
+    if item.get("kind") == "telegram" or not item.get("url"):
+        return False
+    raw = str(item.get("sources_at") or "").strip()
+    if not raw:
+        return True
+    try:
+        stamp = datetime.strptime(raw, "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return True
+    return (datetime.now() - stamp).total_seconds() > days * 86400
+
+
+def candidates_of(item: dict) -> list[tuple[str, str]]:
+    """一个条目的全部候选源（片源, 剧集页），主源排第一，已去重。
+
+    条目本身只有一个主源；`sources` 是自动匹配时存下来的同剧其他源。
+    检查时全部读一遍，谁的集数最全就用谁，不把某一条源写死。
+    """
+    out: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def add(source_id, url) -> None:
+        u = normalize_series_url(url or "")
+        sid = source_id_of_url(u) or (source_id or "youzi").strip()
+        if not u or (sid, u) in seen:
+            return
+        seen.add((sid, u))
+        out.append((sid, u))
+
+    add(item.get("source_id"), item.get("url"))
+    for cand in item.get("sources") or []:
+        if isinstance(cand, dict):
+            add(cand.get("source_id"), cand.get("url"))
+    return out
+
+
+def series_targets(items: list[dict]) -> list[tuple[str, str]]:
+    """清单里所有需要读剧集页的（片源, 地址），含候选源，已去重。"""
+    out: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for item in items:
+        if item.get("kind") == "telegram":
+            continue
+        for key in candidates_of(item):
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(key)
+    return out
+
+
+def prefetch_details(items: list[dict], log: Optional[Callable] = None,
+                     workers: int = 6, board: Optional["ProgressBoard"] = None,
+                     on_tick: Optional[Callable] = None) -> dict:
+    """并发读剧集页并写进缓存，后面的逐部检查直接命中缓存，不再排队等网络。"""
+    targets = series_targets(items)
+    if not targets:
+        return {"total": 0, "ok": 0, "failed": {}}
+    catalog = juhe_catalog()
+    total = len(targets)
+    done = 0
+    failed: dict[tuple[str, str], str] = {}
+    lock = threading.Lock()
+    t0 = time.time()
+
+    def work(pair: tuple[str, str]):
+        sid, url = pair
+        try:
+            _cached_detail(catalog, sid, url)
+        except Exception:  # noqa: BLE001 限流时退避一次再试
+            time.sleep(0.8)
+            _cached_detail(catalog, sid, url)
+        return None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(workers))) as pool:
+        futures = {pool.submit(work, p): p for p in targets}
+        for fut in concurrent.futures.as_completed(futures):
+            sid, url = futures[fut]
+            with lock:
+                done += 1
+                try:
+                    fut.result()
+                except Exception as exc:  # noqa: BLE001
+                    msg = str(exc)[:160] or type(exc).__name__
+                    failed[(sid, url)] = msg
+                    _DETAIL_ERRORS[(sid, url)] = msg
+                frac = done / total
+                if board is not None:
+                    board.prefetch(frac, f"{done}/{total} 个剧集页")
+                if on_tick:
+                    on_tick(frac, done, total)
+    if log:
+        log(f"  剧集页预读完成：{total} 个 / {workers} 路并发，用时 {time.time() - t0:.1f}s"
+            f"，失败 {len(failed)} 个")
+    return {"total": total, "ok": done - len(failed), "failed": failed}
+
+
+def normalize_series_url(url: str) -> str:
+    """把单集链接归一化成剧集页链接（柚子 /dramas/x/ 与野果 /drama/detail/id/ 两种形态）。"""
+    url = (url or "").strip()
+    if not url:
+        return ""
+    m = re.match(r"(https?://[^/]+/dramas/[^/]+)/", url)
+    if m:
+        return m.group(1) + "/"
+    m = re.search(r"(https?://[^/]+)/drama/(?:detail|video)/(\d+)", url)
+    if m:
+        return f"{m.group(1)}/drama/detail/{m.group(2)}/"
+    return url
+
+
+def pick_season(detail, season_no: int):
+    if not detail.seasons:
+        return None
+    if season_no:
+        for season in detail.seasons:
+            m = re.search(r"(\d+)", season.name or "")
+            if m and int(m.group(1)) == season_no:
+                return season
+    if len(detail.seasons) == 1:
+        return detail.seasons[0]
+    # 没有精确季号：取集数最多的那一季，避免误用空季
+    return max(detail.seasons, key=lambda s: len(s.episodes))
+
+
+def _season_ok(season_name: str, want: int) -> bool:
+    """条目标了第几季时，只认季号写得明明白白的那一季。
+
+    多源场景下这条防的是错季：站内某个源把好几季合成「全部剧集」，
+    集数看着最多，但那是第 1 季的内容，绝不能拿去补第 2 季。
+    第 1 季的条目允许「全部剧集」这种不分季的页面，但不允许别的季。
+    """
+    got = season_from_name(season_name or "")
+    if want <= 1:
+        return got in (0, 1)
+    return got == want
+
+
+def _episodes_of(detail, season_no: int):
+    season = pick_season(detail, season_no)
+    if season is None:
+        return None, None, []
+    episodes = [
+        EpisodeRef(index=int(ep.index), name=str(ep.name or f"第{ep.index}集"),
+                   url=str(ep.url), locked=bool(ep.locked),
+                   episode_id=int(getattr(ep, "episode_id", 0) or 0),
+                   duration=int(getattr(ep, "duration", 0) or 0))
+        for ep in season.episodes if int(ep.index) > 0
+    ]
+    episodes.sort(key=lambda e: e.index)
+    return season, (season.name or ""), episodes
+
+
+def check_catalog(item: dict, cfg: dict, log: Callable) -> CheckResult:
+    """读这个条目的全部候选源，取集数最全的那一个。
+
+    只要最新：主源停更、别的源还在更新时自动用别的源，不把某一源写死。
+    集数一样时优先沿用上次的源，避免每天来回切。
+    """
+    fixed = fix_item_source(item)
+    if fixed:
+        log(f"  链接是 {SRC_LABELS.get(fixed, fixed)} 的，来源已改为 {SRC_LABELS.get(fixed, fixed)}")
+    cands = candidates_of(item)
+    if not cands:
+        return CheckResult(error="还没填剧集页链接")
+    # 刚查过就用上次结果：只检查完紧接着追更时，不必把整份清单重新查一遍
+    hit = cached_check_result(item, cfg)
+    if hit is not None:
+        hit.note = f"{hit.note}（复用刚查过的结果）"
+        log(f"  刚查过，直接用上次结果：最新第 {hit.latest} 集")
+        return hit
+    source_id = (item.get("source_id") or "youzi").strip()
+    season_no = int(item.get("season") or 0)
+    try:
+        catalog = juhe_catalog()
+    except Exception as exc:  # noqa: BLE001
+        return CheckResult(error=f"读取剧集页失败：{exc}")
+
+    good: list[dict] = []
+    problems: list[str] = []
+    season_warn = ""
+    primary_key = (source_id, normalize_series_url(item.get("url") or ""))
+    for sid, url in cands:
+        is_primary = (sid, url) == primary_key
+        try:
+            detail = _cached_detail(catalog, sid, url)
+        except Exception as exc:  # noqa: BLE001
+            problems.append(f"{SRC_LABELS.get(sid, sid)} 读取失败")
+            if len(cands) == 1:
+                return CheckResult(error=f"读取剧集页失败：{exc}")
+            continue
+        season, season_name, episodes = _episodes_of(detail, season_no)
+        if season is None or not episodes:
+            problems.append(f"{SRC_LABELS.get(sid, sid)} 没有解析到集数")
+            continue
+        if not _season_ok(season_name, season_no):
+            # 季号对不上就不参与比集数：站内「全部剧集」常是另一季，
+            # 拿它补第 N 季会把整季内容合错，宁可报错让人核对。
+            problems.append(
+                f"{SRC_LABELS.get(sid, sid)} 的季名「{season_name}」对不上第 {season_no} 季")
+            continue
+        good.append({
+            "sid": sid, "url": url, "season": season_name, "episodes": episodes,
+            "latest": episodes[-1].index,
+            "name": (detail.source_name or SRC_LABELS.get(sid, sid)),
+            "title": detail.title or item["name"],
+        })
+    if not good:
+        return CheckResult(error="；".join(problems) or "所有候选源都读不到")
+
+    # 集数最多的排前面；一样多时沿用原来那个源
+    good.sort(key=lambda g: (-g["latest"], 0 if g["sid"] == source_id else 1))
+    best = good[0]
+    others = [{"source_id": g["sid"], "source_name": g["name"],
+               "latest": g["latest"], "title": g["title"]} for g in good[1:]]
+
+    note = (f"[{best['name']}] {best['season']} 共 {len(best['episodes'])} 集，"
+            f"最新第 {best['latest']} 集")
+    if others:
+        tail = "，".join(f"{o['source_name']}第 {o['latest']} 集" for o in others)
+        note += f"（其他源：{tail}）"
+    if problems:
+        note += "（" + "；".join(problems) + "）"
+    unlocked = [e for e in best["episodes"] if not e.locked]
+    if len(unlocked) < len(best["episodes"]):
+        note += f"（其中 {len(best['episodes']) - len(unlocked)} 集需要解锁）"
+    result = CheckResult(latest=best["latest"], episodes=best["episodes"],
+                         title=best["title"], note=note,
+                         source_id=best["sid"], source_url=best["url"],
+                         source_title=best["title"], others=others)
+    save_check_result(item, result)
+    return result
+
+
+# 兼容旧名
+check_youzi = check_catalog
+
+
+def refresh_sources(item: dict, cfg: dict, log: Optional[Callable] = None) -> list[dict]:
+    """按剧名搜全部已启用源，把同一部剧的其他源记进 item["sources"]，不动主源。
+
+    只收「基名和版本标记都对得上」的候选（相似度 ≥0.95），
+    站内只写基名的那种（0.90）不收，免得把另一版当成同一部去取最新。
+    """
+    name = strip_season(item.get("name") or "") or item.get("name") or ""
+    if not name or item.get("kind") == "telegram" or not item.get("url"):
+        return []
+    try:
+        catalog = juhe_catalog()
+    except Exception:  # noqa: BLE001
+        return []
+    main = ((item.get("source_id") or "youzi").strip(),
+            normalize_series_url(item.get("url") or ""))
+    want_season = int(item.get("season") or 0)
+    found: dict[tuple[str, str], dict] = {}
+    seen_titles: set[tuple[str, str]] = set()
+    for query in match_queries(name):
+        try:
+            pages = catalog.search_all(query)
+        except Exception:  # noqa: BLE001
+            continue
+        for source, page, error in pages:
+            if error:
+                continue
+            for section in page.sections:
+                for entry in section.items:
+                    if score_title(name, entry.title) < 0.95:
+                        continue
+                    url = normalize_series_url(entry.url)
+                    if not url or (source.id, url) == main:
+                        continue
+                    # 同一个源的同名页面只留一个（搜索页常把同一部列两遍）
+                    title_key = (source.id, entry.title)
+                    if title_key in seen_titles:
+                        continue
+                    # 季号对不上就别收：站内「全部剧集」那种，集数最多但可能是别的季
+                    try:
+                        det = _cached_detail(catalog, source.id, url)
+                    except Exception:  # noqa: BLE001
+                        continue
+                    _s, sname, eps = _episodes_of(det, want_season)
+                    if not _s or not eps or not _season_ok(sname, want_season):
+                        continue
+                    seen_titles.add(title_key)
+                    found.setdefault((source.id, url), {
+                        "source_id": source.id,
+                        "source_name": source.name or SRC_LABELS.get(source.id, source.id),
+                        "url": url,
+                        "title": entry.title,
+                    })
+        if found:
+            break
+    item["sources"] = list(found.values())
+    item["sources_at"] = now_text()
+    if log and found:
+        names = "、".join(v["source_name"] for v in found.values())
+        log(f"    另有同剧源：{names}")
+    return item["sources"]
+
+
+def _scaled_progress(progress, lo: float, hi: float):
+    """把子阶段自己的 0–1 映射到本条目的 lo–hi 区间，让进度条单调往前走。"""
+    if progress is None:
+        return None
+
+    def cb(fraction: float, text: str) -> None:
+        value = lo + (hi - lo) * max(0.0, min(1.0, float(fraction or 0)))
+        progress(value, text)
+
+    return cb
+
+
+def download_youzi(item: dict, targets: list[EpisodeRef], cfg: dict,
+                   log: Callable, progress: Optional[Callable] = None) -> list[Path]:
+    if str(JUHE_DIR) not in sys.path:
+        sys.path.insert(0, str(JUHE_DIR))
+    import youzi_dl  # noqa: PLC0415
+
+    settings = cfg["settings"]
+    material_dir = Path(item.get("material_dir") or settings["material_dir"])
+    material_dir.mkdir(parents=True, exist_ok=True)
+    name = safe_name(item["name"])
+    quality = str(settings.get("quality") or "")
+    jobs = int(settings.get("episode_jobs") or 8)
+
+    youzi_dl.logger = lambda msg="": log("  " + str(msg)) if str(msg).strip() else None
+    # 分片进度默认直接写 sys.stdout：pythonw 下 stdout 是 None，会让下载线程直接报错。
+    # 这里接管 progress_hook，既避免写 stdout，也能把进度送进界面。
+    youzi_dl.stop_event.clear()
+    http = youzi_dl.Http(retries=4)
+    with contextlib.suppress(Exception):
+        youzi_dl.bootstrap_account(http)
+
+    results: list[Path] = []
+    total = len(targets)
+    for pos, ep in enumerate(targets, 1):
+        last_pct = [-1]
+        share = 1.0 / max(1, total)
+
+        def on_part(done, count, bytes_done, speed, eta, pct, _pos=pos, _ep=ep):
+            if progress is None:
+                return
+            bucket = int(pct)
+            if bucket == last_pct[0] and bucket < 100:
+                return
+            last_pct[0] = bucket
+            progress(((_pos - 1) + pct / 100.0) * share,
+                     f"第 {_ep.index} 集下载 {pct:.0f}%  {human_size(bytes_done)}  {human_size(speed)}/s")
+
+        youzi_dl.progress_hook = on_part
+        target = material_dir / f"{name}-{ep.index}.mp4"
+        if target.exists() and target.stat().st_size > 1024 * 1024:
+            log(f"  第 {ep.index} 集已在素材目录，跳过下载")
+            results.append(target)
+            if progress:
+                progress(pos / total, f"第 {ep.index} 集已存在")
+            continue
+        log(f"  下载第 {ep.index} 集（{pos}/{total}）…")
+        if progress:
+            progress((pos - 1) / total, f"正在下载第 {ep.index} 集")
+        try:
+            produced = youzi_dl.download_episode(
+                http, ep.url, str(material_dir), quality, jobs,
+                keep_parts=False, force=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f"第 {ep.index} 集下载失败：{exc}") from exc
+        if not produced or not Path(produced).exists():
+            raise RuntimeError(f"第 {ep.index} 集下载后没有生成文件")
+        produced_path = Path(produced)
+        if produced_path != target:
+            os.replace(produced_path, target)
+        size = target.stat().st_size
+        if size < 1024 * 1024:
+            raise RuntimeError(f"第 {ep.index} 集文件过小（{human_size(size)}），可能下载不完整")
+        log(f"  第 {ep.index} 集完成：{target.name}（{human_size(size)}）")
+        results.append(target)
+        if progress:
+            progress(pos / total, f"第 {ep.index} 集完成")
+    return results
+
+
+# --------------------------------------------------------------------------
+# 通用下载：任何片源都能用（柚子以外的源走这里）
+# --------------------------------------------------------------------------
+_RETRY_STATUS = {403, 408, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524}
+
+
+def _http_get(url: str, headers: dict, tries: int = 4, timeout=(15, 45)):
+    import requests  # noqa: PLC0415
+
+    last: Optional[Exception] = None
+    for attempt in range(tries):
+        resp = None
+        try:
+            resp = requests.get(url, headers=headers, timeout=timeout)
+            if resp.status_code in _RETRY_STATUS:
+                status = resp.status_code
+                resp.close()
+                raise RuntimeError(f"HTTP {status}")
+            resp.raise_for_status()
+            return resp
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+            if resp is not None:
+                with contextlib.suppress(Exception):
+                    resp.close()
+            if attempt + 1 >= tries:
+                break
+            time.sleep(min(4.0, 0.6 * (2 ** attempt)))
+    raise RuntimeError(f"网络请求失败：{str(last)[:90]}")
+
+
+def _http_bytes(url: str, headers: dict) -> bytes:
+    with _http_get(url, headers) as resp:
+        return resp.content
+
+
+def _http_text(url: str, headers: dict) -> str:
+    with _http_get(url, headers) as resp:
+        if not resp.encoding:
+            resp.encoding = "utf-8"
+        return resp.text
+
+
+def _unpad_aes(data: bytes) -> bytes:
+    """TS 分片按 16 字节整块加密，末尾 padding 需去掉（一般是 PKCS#7）。"""
+    if len(data) < 16:
+        return data
+    n = data[-1]
+    if 1 <= n <= 16 and len(data) % 16 == 0:
+        return data[:-n]
+    return data[: len(data) - (len(data) % 16)]
+
+
+def hls_download_to(spec, dest: Path, cfg: dict, log: Callable,
+                    on_progress: Optional[Callable] = None,
+                    jobs: int = 8) -> Path:
+    """把一次 PlaySpec（HLS 或直链）落到 dest。分片并行、AES-128 解密、FFmpeg 无损封装。"""
+    from Crypto.Cipher import AES  # noqa: PLC0415
+    from juhe.net import parse_playlist, pick_variant  # noqa: PLC0415
+
+    headers = {k: v for k, v in dict(spec.headers or {}).items() if v}
+    headers.setdefault("User-Agent", "Mozilla/5.0")
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    key_cache: dict[str, bytes] = {}
+
+    def get_key(uri: str) -> bytes:
+        if uri in key_cache:
+            return key_cache[uri]
+        data = _http_bytes(uri, headers)
+        key_cache[uri] = data
+        return data
+
+    if str(spec.kind or "") != "hls":
+        log("  直链下载…")
+        part = dest.with_name(dest.name + ".part")
+        got = 0
+        with _http_get(spec.url, headers, timeout=(15, 60)) as resp:
+            total = int(resp.headers.get("Content-Length") or 0)
+            t0 = time.time()
+            with open(part, "wb") as fh:
+                for chunk in resp.iter_content(512 * 1024):
+                    if not chunk:
+                        continue
+                    fh.write(chunk)
+                    got += len(chunk)
+                    if on_progress and total:
+                        speed = got / max(0.01, time.time() - t0)
+                        on_progress(min(0.98, got / total),
+                                    f"下载 {human_size(got)}/{human_size(total)} {human_size(speed)}/s")
+        os.replace(part, dest)
+        return dest
+
+    text = _http_text(spec.url, headers)
+    pl = parse_playlist(text, spec.url)
+    if pl.is_master:
+        sub = pick_variant(pl.variants, str(cfg["settings"].get("quality") or ""))
+        if not sub:
+            raise RuntimeError("主播放列表里没有可用子列表")
+        text = _http_text(sub, headers)
+        pl = parse_playlist(text, sub)
+    segs = pl.segments
+    if not segs:
+        raise RuntimeError("播放列表没有分片")
+    total_dur = sum(float(s.duration or 0) for s in segs)
+
+    cache = Path(tempfile.mkdtemp(prefix="hls_", dir=str(TMP_DIR if TMP_DIR.exists() else None)))
+    try:
+        init_data = _http_bytes(pl.map_uri, headers) if pl.map_uri else b""
+        done_units = [1 if init_data else 0]
+        got_bytes = [len(init_data)]
+        done_dur = [0.0]
+        lock = threading.Lock()
+        t0 = time.time()
+
+        def fetch(idx_seg):
+            idx, seg = idx_seg
+            part = cache / f"{idx:05d}.ts"
+            if part.exists() and part.stat().st_size > 0:
+                return part, part.stat().st_size, float(seg.duration or 0), True
+            data = _http_bytes(seg.url, headers)
+            if seg.key and str(seg.key.method).upper() == "AES-128" and seg.key.uri:
+                key = get_key(seg.key.uri)
+                iv = seg.key.iv or int(seg.seq or 0).to_bytes(16, "big")
+                data = _unpad_aes(AES.new(key, AES.MODE_CBC, iv).decrypt(data))
+            tmp = part.with_name(part.name + ".part")
+            with open(tmp, "wb") as fh:
+                fh.write(data)
+            os.replace(tmp, part)
+            return part, len(data), float(seg.duration or 0), False
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(jobs or 6))) as pool:
+            futures = [pool.submit(fetch, (i, s)) for i, s in enumerate(segs)]
+            for fut in concurrent.futures.as_completed(futures):
+                _path, size, duration, cached = fut.result()
+                with lock:
+                    done_units[0] += 1
+                    got_bytes[0] += 0 if cached else size
+                    done_dur[0] += duration
+                    if total_dur > 0:
+                        frac = done_dur[0] / total_dur
+                    else:
+                        frac = done_units[0] / max(1, len(segs) + (1 if init_data else 0))
+                    speed = got_bytes[0] / max(0.01, time.time() - t0)
+                    if on_progress:
+                        on_progress(min(0.96, frac),
+                                    f"分片 {done_units[0]}/{len(segs)} · {human_size(got_bytes[0])} · {human_size(speed)}/s")
+
+        concat = cache / "all.ts"
+        with open(concat, "wb") as out:
+            if init_data:
+                out.write(init_data)
+            for i in range(len(segs)):
+                part = cache / f"{i:05d}.ts"
+                if not part.exists():
+                    raise RuntimeError(f"缺少分片 {i}")
+                with open(part, "rb") as fh:
+                    shutil.copyfileobj(fh, out, 1024 * 1024)
+
+        if on_progress:
+            on_progress(0.97, "封装为 mp4…")
+        ffmpeg, _ffprobe = ffmpeg_paths(cfg)
+        if not ffmpeg:
+            raise RuntimeError("未找到 ffmpeg，无法封装为 mp4")
+        tmp_out = dest.with_name(dest.stem + ".building.mp4")
+        cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", str(concat),
+               "-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", str(tmp_out)]
+        proc = subprocess.run(cmd, capture_output=True, creationflags=0x08000000)  # noqa: S603
+        if proc.returncode != 0:
+            proc = subprocess.run(  # noqa: S603
+                [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", str(concat),
+                 "-c", "copy", str(tmp_out)],
+                capture_output=True, creationflags=0x08000000)
+            if proc.returncode != 0:
+                tail = (proc.stderr or b"")[-200:].decode("utf-8", "ignore")
+                raise RuntimeError(f"ffmpeg 封装失败：{tail}")
+        if not tmp_out.exists() or tmp_out.stat().st_size < 256 * 1024:
+            raise RuntimeError("封装后的文件异常（过小）")
+        os.replace(tmp_out, dest)
+        return dest
+    finally:
+        shutil.rmtree(cache, ignore_errors=True)
+
+
+def download_by_spec(item: dict, targets: list[EpisodeRef], cfg: dict,
+                     log: Callable, progress: Optional[Callable] = None) -> list[Path]:
+    """按条目所在片源解析地址再下载；柚子以外的源（野果等）走这条。"""
+    source_id = (item.get("source_id") or "").strip()
+    if str(JUHE_DIR) not in sys.path:
+        sys.path.insert(0, str(JUHE_DIR))
+    from juhe.domain import Episode  # noqa: PLC0415
+
+    settings = cfg["settings"]
+    material_dir = Path(item.get("material_dir") or settings["material_dir"])
+    material_dir.mkdir(parents=True, exist_ok=True)
+    name = safe_name(item["name"])
+    quality = str(settings.get("quality") or "")
+    jobs = int(settings.get("episode_jobs") or 8)
+    catalog = juhe_catalog()
+
+    results: list[Path] = []
+    total = max(1, len(targets))
+    for pos, ep in enumerate(targets, 1):
+        target = material_dir / f"{name}-{ep.index}.mp4"
+        if target.exists() and target.stat().st_size > 1024 * 1024:
+            log(f"  第 {ep.index} 集已在素材目录，跳过下载")
+            results.append(target)
+            if progress:
+                progress(pos / total, f"第 {ep.index} 集已存在")
+            continue
+        log(f"  解析第 {ep.index} 集播放地址（{source_id}）…")
+        if progress:
+            progress((pos - 1) / total, f"正在解析第 {ep.index} 集地址")
+        episode = Episode(index=ep.index, name=ep.name, url=ep.url,
+                          episode_id=ep.episode_id, locked=ep.locked,
+                          duration=ep.duration)
+        spec = catalog.resolve(source_id, episode, 0, quality)
+        if not getattr(spec, "url", ""):
+            raise RuntimeError(f"第 {ep.index} 集没有解析到播放地址")
+        lo = (pos - 1) / total
+        hi = pos / total
+        sub = _scaled_progress(progress, lo, hi)
+
+        def on_sub(fraction: float, text: str, _lo=lo, _hi=hi, _ep=ep) -> None:
+            if progress:
+                progress(_lo + (_hi - _lo) * max(0.0, min(1.0, fraction)),
+                         f"第 {_ep.index} 集 {text}")
+
+        log(f"  下载第 {ep.index} 集（{pos}/{total}）…")
+        try:
+            hls_download_to(spec, target, cfg, log, on_sub, jobs)
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f"第 {ep.index} 集下载失败：{exc}") from exc
+        if not target.exists():
+            raise RuntimeError(f"第 {ep.index} 集下载后没有生成文件")
+        size = target.stat().st_size
+        if size < 1024 * 1024:
+            raise RuntimeError(f"第 {ep.index} 集文件过小（{human_size(size)}），可能下载不完整")
+        log(f"  第 {ep.index} 集完成：{target.name}（{human_size(size)}）")
+        results.append(target)
+        if progress:
+            progress(pos / total, f"第 {ep.index} 集完成")
+    return results
+
+
+def download_catalog(item: dict, targets: list[EpisodeRef], cfg: dict,
+                     log: Callable, progress: Optional[Callable] = None) -> list[Path]:
+    """按片源分派下载：柚子沿用已验证的专用链路，其他源走通用解析+下载。"""
+    source_id = (item.get("source_id") or "youzi").strip()
+    if source_id == "youzi":
+        return download_youzi(item, targets, cfg, log, progress)
+    return download_by_spec(item, targets, cfg, log, progress)
+
+
+# --------------------------------------------------------------------------
+# Telegram：检查与下载（通过 tdl，不碰下载器的 GUI 会话）
+# --------------------------------------------------------------------------
+def tdl_exe(cfg: dict) -> Path:
+    raw = str(cfg["settings"].get("tdl_exe") or TDL_EXE)
+    return Path(raw)
+
+
+def run_tdl(args: list[str], cfg: dict, timeout: int = 180) -> subprocess.CompletedProcess:
+    exe = tdl_exe(cfg)
+    if not exe.exists():
+        raise RuntimeError(f"找不到 tdl：{exe}")
+    env = dict(os.environ)
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    cmd = [str(exe), *args, "-n", str(cfg["settings"].get("tdl_namespace") or "default")]
+    return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", timeout=timeout, env=env,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+def tg_episode_of(filename: str) -> int:
+    """从 Telegram 文件名里认集数。
+
+    频道里的片子多是被转发过的名字：「12月23日 (4)(22).mp4」里最后那个括号才是集数；
+    「22.mp4」这种纯数字也认；「12月23日 (4).mp4」只有一个括号，那是批次号，认不出返回 0。
+    """
+    stem = Path(str(filename or "")).stem
+    nums = re.findall(r"[（(]\s*(\d{1,4})\s*[)）]", stem)
+    if len(nums) >= 2:
+        return int(nums[-1])
+    m = re.fullmatch(r"\s*(\d{1,4})\s*", stem)
+    return int(m.group(1)) if m else 0
+
+
+def _tg_norm(s: str) -> str:
+    """剧名归一化：去空白、书名号、井号、标点，用来比对频道正文里的剧名。"""
+    return re.sub(r"[\s《》#、·,，:：|｜()（）\[\]【】\-—_]+", "", str(s or "")).lower()
+
+
+def _tg_same(a: str, b: str) -> bool:
+    """两个剧名是不是同一部。条目名常带频道后缀（`…黄果`），正文只写剧名，所以允许多字前缀互认；
+    频道小编还常写错一个字（`我的同体育老师妈妈`），长度相近、整体高度相似也算同一部。"""
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    if min(len(a), len(b)) >= 4 and (a in b or b in a):
+        return True
+    n = min(len(a), len(b))
+    if n >= 5 and a[:n] == b[:n]:
+        return True
+    if n >= 6 and abs(len(a) - len(b)) <= 1:
+        return difflib.SequenceMatcher(None, a, b).ratio() >= 0.88
+    return False
+
+
+_CN_NUM = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
+           "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+
+
+def _cn_int(s: str) -> int:
+    """把「7」「十二」「二十」这类集数写法转成数字，认不出返回 0。"""
+    s = str(s or "").strip()
+    if not s:
+        return 0
+    if s.isdigit():
+        return int(s)
+    if s in _CN_NUM:
+        return _CN_NUM[s]
+    if "十" in s:
+        a, _, b = s.partition("十")
+        return _CN_NUM.get(a, 0) * 10 + (_CN_NUM.get(b, 0) if b else 0)
+    return 0
+
+
+def _tg_ep_range(text: str) -> tuple[int, int]:
+    """从正文里认这一批是第几集到第几集：`EP3-7`、`第2-6集`、`EP12`、`第十二集` 都认；
+    再带上「全10集」的总数兜底（有的号一次把 10 集全发出来）。认不到返回 (0, 0)。"""
+    t = str(text or "")
+    total = 0
+    m = re.search(r"全\s*(\d+)\s*集", t)
+    if m:
+        total = int(m.group(1))
+    num = r"([0-9一二三四五六七八九十]{1,3})"
+    for pat in (rf"EP\s*{num}\s*[-–—~至到]\s*{num}",
+                rf"第\s*{num}\s*[-–—~至到]\s*{num}\s*集"):
+        m = re.search(pat, t, re.I)
+        if m:
+            a, b = _cn_int(m.group(1)), _cn_int(m.group(2))
+            if a and b:
+                return min(a, b), max(max(a, b), total)
+    for pat in (rf"EP\s*{num}", rf"第\s*{num}\s*集"):
+        m = re.search(pat, t, re.I)
+        if m:
+            n = _cn_int(m.group(1))
+            if n:
+                return n, max(n, total)
+    return 0, 0
+
+
+def tgsearch_exe(cfg: dict) -> Path:
+    raw = str(cfg["settings"].get("tgsearch_exe") or TGSEARCH_EXE)
+    return Path(raw)
+
+
+# 下载器的会话库（bbolt）同一时刻只能被一个进程打开，多开就都超时
+_TGSEARCH_LOCK = threading.Lock()
+# (频道, 关键词) → 频道搜索结果，同一轮里重复问同一个词就不必再起进程
+_TG_SEARCH_MEM: dict[tuple[str, str], dict] = {}
+
+
+def _tg_is_video(media: dict) -> bool:
+    """搜索结果里的一条媒体是不是视频（相册里混着封面图）。"""
+    if not isinstance(media, dict):
+        return False
+    if str(media.get("kind") or "") == "photo":
+        return False
+    ext = str(media.get("ext") or "").strip().lower()
+    if ext:
+        return ("." + ext.lstrip(".")) in VIDEO_EXTS
+    return Path(str(media.get("file") or "")).suffix.lower() in VIDEO_EXTS
+
+
+def _tg_search(chat: str, query: str, cfg: dict, limit: int = 100,
+               timeout: int = 120) -> dict:
+    """调用 Telegram 下载器自带的频道搜索，返回它的结果 JSON。
+
+    走的是 messages.search（服务端筛关键词），一条请求就够，不会像整段导出那样
+    被限速卡住；命中的相册里会连带把封面图和视频一起补回来。
+
+    注意：下载器的会话库是 bbolt（独占文件锁），两个 tgsearch 进程同时开就都报
+    `open bolt: timeout`，所以这里必须串行——真正的并发要靠 tgsearch 自己批量处理。
+    """
+    key = (str(chat), str(query))
+    hit = _TG_SEARCH_MEM.get(key)
+    if hit is not None:
+        return hit
+    with _TGSEARCH_LOCK:
+        page = _tg_search_once(chat, query, cfg, limit, timeout)
+    _TG_SEARCH_MEM[key] = page
+    return page
+
+
+def tg_prefetch_searches(pairs: list[tuple[str, str]], cfg: dict,
+                         log: Optional[Callable] = None, jobs: int = 3) -> int:
+    """把多条 (频道, 关键词) 搜索塞进同一个 tgsearch 进程并发跑，结果存内存备用。
+
+    会话库只能被一个进程打开，所以并发必须发生在进程内（`-batch` + `-jobs`）。
+    实测 5 条：逐条起 5 个进程 19.2 秒，一个进程 3 路 7.2 秒。
+    失败不抛异常：逐条处理时会自己再搜一次。
+    """
+    todo = [(str(c), str(q)) for c, q in pairs if c and q]
+    todo = [p for p in todo if p not in _TG_SEARCH_MEM]
+    if len(todo) < 2:
+        return 0
+    exe = tgsearch_exe(cfg)
+    if not exe.exists():
+        return 0
+    TMP_DIR.mkdir(parents=True, exist_ok=True)
+    req = TMP_DIR / "tg_batch_req.json"
+    out = TMP_DIR / "tg_batch_out.json"
+    with contextlib.suppress(OSError):
+        out.unlink()
+    req.write_text(json.dumps([{"chat": c, "q": q, "limit": 100} for c, q in todo],
+                              ensure_ascii=False), encoding="utf-8")
+    timeout = int(cfg["settings"].get("telegram_search_timeout") or 120)
+    env = dict(os.environ)
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    cmd = [str(exe), "-batch", str(req), "-jobs", str(max(1, min(int(jobs), 5))),
+           "-limit", "100", "-timeout", str(timeout), "-out", str(out)]
+    with _TGSEARCH_LOCK:
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace", timeout=timeout * 2 + 60, env=env,
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except subprocess.TimeoutExpired:
+            if log:
+                log("  批量频道搜索超时了，改回逐条搜")
+            return 0
+    if not out.exists():
+        if log:
+            detail = (proc.stderr or proc.stdout or "").strip()[-200:]
+            log(f"  批量频道搜索没给出结果（{detail or '无输出'}），改回逐条搜")
+        return 0
+    rows = read_json(out, [])
+    got = 0
+    for row in rows if isinstance(rows, list) else []:
+        if isinstance(row, dict) and row.get("ok") and isinstance(row.get("page"), dict):
+            key = (str(row.get("chat") or ""), str(row.get("query") or ""))
+            _TG_SEARCH_MEM[key] = row["page"]
+            got += 1
+    return got
+
+
+def _tg_search_once(chat: str, query: str, cfg: dict, limit: int,
+                    timeout: int) -> dict:
+    exe = tgsearch_exe(cfg)
+    if not exe.exists():
+        raise RuntimeError(f"找不到频道搜索工具：{exe}")
+    TMP_DIR.mkdir(parents=True, exist_ok=True)
+    tag = hashlib.md5(f"{chat}|{query}".encode("utf-8")).hexdigest()[:10]
+    out = TMP_DIR / f"tg_s_{tag}.json"
+    with contextlib.suppress(OSError):
+        out.unlink()
+    env = dict(os.environ)
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    cmd = [str(exe), "-chat", chat, "-q", query, "-limit", str(limit),
+           "-timeout", str(timeout), "-out", str(out)]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=timeout + 30, env=env,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"频道搜索超过 {timeout} 秒没返回：多半被 Telegram 限速了，过一会儿再试")
+    if proc.returncode != 0 or not out.exists():
+        detail = (proc.stderr or proc.stdout or "").strip()[-300:]
+        up = detail.upper()
+        if "FLOOD" in up:
+            raise RuntimeError(f"Telegram 限流了（{detail[:80]}），过一会儿再检查")
+        if "登录" in detail or "AUTH" in up or "SESSION" in up or "NOT LOGGED" in up:
+            raise RuntimeError(f"Telegram 下载器还没登录：{detail[:120]}")
+        raise RuntimeError(f"频道搜索失败：{detail or '没有输出'}")
+    data = read_json(out, {})
+    if not isinstance(data, dict):
+        raise RuntimeError("频道搜索返回的 JSON 格式不认识")
+    return data
+
+
+def _tg_queries(name: str) -> list[str]:
+    """条目名 → 搜索关键词候选。
+
+    频道正文里写的是剧名本身，而条目名常带频道后缀（`…黄果`），小编还常写错一个字，
+    所以先搜全名，没结果再逐字去掉尾巴（先去 3 字、再去 2 字、再去 1 字），
+    最后退到前 8 个字。顺手试探几次比死等一次强。最多试 4 个。
+    """
+    n = re.sub(r"[《》#＃]", "", str(name or ""))
+    n = re.sub(r"\s+", " ", n).strip()
+    if not n:
+        return []
+    cands = [n]
+    for cut in (3, 2, 1):
+        if len(n) - cut >= 4:
+            cands.append(n[: len(n) - cut])
+    if len(n) > 8:
+        cands.append(n[:8])
+    seen: set[str] = set()
+    out: list[str] = []
+    for c in cands:
+        c = c.strip()
+        if c and c not in seen:
+            seen.add(c)
+            out.append(c)
+    return out[:4]
+
+
+def _tg_put_ep(mine: dict[int, dict], ep: int, vid: dict, exact: bool = False) -> None:
+    """同一集可能被重发过、也可能搜到名字相近的别的剧：
+
+    正文剧名完全一致的优先，其次同名同集留消息 ID 大的（更晚发布）。
+    """
+    ep = int(ep)
+    if ep <= 0:
+        return
+    cur = mine.get(ep)
+    if cur is not None:
+        if cur.get("exact") and not exact:
+            return
+        if int(vid["id"]) <= int(cur["id"]):
+            return
+    mine[ep] = {"id": int(vid["id"]), "file": str(vid.get("file") or ""),
+                "ep": ep, "exact": bool(exact),
+                "dur": int(vid.get("duration") or 0),
+                "size": int(vid.get("size") or 0)}
+
+
+def _tg_group_hits(hits: list[dict], name: str) -> dict[str, dict]:
+    """把搜索结果按「正文里的剧名」分组，每组 = 频道里的一条片源线。
+
+    一个关键词经常能同时命中部剧（`妈妈` → 七八部），或者同一部剧的正式版和
+    「…黄果版」。合并成一条就只剩一个候选、用户没法挑，所以这里先分组，
+    每组各成一候选：{归一名: {"title": 展示名, "eps": {集: rec}, "hits": 命中条数}}。
+    """
+    want = _tg_norm(name)
+    groups: dict[str, dict] = {}
+    for hit in hits or []:
+        if not isinstance(hit, dict):
+            continue
+        text = str(hit.get("text") or "")
+        album = [m for m in (hit.get("album") or []) if _tg_is_video(m)]
+        if not album and _tg_is_video(hit):
+            album = [hit]
+        if not album:
+            continue
+
+        tm = re.search(r"《\s*([^》]{1,80}?)\s*》", text)
+        cands = [p.strip() for p in re.split(r"[/|｜、,，]", tm.group(1))] if tm else []
+        cand = next((c for c in cands if _tg_same(_tg_norm(c), want)), cands[0] if cands else "")
+        ok = any(_tg_same(_tg_norm(c), want) for c in cands)
+        if not ok and want:
+            # 书名号里写法不同，或者干脆不写书名号：正文里出现完整剧名也算
+            ok = len(want) >= 4 and want in _tg_norm(text)
+        if not ok:
+            continue
+        exact = bool(want) and ((bool(cand) and _tg_norm(cand) == want)
+                                or (not cand and want in _tg_norm(text)))
+        title = cand or (name if _tg_norm(name) and _tg_norm(name) in _tg_norm(text) else "")
+        if not title:
+            continue
+        key = _tg_norm(title) or title
+        group = groups.setdefault(key, {"title": title, "eps": {}, "hits": 0})
+        if cand and _tg_title_score(cand, name) > _tg_title_score(group["title"], name):
+            group["title"] = cand
+        group["hits"] += 1
+
+        start, end = _tg_ep_range(text)
+        if start:
+            album.sort(key=lambda m: int(m.get("id") or 0))
+            for i, m in enumerate(album):
+                ep = start + i
+                if end and ep > end:
+                    break
+                _tg_put_ep(group["eps"], ep, m, exact)
+            continue
+        # 正文没写集数：退回每个视频自己的文件名
+        for m in album:
+            stem = Path(str(m.get("file") or "")).stem
+            ep = _tg_ep_range(stem)[0] or tg_episode_of(stem)
+            if ep:
+                _tg_put_ep(group["eps"], ep, m, exact)
+    return groups
+
+
+def _tg_parse_hits(hits: list[dict], name: str) -> tuple[dict[int, dict], str]:
+    """把搜索结果解析成 {集数: {id, file, ep}}。
+
+    正文认剧名 + 集数区间（`EP1-3集`、`第39集`、`全10集`），同相册的视频按消息 ID
+    升序对到「起始集 + i」；正文没写集数时退回读视频文件名里的集数。
+    同一集被重发过就留消息 ID 大的那条（更晚发布）；不同剧名的命中会各成一组，
+    这里为了「检查」把各组拼成一条完整集数表。
+    """
+    mine: dict[int, dict] = {}
+    title_hit = ""
+    for group in _tg_group_hits(hits, name).values():
+        if group["eps"] and not title_hit:
+            title_hit = group["title"]
+        _tg_merge_eps(mine, group["eps"])
+    return mine, title_hit
+
+
+def _tg_merge_eps(dst: dict[int, dict], src: dict[int, dict]) -> None:
+    """把 src 里的集并进 dst：正文剧名完全一致的优先，其余留消息 ID 大的（更晚发布）。"""
+    for ep, rec in src.items():
+        cur = dst.get(ep)
+        if cur is None:
+            dst[ep] = dict(rec)
+            continue
+        if cur.get("exact") and not rec.get("exact"):
+            continue
+        if int(rec["id"]) > int(cur["id"]):
+            dst[ep] = dict(rec)
+
+
+def _tg_chain_ok(mine: dict[int, dict]) -> bool:
+    """第 1 集到最新一集之间有没有缺口。有缺口就不能算是「找全了」。"""
+    if not mine:
+        return False
+    return all(ep in mine for ep in range(1, max(mine) + 1))
+
+
+def _tg_drop_clips(mine: dict[int, dict], log: Callable) -> list[int]:
+    """剔掉「片段」。
+
+    有的频道某一集只发了 2 分钟的切片（文件名写着 `(00h00m00s-00h02m00s)`），
+    直接拼进几百集/几 GB 的成片会把整部剧搞坏。明显短于同剧其它集的先剔掉，
+    并把集号还回去——调用方要在结果里说清楚，不能让用户以为已经追齐了。
+    """
+    durs = [int(r.get("dur") or 0) for r in mine.values() if int(r.get("dur") or 0)]
+    if len(durs) < 3:
+        return []
+    durs.sort()
+    med = durs[len(durs) // 2]
+    if med < 240:              # 整部剧本来就短，按片段算会误杀
+        return []
+    floor = max(120, int(med * 0.4))
+    dropped = [ep for ep in sorted(mine) if 0 < int(mine[ep].get("dur") or 0) < floor]
+    for ep in dropped:
+        log(f"    第 {ep} 集只有 {int(mine[ep]['dur'])} 秒（这部剧其它集一般 {med} 秒），当片段跳过")
+        mine.pop(ep, None)
+    return dropped
+
+
+def _tg_title_score(cand: str, want: str) -> float:
+    """正文里的剧名跟条目名有多像（0~1）。用来在多条线里挑「就是这一部」的那条。"""
+    a, b = _tg_norm(cand), _tg_norm(want)
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+    return difflib.SequenceMatcher(None, a, b).ratio()
+
+
+def _check_telegram_search(item: dict, cfg: dict, log: Callable, chat: str,
+                           title: str) -> Optional[CheckResult]:
+    """用频道搜索找这部剧。返回 None 表示搜索用不了，让调用方退回整段导出。"""
+    limit = int(cfg["settings"].get("telegram_search_limit") or 100)
+    limit = max(10, min(100, limit))
+    seconds = int(cfg["settings"].get("telegram_search_timeout") or 60)
+    queries = _tg_queries(title)
+    if not queries:
+        return CheckResult(latest=0, note="条目上没写剧名，不知道要在频道里搜什么",
+                           new_messages=[], title=item.get("name") or "")
+    have = int(item.get("have_upto") or 0)
+
+    # 按正文里的剧名分组：频道里有「…黄果版」这种名字相近的别的片子，
+    # 混在一起会串剧；同一部剧的多次搜索则互补缺口（服务端每次返回的命中集合不完全一样）。
+    groups: dict[str, dict[int, dict]] = {}
+    last_err = ""
+    total_hits = 0
+    for i, q in enumerate(queries, 1):
+        if i == 1:
+            log(f"  频道里搜「{q}」…")
+        elif i == 2:
+            log(f"  全名一条没搜到，换「{q}」再搜（小编可能写了错字）…")
+        else:
+            log(f"  还是没有，换「{q}」再搜…")
+        try:
+            page = _tg_search(chat, q, cfg, limit, seconds)
+        except Exception as exc:      # noqa: BLE001 - 只影响这一条
+            last_err = str(exc)
+            log(f"    {last_err}")
+            if i == 1 and not total_hits:
+                return CheckResult(error=last_err)
+            break
+        cid = page.get("chatId")
+        if isinstance(cid, int) and cid:
+            # tdl 的下载子命令要频道的数字 ID（写 t.me 名字会 panic），顺手记下来
+            item["tg_chat_id"] = int(cid)
+        page_hits = page.get("hits") or []
+        total_hits += len(page_hits)
+        if not page_hits:
+            continue
+        found, hit_title = _tg_parse_hits(page_hits, title)
+        if not found:
+            continue
+        _tg_merge_eps(groups.setdefault(hit_title or title, {}), found)
+        # 有像样的结果就收工。换关键词只为兜「小编写错字、全名一条都搜不到」，
+        # 不是拿去找「更全的版本」——同一个频道里常常同时有完整版和切片推广版，
+        # 谁集数多就抢谁，会把切片线当成这部剧的续集。
+        if max(_tg_title_score(k, title) for k, v in groups.items() if v) >= 0.6:
+            break
+
+    # 多条线并存时只认剧名最像的那一条（相似度并列才比集数），绝不跨线合并
+    mine: dict[int, dict] = {}
+    title_hit = ""
+    best_score = -1.0
+    for key, eps in groups.items():
+        if not eps:
+            continue
+        score = _tg_title_score(key, title)
+        if score > best_score + 1e-9 or (
+                abs(score - best_score) <= 1e-9 and max(eps) > (max(mine) if mine else 0)):
+            mine, title_hit, best_score = eps, key, score
+
+    if mine:
+        raw_max = max(mine)
+        dropped = _tg_drop_clips(mine, log)
+        max_ep = max([raw_max, *mine]) if mine else raw_max
+        fresh = [dict(mine[ep]) for ep in sorted(e for e in mine if e > have)]
+        note = f"频道里「{title_hit or title}」到第 {max_ep} 集，本地第 {have} 集"
+        if fresh:
+            note += f"，待补 {len(fresh)} 集"
+        elif max_ep > have:
+            note += f"，但第 {have + 1} 集之后都下不了"
+        else:
+            note += "，已是最新"
+        if dropped:
+            note += (f"（第 {'、'.join(str(e) for e in dropped)} 集频道里只有几分钟的片段，"
+                     f"先按片段跳过，要完整得另找源）")
+        res = CheckResult(latest=max_ep, note=note, new_messages=fresh,
+                          title=item.get("name") or "")
+        res.latest_msg = max(int(mine[e]["id"]) for e in mine)
+        return res
+
+    if not total_hits:
+        note = f"频道里搜「{queries[0]}」没搜到"
+        if len(queries) > 1:
+            note += f"（换 {len(queries)} 个关键词都没有）"
+        if last_err:
+            note += f"：{last_err}"
+        res = CheckResult(latest=0, note=note, new_messages=[], title=item.get("name") or "")
+        res.latest_msg = int(item.get("last_message_id") or 0)
+        return res
+
+    note = (f"频道里搜到 {total_hits} 条含关键词的消息，但认不出「{title}」的集数"
+            f"（可能是别的剧，或者正文没写第几集）")
+    res = CheckResult(latest=0, note=note, new_messages=[], title=item.get("name") or "")
+    res.latest_msg = int(item.get("last_message_id") or 0)
+    return res
+
+
+def check_telegram(item: dict, cfg: dict, log: Callable,
+                   progress: Optional[Callable] = None) -> CheckResult:
+    """先搜再定位：用下载器自带的频道搜索按剧名让服务端筛，
+    搜不到（或工具不在）才退回「整段导出最近若干条 + 本地筛」。"""
+    chat = str(item.get("telegram_chat") or "").strip()
+    if not chat:
+        return CheckResult(error="还没填 Telegram 频道")
+    title = str(item.get("name") or "").strip()
+    if tgsearch_exe(cfg).exists():
+        res = _check_telegram_search(item, cfg, log, chat, title)
+        if res is not None:
+            return res
+    else:
+        log("  没找到频道搜索工具，退回整段导出（慢，且可能被限速）")
+    return _check_telegram_scan(item, cfg, log, chat, title, progress)
+
+
+# 本轮运行里已经搜过的 Telegram 条目：频道检查会先在后台并行搜完，
+# 逐条处理时直接取结果，不重复搜（一次搜索 2–16 秒，重复搜就是白等）。
+_TG_CHECK_MEM: dict[str, CheckResult] = {}
+
+
+def _tg_check_cached(item: dict, cfg: dict, log: Optional[Callable] = None,
+                     progress: Optional[Callable] = None) -> CheckResult:
+    hit = _TG_CHECK_MEM.get(item["id"])
+    if hit is not None:
+        return hit
+    res = check_telegram(item, cfg, log or (lambda _m: None), progress)
+    _TG_CHECK_MEM[item["id"]] = res
+    return res
+
+
+def _check_telegram_scan(item: dict, cfg: dict, log: Callable, chat: str,
+                         title: str,
+                         progress: Optional[Callable] = None) -> CheckResult:
+    if not chat:
+        return CheckResult(error="还没填 Telegram 频道")
+    limit = int(cfg["settings"].get("telegram_limit") or 1000)
+    if limit > 1200:
+        # 实测：翻 3000 条会被 Telegram 限速，tdl 闷头等、界面看着就是卡死。1200 条够判最新集。
+        limit = 1200
+    TMP_DIR.mkdir(parents=True, exist_ok=True)
+    out = TMP_DIR / f"tg_{item['id']}.json"
+    with contextlib.suppress(OSError):
+        out.unlink()
+    title = str(item.get("name") or "").strip()
+    base = ["chat", "export", "-c", chat, "-T", "last", "-i", str(limit),
+            "--raw", "--all", "--with-content", "-o", str(out)]
+
+    def _export(args: list[str], seconds: int, what: str) -> Optional[str]:
+        """跑一次导出，返回 None 表示成功，否则返回给人看的原因。
+        翻页太多会被 Telegram 限速（FLOOD_WAIT），tdl 会闷头等、进度条一直转，
+        看起来就像卡死，所以这里必须自己掐表，超时就把这条跳过、别拖住整轮。"""
+        try:
+            proc = run_tdl(args, cfg, timeout=seconds)
+        except subprocess.TimeoutExpired:
+            return f"{what}超过 {seconds} 秒没返回：多半被 Telegram 限速了，过一会儿再试"
+        except Exception as exc:      # noqa: BLE001 - 任何异常都只影响这一条
+            return f"{what}失败：{exc}"
+        if proc.returncode != 0 or not out.exists():
+            detail = (proc.stderr or proc.stdout or "").strip()[-300:]
+            if "FLOOD_WAIT" in detail.upper():
+                return f"Telegram 限流了（{detail[:80]}），过一会儿再检查"
+            return f"{what}失败：{detail or '没有输出'}"
+        return None
+
+    log(f"  读频道最近 {limit} 条消息，找「{title}」…")
+    err = _export(base, 150, "读取频道")
+    if err:
+        return CheckResult(error=err)
+    data = read_json(out, {})
+    messages = data.get("messages") if isinstance(data, dict) else None
+    if not isinstance(messages, list):
+        return CheckResult(error="频道消息 JSON 格式不认识")
+    # tdl 的下载子命令要求 JSON 顶层 id 是这个频道的数字 ID（写成 t.me 名字会 panic），
+    # 顺手从这次的导出里记下来，下载时直接用。
+    raw_id = data.get("id")
+    if isinstance(raw_id, int):
+        item["tg_chat_id"] = raw_id
+    elif isinstance(raw_id, str) and raw_id.strip().isdigit():
+        item["tg_chat_id"] = int(raw_id.strip())
+    # 综合搬运号：一条发布 = 一个相册（封面图 + 若干视频），正文写「《剧名》EP3-7」「第2-6集」这类集数。
+    # 文件名基本没用（`12月19日 (4)(7).mp4`、`纯纯修复_01.mp4` 都不是剧名和集数）。
+    # 所以：正文认剧名和集数区间，相册（raw.GroupedID 相同）里的视频按顺序对到集数上。
+    videos: list[dict] = []
+    videos_by_group: dict[int, list[dict]] = {}
+    for msg in messages:
+        try:
+            mid = int(msg.get("id"))
+        except (TypeError, ValueError):
+            continue
+        filename = str(msg.get("file") or "")
+        if Path(filename).suffix.lower() not in VIDEO_EXTS:
+            continue
+        rec = {"id": mid, "file": filename}
+        videos.append(rec)
+        gid = int(((msg.get("raw") or {}).get("GroupedID")) or 0)
+        videos_by_group.setdefault(gid, []).append(rec)
+    for grp in videos_by_group.values():
+        grp.sort(key=lambda x: x["id"])
+    videos.sort(key=lambda m: m["id"])
+
+    have = int(item.get("have_upto") or 0)
+    last_seen = int(item.get("last_message_id") or 0)
+    latest_msg = videos[-1]["id"] if videos else last_seen
+
+    _norm = _tg_norm
+
+    want = _norm(item.get("name") or "")
+    mine: dict[int, dict] = {}         # 集数 -> {"id","file","ep"}
+    title_hit = ""
+    if want:
+        for msg in messages:
+            text = str(msg.get("text") or "")
+            if not text:
+                continue
+            tm = re.search(r"《\s*([^》]{1,80}?)\s*》", text)
+            # 有的号把两种写法写在一起：「《金麟岂是池中物/金鳞岂是池中物》」
+            cands = [p.strip() for p in re.split(r"[/|｜、,，]", tm.group(1))] if tm else []
+            cand = next((c for c in cands if _tg_same(_norm(c), want)), cands[0] if cands else "")
+            ok = any(_tg_same(_norm(c), want) for c in cands)
+            if not ok:
+                # 有的书名号里带空格、有的干脆不写书名号：正文里出现完整剧名也算
+                ok = len(want) >= 4 and want in _norm(text)
+            if not ok:
+                continue
+            start, end = _tg_ep_range(text)
+            if not start:
+                continue
+            self_file = str(msg.get("file") or "")
+            if Path(self_file).suffix.lower() in VIDEO_EXTS:
+                grp = [{"id": int(msg["id"]), "file": self_file}]
+            else:
+                gid = int(((msg.get("raw") or {}).get("GroupedID")) or 0)
+                grp = videos_by_group.get(gid) or []
+            if not grp:
+                continue
+            title_hit = cand or title_hit
+            for i, v in enumerate(grp):
+                ep = start + i
+                if end and ep > end:
+                    break
+                cur = mine.get(ep)
+                if cur is None or int(v["id"]) > int(cur["id"]):
+                    mine[ep] = {"id": int(v["id"]), "file": str(v["file"]), "ep": ep}
+
+    if mine:
+        max_ep = max(mine)
+        fresh: list[dict] = [dict(mine[ep]) for ep in sorted(e for e in mine if e > have)]
+        note = f"频道里「{title_hit or item.get('name')}」到第 {max_ep} 集，本地第 {have} 集"
+        if max_ep > have:
+            note += f"，待补 {max_ep - have} 集"
+        else:
+            note += "，已是最新"
+        res = CheckResult(latest=max_ep, note=note, new_messages=fresh,
+                          title=item["name"])
+        res.latest_msg = max([latest_msg, *(v["id"] for v in mine.values())])
+        return res
+
+    # 认不出这部剧的集数：绝不能把整频道的视频当成它的新集（会一口气下几百个别人的片子）
+    note = f"频道最近 {len(videos)} 个视频，没找到「{item.get('name')}」的集数标记"
+    if not any(str(m.get("text") or "").strip() for m in messages):
+        note += "（这条频道的消息没有正文，认不出集数）"
+    res = CheckResult(latest=0, note=note, new_messages=[], title=item["name"])
+    res.latest_msg = latest_msg
+    return res
+
+
+def _tg_locate(item: dict, cfg: dict, entry: dict, log: Callable) -> Optional[dict]:
+    """搜索只会命中「带正文的那条」（基本都是封面图）。频道把封面图和视频放在同一个相册里，
+    raw.GroupedID 相同 → 按相册精确配对，不靠位置猜，避免又下成隔壁别的剧。"""
+    mid = int(entry.get("id") or 0)
+    ep = int(entry.get("ep") or 0)
+    if not mid:
+        return None
+    span = int(cfg["settings"].get("telegram_near_span") or 8)
+    lo, hi = max(1, mid - span), mid + span
+    TMP_DIR.mkdir(parents=True, exist_ok=True)
+    out = TMP_DIR / f"tg_nb_{item['id']}_{mid}.json"
+    with contextlib.suppress(OSError):
+        out.unlink()
+    try:
+        proc = run_tdl(["chat", "export", "-c", item.get("telegram_chat"), "-T", "id",
+                        "-i", f"{lo},{hi}", "--raw", "--all", "--with-content",
+                        "-o", str(out)], cfg, timeout=60)
+    except subprocess.TimeoutExpired:
+        log(f"    第 {ep} 集：取附近消息超时")
+        return None
+    if proc.returncode != 0 or not out.exists():
+        log(f"    第 {ep} 集：没取到附近消息")
+        return None
+    data = read_json(out, {})
+    msgs = data.get("messages") if isinstance(data, dict) else None
+    if not isinstance(msgs, list):
+        return None
+    msgs = sorted(msgs, key=lambda m: int(m.get("id") or 0))
+    src = {int(m.get("id") or 0): m for m in msgs}.get(mid)
+    if src is None:
+        return None
+    f0 = str(src.get("file") or "")
+    if Path(f0).suffix.lower() in VIDEO_EXTS:   # 有些剧正文直接挂在视频上
+        return {"id": mid, "file": f0, "ep": ep}
+    gid = int(((src.get("raw") or {}).get("GroupedID")) or 0)
+    if not gid:
+        log(f"    第 {ep} 集：这条没挂视频，也不在相册里")
+        return None
+    for m in msgs:
+        if int(((m.get("raw") or {}).get("GroupedID")) or 0) != gid:
+            continue
+        f = str(m.get("file") or "")
+        if Path(f).suffix.lower() in VIDEO_EXTS:
+            log(f"    第 {ep} 集 → 相册里的 {f}")
+            return {"id": int(m.get("id")), "file": f, "ep": ep}
+    log(f"    第 {ep} 集的相册里只有图、没有视频")
+    return None
+
+
+def _tg_duration(path: Path, cfg: dict) -> float:
+    """读视频时长（秒）。读不出来返回 0——校验「下到的是不是切片/半截」用。"""
+    try:
+        _, ffprobe = ffmpeg_paths(cfg)
+        proc = subprocess.run(
+            [ffprobe, "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=nw=1:nk=1", str(path)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        text = (proc.stdout or "").strip()
+        return float(text.splitlines()[0]) if text else 0.0
+    except Exception:       # noqa: BLE001 - 探测失败不该挡住下载
+        return 0.0
+
+
+def _tg_dur_ok(want: float, got: float, tol: float = 0.10) -> bool:
+    """下载到的时长跟频道里那条的时长对不对得上（容差 10%）。
+    对不上说明下错了东西：频道里同一集常同时有完整正片和几分钟的切片推广。"""
+    if not want or not got:
+        return True
+    return want * (1 - tol) <= got <= want * (1 + tol)
+
+
+def download_telegram(item: dict, targets: list[dict], cfg: dict,
+                      log: Callable, progress: Optional[Callable] = None) -> list[Path]:
+    if not targets:
+        return []
+    settings = cfg["settings"]
+    material_dir = Path(item.get("material_dir") or settings["material_dir"])
+    material_dir.mkdir(parents=True, exist_ok=True)
+    TMP_DIR.mkdir(parents=True, exist_ok=True)
+    subset = TMP_DIR / f"tg_new_{item['id']}.json"
+    payload: dict = {"messages": [{"id": int(m["id"]),
+                                   "type": m.get("type") or "message",
+                                   "file": m.get("file") or ""} for m in targets]}
+    chat_id = item.get("tg_chat_id")
+    if isinstance(chat_id, int) and chat_id:
+        payload["id"] = chat_id
+    else:
+        raise RuntimeError("没有拿到频道的数字 ID，先跑一次「只检查」再来")
+    write_json(subset, payload)
+    name = safe_name(item["name"])
+    template = f"{name}-{{{{ .MessageID }}}}_{{{{ filenamify .FileName }}}}"
+    log(f"  下载 {len(targets)} 个新视频…")
+    if progress:
+        progress(0.05, "正在下载新视频")
+    dl_args = ["download", "-f", str(subset), "-d", str(material_dir),
+               "--template", template, "--skip-same", "-i", "mp4,mkv,mov,m4v,ts,webm"]
+    proc = run_tdl(dl_args, cfg, timeout=3600)
+    if proc.returncode != 0:
+        # 失败就在原地重试一次：多半是 FLOOD_WAIT 或单条超时，重开一句就过去了
+        log("  第一次没下成功，原地再试一次…")
+        proc = run_tdl(dl_args, cfg, timeout=3600)
+    if proc.returncode != 0:
+        # tdl 崩的时候会吐一大段 goroutine 栈，界面只要看得懂的第一行
+        raw = (proc.stderr or proc.stdout or "").strip()
+        line = next((ln.strip() for ln in raw.splitlines() if ln.strip()), "")
+        if line.lower().startswith("panic:"):
+            line = line[6:].strip()
+        raise RuntimeError(f"tdl 下载失败：{line[:180] or '未知错误'}")
+    # tdl 的模板以消息 ID 开头，按 ID 找到刚落盘的成品
+    downloaded: list[Path] = []
+    files = [p for p in material_dir.iterdir() if p.is_file() and p.suffix.lower() in VIDEO_EXTS]
+    by_id: dict[int, Path] = {}
+    for path in files:
+        m = re.match(rf"^{re.escape(name)}-(\d+)_", path.name)
+        if m:
+            by_id[int(m.group(1))] = path
+    expect = {int(m["id"]): int(m.get("dur") or 0) for m in targets}
+    ep_of = {int(m["id"]): int(m.get("ep") or 0) for m in targets}
+    for target in sorted(targets, key=lambda m: m["id"]):
+        mid = int(target["id"])
+        path = by_id.get(mid)
+        if not path or path.stat().st_size <= 1024 * 1024:
+            continue
+        want = expect.get(mid, 0)
+        got = _tg_duration(path, cfg)
+        if not _tg_dur_ok(want, got):
+            # 下到的是切片或半截：宁可这集留空等下次，也不能拼进成片把整部剧搞坏
+            log(f"    第 {ep_of.get(mid) or '?'} 集下到的只有 {got:.0f} 秒，"
+                f"频道里这条是 {want} 秒，判为切片或没下完整，已丢弃")
+            with contextlib.suppress(OSError):
+                path.unlink()
+            continue
+        if want and not got:
+            log(f"    第 {ep_of.get(mid) or '?'} 集读不出时长（文件 {human_size(path.stat().st_size)}），先当正常")
+        downloaded.append(path)
+    log(f"  已下载并核对 {len(downloaded)}/{len(targets)} 个文件")
+    if progress:
+        progress(1.0, "下载完成")
+    return downloaded
+
+
+# --------------------------------------------------------------------------
+# 增量合并（复用 VideoMerger 的 merge_core 全流程）
+# --------------------------------------------------------------------------
+def ffmpeg_paths(cfg: dict) -> tuple[str, str]:
+    settings = cfg["settings"]
+    ffmpeg = str(settings.get("ffmpeg") or "")
+    ffprobe = str(settings.get("ffprobe") or "")
+    if not Path(ffmpeg).exists():
+        core = merge_core()
+        found = core.find_binary("ffmpeg", ffmpeg or None)
+        if not found:
+            raise RuntimeError("找不到 ffmpeg，请先在设置里指定路径")
+        ffmpeg = found
+    if not Path(ffprobe).exists():
+        core = merge_core()
+        found = core.find_binary("ffprobe", ffprobe or None)
+        if not found:
+            candidate = Path(ffmpeg).with_name("ffprobe.exe")
+            if candidate.exists():
+                found = str(candidate)
+        if not found:
+            raise RuntimeError("找不到 ffprobe，请先在设置里指定路径")
+        ffprobe = found
+    return ffmpeg, ffprobe
+
+
+def merge_incremental(old_file: Optional[Path], new_files: list[Path], item: dict,
+                      cfg: dict, log: Callable,
+                      progress: Optional[Callable] = None) -> tuple[Path, int, int]:
+    """把旧成片与新集合并成一个新成片。
+
+    返回 (新成片路径, 起始集, 结束集)。新成片先写临时文件，自检通过后才替换，
+    失败时旧成片与素材都原样保留。
+    """
+    core = merge_core()
+    ffmpeg, ffprobe = ffmpeg_paths(cfg)
+    settings = cfg["settings"]
+    sources = ([old_file] if old_file and old_file.exists() else []) + list(new_files)
+    if len(sources) < 2 and old_file is None:
+        raise RuntimeError("没有可合并的素材")
+    if not sources:
+        raise RuntimeError("没有可合并的素材")
+
+    output_dir = Path(item.get("output_dir") or (old_file.parent if old_file else settings["library_dir"]))
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    log("  读取素材信息…")
+    infos = []
+    for index, path in enumerate(sources):
+        # 旧成片是以前自检过的成品，只做普通探测；新集统计真实帧数，防止半截文件
+        count = index > 0 or old_file is None
+        infos.append(core.probe(str(path), ffprobe, count_packets=count))
+        info = infos[-1]
+        log(f"    {path.name}：{info.width}x{info.height} · {info.video_codec} · "
+            f"{human_duration(info.video_duration or info.duration)} · {human_size(path.stat().st_size)}")
+
+    total_size = sum(p.stat().st_size for p in sources if p.exists())
+    free = shutil.disk_usage(str(output_dir)).free
+    if free < total_size * 1.05:
+        raise RuntimeError(f"目标磁盘空间不足：约需 {human_size(total_size * 1.05)}，可用 {human_size(free)}")
+
+    base_spec = core.select_base_spec(infos, unify_canvas=True, canvas_ratio="auto")
+    size_label = (f"{base_spec.get('width')}x{base_spec.get('height')}"
+                  if base_spec.get("width") else "保持原尺寸")
+    log(f"  统一规格：{base_spec.get('codec')} / {size_label} / {base_spec.get('fps')}fps")
+
+    temps: list[str] = []
+    list_path = core.make_temp_path(".txt")
+    temps.append(list_path)
+    log_path = core.make_temp_path(".log")
+    temps.append(log_path)
+    cancel_event = threading.Event()
+
+    def on_progress(fraction: float, text: str) -> None:
+        if progress:
+            progress(max(0.0, min(1.0, fraction)), text)
+
+    try:
+        paths = [str(p) for p in sources]
+        current_infos = list(infos)
+        if base_spec.get("force_all") or any(core.needs_reencode(i, base_spec)[0] for i in infos):
+            log("  有素材规格不一致，正在逐段统一（合规段保持原始码流）…")
+            paths, current_infos, workdir, _indices, note = core.prepare_selective(
+                paths, current_infos, ffmpeg, ffprobe, base_spec,
+                crf=int(settings.get("crf") or 16),
+                preset=str(settings.get("preset") or "medium"),
+                use_nvenc=bool(settings.get("use_nvenc", True)),
+                on_log=lambda text: log("  " + str(text)),
+                scale_mode="canvas", cancel_event=cancel_event,
+            )
+            if workdir:
+                temps.append(workdir)
+            log("  " + note)
+
+        paths, current_infos, tb_dir, changed = core.normalize_timescales(
+            paths, current_infos, ffmpeg, ffprobe, cancel_event=cancel_event,
+        )
+        if tb_dir:
+            temps.append(tb_dir)
+            log(f"  已无损统一 {changed} 个片段的时间基")
+
+        durations = [i.video_duration or i.duration for i in current_infos]
+        core.write_concat_list(paths, list_path, durations, current_infos)
+        expected = core.expected_output_duration(current_infos)
+        expected_audio = (core.expected_output_duration(current_infos, audio=True)
+                          if all(i.audio_codec for i in current_infos) else 0.0)
+        frames = sum(i.real_frames for i in current_infos)
+
+        stem = core.build_series_name([str(p) for p in sources]) or \
+            f"{safe_name(item['name'])}1-{int(item.get('have_upto') or 0) + len(new_files)}"
+        final_path = output_dir / f"{safe_name(stem)}.mp4"
+        if final_path.exists() and old_file and final_path.samefile(old_file):
+            final_path = output_dir / f"{safe_name(stem)}_new.mp4"
+        building = final_path.with_name(f".{final_path.stem}.building.mp4")
+        with contextlib.suppress(OSError):
+            building.unlink()
+        temps.append(str(building))
+
+        if core.audio_params_match(current_infos):
+            cmd = core.build_copy_cmd(str(building), ffmpeg, list_path)
+            log("  音视频参数一致：全流复制合并（最快路径）")
+        else:
+            cmd = core.build_lossless_cmd(paths, str(building), ffmpeg, list_path, current_infos)
+            log("  音频参数不一致：视频流复制，音频统一重编码")
+        log(f"  开始合并 {len(sources)} 个片段，预计 {human_duration(expected)}…")
+
+        ok, message = core.run_merge(cmd, expected, log_path, on_progress, cancel_event)
+        if not ok:
+            raise RuntimeError(f"合并失败：{message}")
+        core.wait_file_ready(str(building))
+
+        gaps = core.collect_source_gaps(current_infos)
+        good, verify = core.verify_output(
+            str(building), ffprobe, expected, frames,
+            expected_audio_duration=expected_audio, source_gaps=gaps,
+        )
+        if not good:
+            raise RuntimeError(f"成片自检未通过：{verify}")
+        log("  " + verify)
+
+        chapters = core.build_chapter_list(current_infos, [str(p) for p in sources])
+        if len(chapters) >= 2:
+            with contextlib.suppress(Exception):
+                if core.write_mp4_chapters(str(building), chapters):
+                    log(f"  已写入 {len(chapters)} 个章节")
+
+        if final_path.exists():
+            # 同名旧文件：新片已经过自检，直接替换掉，不再往回收站丢
+            with contextlib.suppress(OSError):
+                final_path.unlink()
+        os.replace(building, final_path)
+
+        core_parts = core.build_series_parts([str(p) for p in sources])
+        start = item.get("have_upto") or 0
+        end = start
+        for path in new_files:
+            info = core.parse_episode_number(path.stem)
+            if info.number is not None:
+                end = max(end, int(info.number))
+        if core_parts[1]:
+            m = re.match(r"(\d+)\s*-\s*(\d+)", core_parts[1])
+            if m:
+                start, end = int(m.group(1)), int(m.group(2))
+        return final_path, int(start), int(end)
+    finally:
+        for temp in temps:
+            with contextlib.suppress(Exception):
+                if os.path.isdir(temp):
+                    shutil.rmtree(temp, ignore_errors=True)
+                elif os.path.exists(temp):
+                    os.remove(temp)
+
+
+# --------------------------------------------------------------------------
+# 单条目执行
+# --------------------------------------------------------------------------
+def item_output_dir(item: dict, cfg: dict) -> Path:
+    if item.get("output_dir"):
+        return Path(item["output_dir"])
+    if item.get("merged_file"):
+        return Path(item["merged_file"]).parent
+    return Path(cfg["settings"]["library_dir"])
+
+
+def cleanup_downloaded(paths: Iterable[Path], item: dict, cfg: dict, log: Callable) -> None:
+    if not cfg["settings"].get("delete_sources", True):
+        log("  已按设置保留本次下载的素材")
+        return
+    for path in paths:
+        if not path.exists():
+            continue
+        # 只删本次明确合并进去的文件，绝不按通配符清理目录
+        _drop_old_files([path], cfg, log, "素材")
+
+
+# --------------------------------------------------------------------------
+# 垃圾回收：追更自己产生的东西不进回收站，临时件每轮自动清
+# --------------------------------------------------------------------------
+def delete_forever(paths: Iterable[Path], log: Optional[Callable] = None) -> tuple[int, int]:
+    """直接永久删除（不进回收站）。返回 (删掉几个, 有几个没删掉)。
+
+    只认调用方给的具体路径，绝不按通配符扫目录。删不掉的（被播放器占着、没权限）
+    退回回收站，免得文件既没删又白占地方。
+    """
+    done = failed = 0
+    leftovers: list[str] = []
+    for raw in paths:
+        path = Path(raw)
+        if not path.exists():
+            continue
+        try:
+            if path.is_dir():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+            done += 1
+        except OSError:
+            failed += 1
+            leftovers.append(str(path))
+    if leftovers:
+        with contextlib.suppress(Exception):
+            merge_core().delete_files_to_recycle_bin(leftovers)
+        if log:
+            log(f"  {len(leftovers)} 个文件删不掉（可能正被占用），已退回回收站")
+    return done, failed
+
+
+def _trash_mode(cfg: dict) -> str:
+    return str(cfg["settings"].get("trash_mode") or "delete").strip().lower()
+
+
+def _drop_old_files(paths: Iterable[Path], cfg: dict, log: Callable, what: str) -> None:
+    """按设置处理追更自己产生的旧文件：默认直接删，只有配成 recycle 才进回收站。"""
+    todo = [Path(p) for p in paths if Path(p).exists()]
+    if not todo:
+        return
+    names = "、".join(p.name for p in todo[:2]) + (f" 等 {len(todo)} 个" if len(todo) > 1 else "")
+    if _trash_mode(cfg) == "recycle":
+        with contextlib.suppress(Exception):
+            merge_core().delete_files_to_recycle_bin([str(p) for p in todo])
+        log(f"  旧{what}已移入回收站：{names}")
+        return
+    done, _failed = delete_forever(todo, log)
+    if done:
+        log(f"  旧{what}已删除：{names}（不进回收站）")
+
+
+def _old_movie_really_superseded(old_file: Path, final_path: Path) -> tuple[bool, str]:
+    """旧成片能不能删：新成片必须真的在，且不比旧的短一截。
+
+    合并成功、自检过了才走到这里，但仍然守一道：宁可把旧片留着让人自己删，
+    也不能在新片有问题时把唯一的一份删掉。
+    """
+    try:
+        if not final_path.exists():
+            return False, "新成片不在"
+        if final_path.resolve() == old_file.resolve():
+            return False, "新旧同一个文件"
+        new_size = final_path.stat().st_size
+        old_size = old_file.stat().st_size
+    except OSError as exc:
+        return False, f"读不到大小（{exc.__class__.__name__}）"
+    if new_size <= 0:
+        return False, "新成片 0 字节"
+    if old_size and new_size < old_size * 0.9:
+        return False, f"新成片 {human_size(new_size)} 比旧片 {human_size(old_size)} 还小"
+    return True, ""
+
+
+def _dir_size(path: Path) -> int:
+    total = 0
+    with contextlib.suppress(OSError):
+        for sub in path.rglob("*"):
+            with contextlib.suppress(OSError):
+                if sub.is_file():
+                    total += sub.stat().st_size
+    return total
+
+
+# .work 里这些是开发脚本、截图和配置备份，垃圾回收不碰
+_GC_KEEP_SUFFIX = {".py", ".png", ".bat", ".ps1", ".ico"}
+_GC_KEEP_PREFIX = ("watchlist",)
+# 这些开头的目录是下载/合并留下的缓存
+_GC_DIR_PREFIX = ("hls_", "vmerge_", "tmp")
+
+
+def gc_work_dir(cfg: dict, log: Optional[Callable] = None,
+                max_age_hours: Optional[float] = None) -> dict:
+    """清 .work 里上一轮留下的中间件（频道搜索 JSON、临时日志、HLS 缓存目录）。
+
+    反着做：只保留开发脚本/截图/配置备份，其余超过 `max_age_hours` 小时的一律删。
+    传 0 就是「本轮产物也一并删掉」——开跑前和收尾都这么做，跑完不留历史文件。
+    只在这个目录里动手，成片库和回收站都不碰。
+    """
+    keep_hours = (float(cfg["settings"].get("gc_keep_hours") or 2)
+                  if max_age_hours is None else float(max_age_hours))
+    deadline = time.time() - keep_hours * 3600
+    removed = freed = 0
+    try:
+        entries = list(TMP_DIR.glob("*"))
+    except OSError:
+        return {"removed": 0, "freed": 0}
+    for entry in entries:
+        try:
+            stamp = entry.stat().st_mtime
+        except OSError:
+            continue
+        if stamp > deadline:
+            continue
+        name = entry.name
+        if entry.is_dir():
+            if name.startswith(_GC_DIR_PREFIX):
+                size = _dir_size(entry)
+                if shutil.rmtree(entry, ignore_errors=True) is None and not entry.exists():
+                    removed += 1
+                    freed += size
+            continue
+        if entry.suffix.lower() in _GC_KEEP_SUFFIX or name.startswith(_GC_KEEP_PREFIX):
+            continue
+        size = 0
+        with contextlib.suppress(OSError):
+            size = entry.stat().st_size
+        if delete_file_quiet(entry):
+            removed += 1
+            freed += size
+    if log and removed:
+        log(f"  中间件已清 {removed} 个（{human_size(freed)}）：频道搜索 JSON、临时日志、缓存的旧分片")
+    return {"removed": removed, "freed": freed}
+
+
+def delete_file_quiet(path: Path) -> bool:
+    try:
+        path.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def is_elevated() -> bool:
+    """当前进程是不是管理员权限。回收站只有管理员能动，别在普通权限上白删一遍。"""
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def run_elevated_purge() -> tuple[bool, str]:
+    """以管理员身份跑一次回收站清理（会弹一次 UAC）。
+
+    普通权限删不动 `$Recycle.Bin`（PermissionError，已实测）。以前每轮追更都把旧成片
+    丢进回收站，所以那里攒了一堆；现在改成直接删，历史遗留只要提权清这一次。
+    """
+    if os.name != "nt":
+        return False, "这一项只在 Windows 上有"
+    cmd = engine_cmd("--purge-bin", "--quiet")
+    if not FROZEN and not Path(cmd[1]).exists():
+        return False, f"找不到入口脚本：{cmd[1]}"
+    exe = cmd[0]
+    if not FROZEN and exe.lower().endswith("python.exe"):
+        # 用 pythonw 提权：不弹黑框，日志照样写进 logs
+        exe = exe[: -len("python.exe")] + "pythonw.exe"
+    args = " ".join(f'"{a}"' if " " in a else a for a in cmd[1:])
+    try:
+        rc = ctypes.windll.shell32.ShellExecuteW(
+            None, "runas", exe, args, str(TOOL_DIR), 0)
+    except Exception as exc:  # noqa: BLE001
+        return False, f"提权调用失败：{exc}"
+    if rc <= 32:
+        return False, "没有拿到管理员权限（UAC 里点了「否」）"
+    return True, "已用管理员身份开始清理"
+
+
+PURGE_TASK_NAME = "视频追更管家-回收站自动清理"
+
+
+def _no_window() -> int:
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+_TASK_EXISTS_MEM: dict[str, tuple[float, bool]] = {}
+
+
+def purge_task_exists() -> bool:
+    """清理任务注册过没有（注册后由当前用户以最高权限跑，普通权限也能触发）。
+
+    查单个任务名会被 SYSTEM 任务的 DACL 拒（「拒绝访问」），所以列全表找名字。
+    """
+    if os.name != "nt":
+        return False
+    now = time.time()
+    hit = _TASK_EXISTS_MEM.get("v")
+    if hit and now - hit[0] < 60:
+        return hit[1]
+    found = False
+    try:
+        proc = subprocess.run(["schtasks", "/Query", "/FO", "CSV", "/NH"],
+                              capture_output=True, text=True, encoding="mbcs",
+                              errors="replace", creationflags=_no_window())
+        found = PURGE_TASK_NAME in (proc.stdout or "")
+    except Exception:  # noqa: BLE001
+        found = False
+    _TASK_EXISTS_MEM["v"] = (now, found)
+    return found
+
+
+_PURGE_TRIGGER_MEM: dict[str, float] = {}
+
+
+def run_purge_task(log: Optional[Callable] = None, min_gap: float = 300.0) -> bool:
+    """触发一次已注册的清理任务（普通权限就能 Run，任务本身按最高权限跑）。
+
+    回收站受系统保护，普通权限删不动，也不该让用户再去点 UAC；
+    注册一次之后，所有清理都交给后台任务跑。`min_gap` 秒内重复调用直接认为已清过，
+    免得一轮里启动+收尾各踢一次、日志里反复写同一句。
+    """
+    if not purge_task_exists():
+        if log:
+            log("  回收站：后台清理任务还没装，装一次之后就不用再管（装的时候弹一次 UAC）")
+        return False
+    last = _PURGE_TRIGGER_MEM.get("t") or 0.0
+    if time.time() - last < min_gap:
+        return True
+    try:
+        proc = subprocess.run(["schtasks", "/Run", "/TN", PURGE_TASK_NAME],
+                              capture_output=True, text=True, encoding="mbcs",
+                              errors="replace", creationflags=_no_window())
+    except Exception as exc:  # noqa: BLE001
+        if log:
+            log(f"  回收站：触发后台清理失败（{exc}）")
+        return False
+    ok = proc.returncode == 0
+    if ok:
+        _PURGE_TRIGGER_MEM["t"] = time.time()
+    if log:
+        if ok:
+            log("  回收站：已交给后台清理任务（最高权限跑，不用点 UAC）")
+        else:
+            detail = (proc.stderr or proc.stdout or "").strip()[-160:]
+            log(f"  回收站：后台清理任务没启动（{detail or '无输出'}）")
+    return ok
+
+
+def register_purge_task() -> tuple[bool, str]:
+    """注册「每小时自动清一次回收站」的计划任务。
+
+    以**当前用户 + 最高权限**注册：创建时需要管理员（安装时弹一次 UAC），
+    之后每次运行都由计划任务直接以提权身份跑，不再弹窗；因为任务属于当前用户，
+    普通权限下 GUI 也能 `/Run` 踢它。
+    """
+    if os.name != "nt":
+        return False, "这一项只在 Windows 上有"
+    cmd = engine_cmd("--purge-bin", "--quiet")
+    if not FROZEN and not Path(cmd[1]).exists():
+        return False, f"找不到入口脚本：{cmd[1]}"
+    exe = Path(cmd[0])
+    if not FROZEN and exe.name.lower() == "python.exe":
+        pyw = exe.with_name("pythonw.exe")
+        if pyw.exists():
+            exe = pyw                      # 用 pythonw：跑起来不闪黑框
+    cmd = f'"{exe}" ' + " ".join(f'"{a}"' if " " in a else a for a in cmd[1:])
+    user = f'{os.environ.get("USERDOMAIN") or "."}\\{os.environ.get("USERNAME") or ""}'
+    try:
+        proc = subprocess.run(
+            ["schtasks", "/Create", "/TN", PURGE_TASK_NAME, "/TR", cmd,
+             "/SC", "HOURLY", "/MO", "1", "/RU", user, "/RL", "HIGHEST", "/F"],
+            capture_output=True, text=True, encoding="mbcs", errors="replace",
+            creationflags=_no_window())
+    except Exception as exc:  # noqa: BLE001
+        return False, f"创建计划任务失败：{exc}"
+    _TASK_EXISTS_MEM.clear()
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[-300:]
+        return False, detail or "schtasks 返回失败"
+    return True, f"已注册每小时自动清理：{PURGE_TASK_NAME}（{user} · 最高权限）"
+
+
+def gc_logs(cfg: dict, log: Optional[Callable] = None) -> int:
+    """日志只留最近 `log_keep_days` 天，免得 logs 目录一年攒出上千个文件。
+
+    回收站清理清单（每清一次一个目录）数量上限更严：只留最近 100 份，
+    否则半天就能攒出上百个文件。
+    """
+    keep_days = int(cfg["settings"].get("log_keep_days") or 30)
+    deadline = time.time() - keep_days * 86400
+    removed = 0
+    try:
+        entries = [p for p in LOG_DIR.glob("*.log") if p.is_file()]
+    except OSError:
+        return 0
+    purges = sorted((p for p in entries if p.name.startswith("recycle_purge_")),
+                    key=lambda p: p.stat().st_mtime, reverse=True)
+    stale_purges = set(purges[100:])
+    for entry in entries:
+        try:
+            too_old = entry.stat().st_mtime < deadline or entry in stale_purges
+            if too_old and delete_file_quiet(entry):
+                removed += 1
+        except OSError:
+            continue
+    if log and removed:
+        log(f"  旧日志已清 {removed} 个（只留最近 {keep_days} 天 / 100 份回收站清单）")
+    return removed
+
+
+# --------------------------------------------------------------------------
+# 回收站：视频留着，别的一律彻底删除（不用再手动清空）
+# --------------------------------------------------------------------------
+VIDEO_EXTS = {
+    ".mp4", ".mkv", ".avi", ".mov", ".flv", ".f4v", ".ts", ".m2ts", ".mts",
+    ".wmv", ".m4v", ".webm", ".rmvb", ".rm", ".mpg", ".mpeg", ".3gp", ".vob",
+    ".ogv", ".divx", ".asf",
+}
+
+# 小于 1MB 的「视频」不当视频看：那是下载失败的空壳/碎片，留在回收站没意义
+KEEP_VIDEO_MIN_BYTES = 1 << 20
+
+
+def _recycle_bin_roots() -> list[Path]:
+    roots: list[Path] = []
+    for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+        base = Path(f"{letter}:\\$Recycle.Bin")
+        with contextlib.suppress(OSError):
+            if base.is_dir():
+                roots.append(base)
+    return roots
+
+
+def _own_output_dirs(cfg: dict) -> list[str]:
+    """清单里所有成片/素材所在目录（小写、去尾分隔符）。
+
+    回收站里的视频只有原路径落在这些目录下，才算「本工具自己丢进去的旧成片」，
+    别人删掉的视频一律不碰。
+    """
+    dirs: set[str] = set()
+    for item in cfg.get("items") or []:
+        for key in ("merged_file", "output_dir", "material_dir"):
+            raw = str(item.get(key) or "").strip()
+            if not raw:
+                continue
+            path = Path(raw)
+            folder = path if not path.suffix else path.parent
+            dirs.add(str(folder).rstrip("\\/").lower())
+    return sorted(d for d in dirs if d)
+
+
+def _recycle_origin(ent: Path) -> str:
+    return _recycle_original_path(ent.with_name("$I" + ent.name[2:]))
+
+
+def _origin_under(origin: str, dirs: list[str]) -> bool:
+    low = (origin or "").rstrip("\\/").lower().replace("/", "\\")
+    if not low:
+        return False
+    return any(low.startswith(d.replace("/", "\\") + "\\") for d in dirs)
+
+
+def scan_recycle_bin(keep_exts: Optional[set] = None,
+                     own_dirs: Optional[list[str]] = None) -> dict:
+    """清点回收站：非视频进 kill，视频进 keep。$R 是数据，$I 是原路径元数据。
+
+    被删的整个文件夹只要里面还有视频，就整体保留（不拆开删，免得动到视频）。
+    例外：`own_dirs` 里的旧成片（本工具追更时换下来的）已经并进新成片了，
+    留着只是白占地方，归到 kill 一起清掉。
+    """
+    keep = {str(e).lower() for e in (keep_exts or VIDEO_EXTS)}
+    own = [d.rstrip("\\/").lower() for d in (own_dirs or []) if d]
+    kill: list[tuple[Path, str, int]] = []
+    kept: list[Path] = []
+    kept_dirs: list[Path] = []
+    errors: list[str] = []
+    freed = 0
+    for root in _recycle_bin_roots():
+        try:
+            buckets = [p for p in root.iterdir() if p.is_dir()]
+        except OSError as exc:
+            errors.append(f"{root}（{exc.__class__.__name__}）")
+            continue
+        for bucket in buckets:
+            try:
+                entries = list(bucket.iterdir())
+            except OSError as exc:
+                errors.append(f"{bucket}（{exc.__class__.__name__}）")
+                continue
+            for ent in entries:
+                if not ent.name.startswith("$R"):
+                    continue
+                if ent.is_dir():
+                    size = 0
+                    has_video = False
+                    with contextlib.suppress(OSError):
+                        for sub in ent.rglob("*"):
+                            if sub.is_file():
+                                with contextlib.suppress(OSError):
+                                    got = sub.stat().st_size
+                                    size += got
+                                    if (sub.suffix.lower() in keep
+                                            and got >= KEEP_VIDEO_MIN_BYTES):
+                                        has_video = True
+                    if has_video:
+                        kept_dirs.append(ent)
+                        continue
+                    kill.append((ent, "", size))
+                    freed += size
+                    continue
+                ext = ent.suffix.lower()
+                size = 0
+                with contextlib.suppress(OSError):
+                    size = ent.stat().st_size
+                if ext in keep and size >= KEEP_VIDEO_MIN_BYTES:
+                    if own and _origin_under(_recycle_origin(ent), own):
+                        kill.append((ent, ext, size))
+                        freed += size
+                        continue
+                    kept.append(ent)
+                    continue
+                kill.append((ent, ext, size))
+                freed += size
+    return {"kill": kill, "keep": kept, "keep_dirs": kept_dirs,
+            "errors": errors, "freed": freed}
+
+
+def _recycle_original_path(meta: Path) -> str:
+    """从 $I 元数据里读出被删文件的原路径（Windows Vista 以后的格式）。"""
+    try:
+        raw = meta.read_bytes()
+    except OSError:
+        return ""
+    if len(raw) < 28:
+        return ""
+    try:
+        length = int.from_bytes(raw[24:28], "little")
+        if length <= 0:
+            return ""
+        text = raw[28:28 + length].decode("utf-16-le", errors="ignore")
+        return text.rstrip("\x00")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def purge_recycle_bin(log: Optional[Callable] = None, dry_run: bool = False,
+                      keep_exts: Optional[set] = None,
+                      own_dirs: Optional[list[str]] = None) -> dict:
+    """彻底删除回收站里非视频的项，别的视频留着。dry_run 只统计不动手。
+
+    `own_dirs` 给定时，本工具追更换下来的旧成片（原路径在这些目录下、内容已经并进
+    新成片）也一起删，不再让它们堆在回收站里等人手动清。
+    删之前先把「原路径 + 大小」写到 logs/recycle_purge_*.log，事后可查。
+    """
+    info = scan_recycle_bin(keep_exts, own_dirs=own_dirs)
+    removed = 0
+    freed = 0
+    failed: list[str] = []
+    report = None
+    if info["kill"] and not dry_run:
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        with contextlib.suppress(OSError):
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            report = LOG_DIR / f"recycle_purge_{stamp}.log"
+            with open(report, "w", encoding="utf-8") as fh:
+                fh.write(f"# 回收站清理清单 {now_text()}（别的视频保留，本工具旧成片与其余垃圾彻底删除）\n")
+                for ent, ext, size in sorted(info["kill"], key=lambda x: -x[2]):
+                    origin = _recycle_original_path(ent.with_name("$I" + ent.name[2:]))
+                    fh.write(f"{human_size(size)}\t{ext or '(目录)'}\t{origin or ent.name}\n")
+    aborted = False
+    for ent, _ext, size in info["kill"]:
+        if dry_run:
+            removed += 1
+            freed += size
+            continue
+        meta = ent.with_name("$I" + ent.name[2:])
+        try:
+            if ent.is_dir():
+                shutil.rmtree(ent)
+            else:
+                ent.unlink()
+            with contextlib.suppress(OSError):
+                meta.unlink()
+            removed += 1
+            freed += size
+        except OSError as exc:
+            failed.append(f"{ent.name}（{exc.__class__.__name__}）")
+            # 一个都没删成、连续被拒：是权限不够，别在几千个文件上白跑一遍
+            if removed == 0 and len(failed) >= 3:
+                aborted = True
+                break
+    result = {"deleted": removed, "kept": len(info["keep"]),
+              "kept_dirs": len(info["keep_dirs"]), "freed": freed,
+              "failed": failed, "errors": info["errors"], "dry_run": dry_run,
+              "aborted": aborted, "report": str(report or "")}
+    if log and (removed or info["keep"] or failed):
+        verb = "可删" if dry_run else "已彻底删除"
+        kept_bit = f"保留 {len(info['keep'])} 个视频"
+        if info["keep_dirs"]:
+            kept_bit += f"、{len(info['keep_dirs'])} 个含视频的文件夹"
+        log(f"  回收站：{verb} {removed} 项（{human_size(freed)}），{kept_bit}")
+        if report:
+            log(f"  回收站：清理清单已留档 {report.name}")
+        if aborted:
+            log(f"  回收站：普通权限动不了，本次自动跳过 {len(info['kill'])} 项"
+                f"（追更已改为直接删旧片，回收站不会再堆本工具的东西）")
+        elif failed:
+            log(f"  回收站：{len(failed)} 项被系统拒绝（{failed[0]}），本次自动跳过")
+    return result
+
+
+def run_item(item: dict, cfg: dict, state: dict, log: Callable,
+             progress: Optional[Callable] = None, dry_run: bool = False) -> dict:
+    """检查并追更一个条目。返回本次结果摘要。"""
+    name = item.get("name") or "未命名"
+    record = state["items"].setdefault(item["id"], {})
+    result = {"id": item["id"], "name": name, "status": "ok", "message": "", "new": 0,
+              "have": int(item.get("have_upto") or 0), "latest": 0}
+
+    def _finish(res: dict) -> dict:
+        """界面要一眼看到「本地到第几集、源上最新第几集」，出口处统一补齐。"""
+        res["have"] = int(item.get("have_upto") or 0)
+        if not res.get("latest"):
+            try:
+                res["latest"] = int(getattr(check, "latest", 0) or 0)
+            except NameError:
+                res["latest"] = 0
+        # Telegram 频道的 latest 是「频道最新第几集」，和网页源一致地显示出来
+        if int(res["latest"] or 0) > 0:
+            item["source_latest"] = int(res["latest"])
+        return res
+    item["last_check"] = now_text()
+    if progress:
+        progress(0.0, "检查更新…")
+
+    if item.get("kind") == "telegram":
+        check = _tg_check_cached(item, cfg, log, progress)
+    else:
+        check = check_catalog(item, cfg, log)
+    if check.error:
+        item["last_result"] = f"检查失败：{check.error}"
+        record.update({"last_check": item["last_check"], "last_result": item["last_result"]})
+        result.update(status="error", message=check.error)
+        log(f"  ✗ {check.error}")
+        return _finish(result)
+
+    log(f"  {check.note}")
+    have = int(item.get("have_upto") or 0)
+
+    # 多源：这次选中的可能就是另一个源，采纳它，下次也默认用它（集数一样时不会再摇摆）
+    chosen_id = (check.source_id or "").strip()
+    chosen_url = normalize_series_url(check.source_url or "")
+    if chosen_url and chosen_id:
+        old_id = (item.get("source_id") or "youzi").strip()
+        old_url = normalize_series_url(item.get("url") or "")
+        if (chosen_id, chosen_url) != (old_id, old_url):
+            label = SRC_LABELS.get(chosen_id, chosen_id)
+            item["source_id"] = chosen_id
+            item["url"] = chosen_url
+            item["source_title"] = check.source_title or item.get("source_title") or ""
+            log(f"  改用 {label}（第 {check.latest} 集最全）")
+    if _sources_stale(item):
+        # 兜底：候选源该刷新了（正常会在本轮预读前统一补齐，走到这里的多是单条重跑）
+        with contextlib.suppress(Exception):
+            refresh_sources(item, cfg, log)
+
+    if item.get("kind") == "telegram":
+        fresh = check.new_messages or []
+        last_seen = int(item.get("last_message_id") or 0)
+        newest = int(getattr(check, "latest_msg", 0) or 0) or last_seen
+        if not last_seen and not have:
+            item["last_message_id"] = newest
+            item["last_result"] = check.note
+            record.update({"last_check": item["last_check"], "last_result": check.note})
+            result.update(message="已记录频道基线，下次检查开始追新")
+            log("  首次检查：已记录基线，不补下历史文件")
+            return _finish(result)
+        if not int(getattr(check, "latest", 0) or 0):
+            # 集数都认不出来：如实报，别把整频道的视频当成这部剧的新集
+            item["last_result"] = check.note
+            record.update({"last_check": item["last_check"], "last_result": check.note})
+            result.update(status="skip", message=check.note)
+            log(f"  {check.note}")
+            return _finish(result)
+        if not fresh:
+            item["last_message_id"] = max(last_seen, newest)
+            item["last_result"] = "已是最新"
+            record.update({"last_check": item["last_check"], "last_result": "已是最新"})
+            result.update(message="已是最新")
+            log("  没有新视频")
+            return _finish(result)
+
+        # 只补「本地之后连续的那一段」：中间缺集就停在缺口前，别让成片集数整体错位
+        by_ep = {int(m["ep"]): m for m in fresh if int(m.get("ep") or 0)}
+        if by_ep:
+            chain: list[dict] = []
+            ep = have + 1
+            while ep in by_ep:
+                chain.append(by_ep[ep])
+                ep += 1
+            if not chain:
+                item["last_result"] = f"频道里没有第 {have + 1} 集，先不追"
+                record.update({"last_check": item["last_check"],
+                               "last_result": item["last_result"]})
+                result.update(status="skip", message=item["last_result"])
+                log(f"  频道里没有第 {have + 1} 集，先停在这里等下一条")
+                return _finish(result)
+            if len(chain) < len(fresh):
+                rest = sorted(e for e in by_ep if e > int(chain[-1]["ep"]))
+                log(f"  第 {ep} 集频道里没有，本次先补到第 {chain[-1]['ep']} 集"
+                    f"（另有 {len(rest)} 集排在缺口后面）")
+                fresh = chain
+
+        cap = int(cfg["settings"].get("telegram_max_per_run") or 0)
+        if cap and len(fresh) > cap:
+            log(f"  本次先补 {cap} 集（settings.telegram_max_per_run，剩下的下次接着补）")
+            fresh = fresh[:cap]
+
+        if dry_run:
+            got = [int(m.get("ep") or 0) for m in fresh if int(m.get("ep") or 0)]
+            span = f"（第 {got[0]}–{got[-1]} 集）" if got else ""
+            result.update(status="pending", new=len(fresh),
+                          message=f"发现 {len(fresh)} 个新视频{span}（试运行不下载）")
+            log(f"  试运行：发现 {len(fresh)} 个新视频{span}，未下载")
+            item["last_result"] = result["message"]
+            return _finish(result)
+        # 搜索只给到「带正文的封面消息」，视频本身常常没正文：真要下载了，再按消息区间去捞
+        if any(m.get("need_locate") for m in fresh):
+            located: list[dict] = []
+            for m in fresh:
+                if not m.get("need_locate"):
+                    located.append(m)
+                    continue
+                hit = _tg_locate(item, cfg, m, log)
+                if not hit:
+                    # 缺口就停在这里，别让成片集数错位
+                    rest = sum(1 for x in fresh if int(x.get("ep") or 0) > int(m.get("ep") or 0))
+                    if rest:
+                        log(f"  第 {m.get('ep')} 集没定位到视频，后面 {rest} 集等下次")
+                    break
+                hit["ep"] = int(m.get("ep") or 0)
+                located.append(hit)
+            fresh = located
+            if not fresh:
+                item["last_result"] = f"频道里有第 {have + 1} 集的正文，但旁边没定位到视频"
+                record.update({"last_check": item["last_check"],
+                               "last_result": item["last_result"]})
+                result.update(status="skip", message=item["last_result"])
+                return _finish(result)
+
+        downloaded = download_telegram(item, fresh, cfg, log, _scaled_progress(progress, 0.0, 0.7))
+        if not downloaded:
+            raise RuntimeError("新视频下载后没有找到文件")
+        if not item.get("auto_merge", True):
+            item["last_message_id"] = max(int(m["id"]) for m in fresh)
+            item["last_result"] = f"已下载 {len(downloaded)} 个新视频（未合并）"
+            record.update({"last_check": item["last_check"], "last_result": item["last_result"]})
+            result.update(new=len(downloaded), message=item["last_result"])
+            return _finish(result)
+
+        # 素材命名守「剧名-集数.mp4」：认得出集数的按集数落盘，认不出的接在后面补号
+        renamed: list[Path] = []
+        base = safe_name(item["name"])
+        material_dir = Path(item.get("material_dir") or cfg["settings"]["material_dir"])
+        ep_by_id = {int(m["id"]): int(m.get("ep") or 0) for m in fresh}
+        used: set[int] = set()
+        next_ep = have + 1
+        for path in downloaded:
+            mid = 0
+            mm = re.match(rf"^{re.escape(base)}-(\d+)_", path.name)
+            if mm:
+                mid = int(mm.group(1))
+            ep = ep_by_id.get(mid) or 0
+            if ep <= have or ep in used:
+                while next_ep in used:
+                    next_ep += 1
+                ep = next_ep
+            used.add(ep)
+            target = material_dir / f"{base}-{ep}.mp4"
+            if path != target:
+                if target.exists():
+                    with contextlib.suppress(OSError):
+                        target.unlink()
+                os.replace(path, target)
+            renamed.append(target)
+
+        def _ep_of_path(p: Path) -> int:
+            m = re.search(r"-(\d+)\.mp4$", p.name)
+            return int(m.group(1)) if m else 0
+
+        renamed.sort(key=_ep_of_path)
+        downloaded = renamed
+    else:
+        latest = int(check.latest or 0)
+        if latest <= have:
+            item["last_result"] = "已是最新"
+            record.update({"last_check": item["last_check"], "last_upto": have,
+                           "last_result": item["last_result"]})
+            result.update(message=item["last_result"])
+            log(f"  已是最新：本地第 {have} 集，站点第 {latest} 集")
+            return _finish(result)
+        targets = [ep for ep in check.episodes
+                   if ep.index > have and not ep.locked]
+        if not targets:
+            item["last_result"] = "新集需要解锁，暂时跳过"
+            record.update({"last_check": item["last_check"], "last_result": item["last_result"]})
+            result.update(status="skip", message=item["last_result"])
+            log("  新集处于锁定状态，跳过")
+            return _finish(result)
+        log(f"  发现 {len(targets)} 个新集：第 {targets[0].index}–{targets[-1].index} 集")
+        if dry_run:
+            result.update(status="pending", new=len(targets),
+                          message=f"发现 {len(targets)} 个新集（试运行不下载）")
+            item["last_result"] = result["message"]
+            record.update({"last_check": item["last_check"], "last_result": item["last_result"]})
+            return _finish(result)
+        downloaded = download_catalog(item, targets, cfg, log, _scaled_progress(progress, 0.0, 0.7))
+
+    if len(downloaded) < 1:
+        raise RuntimeError("没有可合并的新素材")
+
+    old_file = Path(item["merged_file"]) if item.get("merged_file") else None
+    if old_file and not old_file.exists():
+        # 老成片被移动/改名时，按同目录同剧名找集数最大的那个
+        folder = old_file.parent
+        candidates = [p for p in folder.glob(f"{safe_name(item['name'])}*.mp4") if p.is_file()]
+        candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        old_file = candidates[0] if candidates else None
+        if old_file:
+            log(f"  原成片不在了，改用同目录的 {old_file.name} 作为底片")
+            item["merged_file"] = str(old_file)
+
+    log(f"  合并：{'旧成片 + ' if old_file else ''}{len(downloaded)} 个新集")
+    final_path, start, end = merge_incremental(old_file, downloaded, item, cfg, log,
+                                               _scaled_progress(progress, 0.7, 1.0))
+
+    if old_file and old_file.exists() and old_file.resolve() != final_path.resolve():
+        ok, why = _old_movie_really_superseded(old_file, final_path)
+        if ok:
+            _drop_old_files([old_file], cfg, log, "成片")
+        else:
+            log(f"  旧成片先留着（{why}），确认没问题再删：{old_file}")
+    cleanup_downloaded(downloaded, item, cfg, log)
+
+    item["merged_file"] = str(final_path)
+    item["output_dir"] = str(final_path.parent)
+    item["have_upto"] = int(end or item.get("have_upto") or 0)
+    item["last_result"] = f"已更新到第 {item['have_upto']} 集"
+    record.update({
+        "last_check": item["last_check"],
+        "last_upto": item["have_upto"],
+        "merged_file": item["merged_file"],
+        "last_result": item["last_result"],
+        "last_size": final_path.stat().st_size if final_path.exists() else 0,
+    })
+    result.update(new=len(downloaded), message=item["last_result"], output=str(final_path))
+    log(f"  ✓ 完成：{final_path}（{human_size(final_path.stat().st_size)}）")
+    return _finish(result)
+
+
+# --------------------------------------------------------------------------
+# 全部执行
+# --------------------------------------------------------------------------
+def run_all(cfg: dict, state: dict, log: Callable,
+            progress: Optional[Callable] = None, dry_run: bool = False,
+            only_id: str = "", board: Optional["ProgressBoard"] = None) -> list[dict]:
+    items = [i for i in cfg["items"] if i.get("enabled") or only_id]
+    if only_id:
+        items = [i for i in cfg["items"] if i["id"] == only_id]
+    results: list[dict] = []
+    total = max(1, len(items))
+    board = board or ProgressBoard(mode="check" if dry_run else "full",
+                                   dry_run=dry_run, total=len(items))
+    board.start()
+    summary = ""
+    try:
+        clear_detail_cache()
+        _TG_CHECK_MEM.clear()
+        _TG_SEARCH_MEM.clear()
+        # 上一轮要是异常退出，中间件可能还堆着，开跑前先扫一遍（本轮产物也不留）
+        with contextlib.suppress(Exception):
+            gc_work_dir(cfg, log, max_age_hours=0)
+        # 先跟磁盘对账：成片被改名合并过的话，清单要跟上真实文件，别守着旧路径
+        merged = dedupe_items(cfg, log)
+        moved = reconcile_items(cfg, log=log)
+        if merged or moved:
+            save_config(cfg, keep_disk_settings=True)
+            if merged:
+                log(f"  合并重复条目 {len(merged)} 条")
+            if moved:
+                log(f"  成片位置按磁盘更新 {len(moved)} 条")
+            items = ([i for i in cfg["items"] if i["id"] == only_id] if only_id
+                     else [i for i in cfg["items"] if i.get("enabled")])
+        workers = int(cfg["settings"].get("detail_workers") or 6)
+        lib_items = [i for i in items if i.get("kind") != "telegram" and i.get("url")]
+        fresh = [i for i in lib_items if cached_check_result(i, cfg) is None]
+        if len(fresh) < len(lib_items):
+            log("")
+            log(f"沿用刚查过的结果：{len(lib_items) - len(fresh)} 条不必重新查"
+                f"（{reuse_minutes(cfg)} 分钟内有效）")
+        lib_items = fresh
+
+        # 候选源过期（没建过 / 超过一周）就先补齐，后面的预读会把新地址一起读掉
+        stale = [i for i in lib_items if _sources_stale(i)]
+        if stale:
+            log("")
+            log(f"补齐候选源：{len(stale)} 条（找出同一部剧在其他源上的地址）…")
+            def _refill(it: dict) -> None:
+                with contextlib.suppress(Exception):
+                    refresh_sources(it, cfg)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+                list(pool.map(_refill, stale))
+            save_config(cfg, keep_disk_settings=True)
+            log("  候选源已更新，之后每天自动比较各源进度")
+
+        if len(lib_items) >= 4 and workers > 1:
+            log("")
+            log(f"并发预读剧集页：{len(series_targets(lib_items))} 个地址，{workers} 路…")
+            prefetch_details(
+                lib_items, log, workers=workers, board=board,
+                on_tick=(lambda frac, done, tot: progress(0.0, f"预读剧集页 {done}/{tot}")
+                         if progress else None),
+            )
+        # Telegram：会话库是独占的（两个进程同时开就都超时），但 tgsearch 支持
+        # 一个进程里并发搜多条（-batch -jobs），所以先一次性批量搜完，逐条处理时取缓存。
+        tg_items = [i for i in items if i.get("kind") == "telegram"]
+        if tg_items:
+            pairs: list[tuple[str, str]] = []
+            for it in tg_items:
+                qs = _tg_queries(it.get("name") or "")
+                if it.get("telegram_chat") and qs:
+                    pairs.append((str(it["telegram_chat"]), qs[0]))
+            if len(pairs) > 1:
+                log("")
+                log(f"Telegram 频道检查：{len(pairs)} 条（一个进程内并发搜，最多 3 路）…")
+                t0 = time.time()
+                got = tg_prefetch_searches(pairs, cfg, log, jobs=3)
+                log(f"  先搜到 {got}/{len(pairs)} 条，用时 {time.time() - t0:.1f}s")
+            for it in tg_items:
+                with contextlib.suppress(Exception):
+                    _tg_check_cached(it, cfg, log)
+
+        lock = threading.RLock()
+        last_save = [0.0]
+
+        def _save_maybe(force: bool = False) -> None:
+            """并发跑的时候不必每条都写盘：2 秒内合并成一次，收尾再强制写。"""
+            now = time.time()
+            with lock:
+                if not force and now - last_save[0] < 2.0:
+                    return
+                last_save[0] = now
+                save_config(cfg, keep_disk_settings=True)
+                save_state(state)
+
+        def _one(item: dict, pos: int, show_current: bool = True) -> dict:
+            with lock:
+                log("")
+                log(f"【{pos}/{total}】{item['name']}（{item.get('kind')}）")
+            if show_current:
+                board.item_start(item, pos)
+            if progress and show_current:
+                progress((pos - 1) / total, f"正在处理：{item['name']}")
+
+            def item_progress(fraction: float, text: str, _pos: int = pos) -> None:
+                board.set(fraction, text)
+                if progress:
+                    progress(((_pos - 1) + max(0.0, min(1.0, fraction))) / total, text)
+
+            try:
+                return run_item(item, cfg, state, log, progress=item_progress, dry_run=dry_run)
+            except Exception as exc:  # noqa: BLE001
+                with lock:
+                    log(f"  ✗ {exc}")
+                    log(traceback.format_exc(limit=3))
+                item["last_result"] = f"失败：{exc}"
+                state["items"].setdefault(item["id"], {}).update(
+                    {"last_check": now_text(), "last_result": item["last_result"]})
+                return {"id": item["id"], "name": item["name"],
+                        "status": "error", "message": str(exc), "new": 0,
+                        "have": int(item.get("have_upto") or 0),
+                        "latest": int(item.get("source_latest") or 0)}
+
+        # 只检查时全是读页面+解析（剧集页已预读），并发跑不会抢带宽也不会写文件；
+        # 真追更要下载和合并，仍旧一条一条来。
+        check_workers = 0
+        if dry_run and len(items) > 4:
+            check_workers = max(2, min(8, int(cfg["settings"].get("check_workers") or 4)))
+        if check_workers > 1:
+            log("")
+            log(f"并发检查：{len(items)} 部 / {check_workers} 路")
+            order: dict[str, int] = {i["id"]: pos for pos, i in enumerate(items, 1)}
+            with concurrent.futures.ThreadPoolExecutor(max_workers=check_workers) as pool:
+                futures = [pool.submit(_one, it, pos, False)
+                           for pos, it in enumerate(items, 1)]
+                for fut in concurrent.futures.as_completed(futures):
+                    res = fut.result()
+                    results.append(res)
+                    board.item_done(res)
+                    _save_maybe()
+            results.sort(key=lambda r: order.get(str(r.get("id")), 0))
+        else:
+            for pos, item in enumerate(items, 1):
+                res = _one(item, pos)
+                results.append(res)
+                board.item_done(res)
+                _save_maybe(force=True)
+                if pos < total and not dry_run:
+                    # 剧集页已经预读过，逐个之间不必再等满 2 秒，只留一点间隔给站点
+                    time.sleep(0.2)
+
+        updated = [r for r in results if r.get("new")]
+        failed = [r for r in results if r.get("status") == "error"]
+        summary = f"检查 {len(results)} 部，更新 {len(updated)} 部"
+        if failed:
+            summary += f"，失败 {len(failed)} 部"
+        state["last_run"] = now_text()
+        state["last_summary"] = summary
+        save_config(cfg, keep_disk_settings=True)
+        save_state(state)
+        if progress:
+            progress(1.0, "本轮检查结束")
+        # 收尾统一清理：中间件、过期日志、回收站里本工具自己的旧成片
+        log("")
+        with contextlib.suppress(Exception):
+            gc_work_dir(cfg, log, max_age_hours=0)
+        with contextlib.suppress(Exception):
+            gc_logs(cfg, log)
+        if not dry_run and cfg["settings"].get("purge_recycle_bin", True):
+            own = (_own_output_dirs(cfg)
+                   if cfg["settings"].get("purge_own_videos", True) else None)
+            with contextlib.suppress(Exception):
+                if is_elevated():
+                    purge_recycle_bin(log, own_dirs=own)
+                else:
+                    # 普通权限删不动 $Recycle.Bin：交给后台任务（最高权限跑），仍然是全自动
+                    run_purge_task(log)
+        log("")
+        log(f"=== {summary} ===")
+        for res in updated:
+            log(f"  · {res['name']}：{res['message']}")
+        for res in failed:
+            log(f"  ! {res['name']}：{res['message']}")
+    finally:
+        board.finish(summary or "运行中断（异常退出）")
+    return results
+
+
+# --------------------------------------------------------------------------
+# 自动匹配片源（把成片名对到 youzi 剧集页）
+# --------------------------------------------------------------------------
+def normalize_title(text: str) -> str:
+    text = re.sub(r"[《》【】\[\]（）()\s·:：,，.。!！?？\-_]", "", text or "")
+    return text.lower()
+
+
+def split_title_tag(text: str) -> tuple[str, str]:
+    """把同一部剧的不同写法拆成 (基名, 版本标记)。
+
+    认三种可判定的写法：末尾括号「剧名（aa）」、末尾「51版」、末尾分隔符+短代号「剧名-aa」。
+    「上篇 / 下篇 / 番外 / 特别篇」这类是另一部作品，不当版本标记处理。
+    """
+    text = (text or "").strip()
+    text = strip_season(text).strip()
+    m = re.search(r"[（(]\s*([^（）()]{1,8})\s*[）)]\s*$", text)
+    if m:
+        tag = m.group(1).strip()
+        base = text[:m.start()].strip(" -_·：:")
+        if base and not re.search(r"上|下|中|番外|特别|特辑|篇|剧场|合集", tag):
+            return base, tag
+    m = re.search(r"([0-9一二三四五六七八九十]{1,3}版)\s*$", text)
+    if m:
+        base = text[:m.start()].strip(" -_·：:")
+        if base:
+            return base, m.group(1)
+    m = re.search(r"[-_·]\s*([0-9A-Za-z]{1,4})\s*$", text)
+    if m:
+        base = text[:m.start()].strip(" -_·：:")
+        if base and len(base) >= 2:
+            return base, m.group(1)
+    return text, ""
+
+
+def _same_series_score(a0: str, b0: str) -> float:
+    """两个剧名（原文即可，内部会归一化）判断是不是同一部剧的两种写法。不是就返回 0。
+
+    认三种情况：
+    1. 站内写成「主标题：副标题 / 主标题，副标题」，本地只留了其中一段；
+    2. 只多出一个「版 / 篇」字（花魁 → 花魁版）；
+    3. 本地名是更长标题的结尾，而多出来的部分不含「上下番外篇版季」这类分卷词。
+    「上/下/番外/2048版/黄果」这类分卷词一律不认，免得把另一部当成同一部。
+    注意：分隔符必须在归一化之前切，否则冒号已经被抹掉了。
+    """
+    a, b = normalize_title(a0), normalize_title(b0)
+    if not a or not b or a == b:
+        return 0.0
+    for x0, y0 in ((a0, b0), (b0, a0)):
+        parts = [normalize_title(p) for p in re.split(r"[：:·|｜，,]", y0) if p.strip()]
+        if len(parts) < 2:
+            continue
+        x = normalize_title(x0)
+        xs = {x, re.sub(r"(动态漫|漫剧|短剧|合集|全集)$", "", x)}
+        for idx, p in enumerate(parts):
+            if len(p) >= 3 and p in xs:
+                rest = "".join(q for j, q in enumerate(parts) if j != idx)
+                if re.search(r"[上中下](篇|部|集|卷)|番外|特辑|剧场版|合集|"
+                             r"第[0-9一二三四五六七八九十]+[季部]|篇$|版$", rest.strip()):
+                    continue             # 另一半是「战国篇 / 下篇 / 第2季」这类分卷词，多半是另一部
+                return 0.93              # 主标题 / 副标题之一与本地名相同
+    for longer, shorter in ((a, b), (b, a)):
+        if not shorter or len(shorter) < 4:
+            continue
+        if longer.startswith(shorter) and longer[len(shorter):].strip() in ("版", "篇"):
+            return 0.93
+        if longer.endswith(shorter) and longer[:-len(shorter)].strip() in ("版", "篇"):
+            return 0.93
+    for longer, shorter in ((a, b), (b, a)):
+        if len(shorter) >= 4 and longer.endswith(shorter):
+            extra = longer[:-len(shorter)]
+            if not re.search(r"上|下|中|番外|特别|特辑|篇|版|季|剧场|合集", extra):
+                return 0.93              # 旧名是更长名字的结尾（主标题在前、副标题在后）
+    return 0.0
+
+
+def name_similarity(a0: str, b0: str, loose: bool = False) -> float:
+    """两个剧名有多像。找回改名后的文件、合并重复条目都用它。
+
+    loose 保留给调用方表达「原文件已不在、找得宽一点」，规则本身不区分。
+    """
+    a, b = normalize_title(a0), normalize_title(b0)
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+    score = _same_series_score(a0, b0)
+    if score:
+        return score
+    return difflib.SequenceMatcher(None, a, b).ratio()
+
+
+def score_title(needle: str, hay: str) -> float:
+    """剧名相似度：先按「基名 + 版本标记」比，再退回字面包含/相似度。"""
+    a_raw = normalize_title(strip_season(needle))
+    b_raw = normalize_title(strip_season(hay))
+    if not a_raw or not b_raw:
+        return 0.0
+    if a_raw == b_raw:
+        # 分隔符/括号差异（剧名-bb 与 剧名bb、剧名（aa）与 剧名-aa）在这里就已经相等
+        return 1.0
+    a_base, a_tag = split_title_tag(needle)
+    b_base, b_tag = split_title_tag(hay)
+    a_b, b_b = normalize_title(a_base), normalize_title(b_base)
+    a_t, b_t = normalize_title(a_tag), normalize_title(b_tag)
+    if a_b and a_b == b_b:
+        if a_t and b_t:
+            return 1.0 if a_t == b_t else 0.3   # 版本标记不同 = 另一版，绝不合并
+        if not a_t and not b_t:
+            return 1.0
+        return 0.9                              # 一方没写版本标记：当作默认版，建议核对
+    # 一方包含另一方时，多出来的必须是无关紧要的字（如「·第2季」已被剥掉）。
+    # 「上篇 / 下篇 / 番外 / 版 / 篇」这类是另一部作品，绝不能算同一部。
+    same = _same_series_score(strip_season(needle), strip_season(hay))
+    if same:
+        return same                      # 主标题/副标题两种写法、只差一个「版」字
+    if a_raw in b_raw or b_raw in a_raw:
+        extra = b_raw.replace(a_raw, "") if a_raw in b_raw else a_raw.replace(b_raw, "")
+        if len(extra) <= 1 and not re.search(
+                r"上|下|中|番外|特别|特辑|篇|版|季|剧场|合集", extra):
+            return 0.9
+        return 0.4
+    return difflib.SequenceMatcher(None, a_raw, b_raw).ratio()
+
+
+def match_queries(name: str) -> list[str]:
+    """站内搜索的关键词候选：先用全名，搜不到再退一步去掉版本后缀。
+
+    站内搜索对「人妻猎人51版」这种全名常常一个结果都不返回，
+    但搜「人妻猎人」能返回「人妻猎人（51版）」——正是要的那一条。
+    """
+    base = (strip_season(name) or name or "").strip()
+    out: list[str] = []
+    if base:
+        out.append(base)
+    shorter = re.sub(r"[\d一二三四五六七八九十]+版$", "", base).strip(" -_·：:")
+    if shorter and shorter != base and len(shorter) >= 3 and shorter not in out:
+        out.append(shorter)
+    # 站内搜索对带冒号的全名常常一条都不返回（搜「神王：淫座」0 条，搜「神王」就有），
+    # 所以把「主标题：副标题」拆开再各搜一次
+    for part in re.split(r"[：:·|｜]", base):
+        part = part.strip(" -_·:：")
+        if len(part) >= 2 and part not in out:
+            out.append(part)
+    return out
+
+
+def _title_base(name: str) -> str:
+    """条目的「基名」，用来判断清单里哪些条目属于同一系列。"""
+    base, _tag = split_title_tag(name)
+    return normalize_title(base or name)
+
+
+def _refresh_existing_sources(cfg: dict, items: list[dict], log: Callable,
+                              workers: int = 3, persist: bool = True) -> int:
+    """给已经绑好主源的条目刷新候选源（不动主源，只记其他源地址）。"""
+    exist = [i for i in items if i.get("kind") != "telegram" and i.get("url")]
+    if not exist:
+        return 0
+    log("")
+    log(f"刷新候选源：{len(exist)} 条…")
+    lock = threading.Lock()
+    done = [0]
+
+    def _one(it: dict) -> None:
+        with contextlib.suppress(Exception):
+            refresh_sources(it, cfg)
+        with lock:
+            done[0] += 1
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(workers))) as pool:
+        list(pool.map(_one, exist))
+    extra = sum(1 for i in exist if i.get("sources"))
+    log(f"  完成：{extra} 条找到了同一部剧的其他源")
+    if persist:
+        save_config(cfg, keep_disk_settings=True)
+    return extra
+
+
+def normalize_chat_ref(raw: str) -> str:
+    """把用户填的频道写法统一成 tgsearch 认得的样子。
+
+    认这几种：`@用户名`、纯用户名、`t.me/xxx`、`https://t.me/xxx`、
+    `t.me/c/123/456`（私有群消息链接 → -100123）、数字 ID（含 -100…）。
+    """
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"^https?://", "", s, flags=re.I).strip().rstrip("/")
+    low = s.lower()
+    if low.startswith("telegram.me/"):
+        s = "t.me/" + s[len("telegram.me/"):]
+        low = s.lower()
+    if low.startswith("t.me/"):
+        tail = s[5:]
+        m = re.fullmatch(r"c/(\d+)(?:/\d+)?", tail, flags=re.I)
+        if m:
+            return "-100" + m.group(1)      # 私有群的 t.me/c 链接换成内部 ID
+        m = re.fullmatch(r"s/(\d+)", tail, flags=re.I)
+        if m:
+            return "-100" + m.group(1)      # 频道消息短链
+        return "t.me/" + tail
+    if s.startswith("@"):
+        return s
+    if re.fullmatch(r"-?\d+", s):
+        return s
+    if re.fullmatch(r"[A-Za-z0-9_]{3,64}", s):
+        return "@" + s                      # 纯用户名补 @
+    return s
+
+
+def find_local_movie(name: str, cfg: dict,
+                     say: Optional[Callable] = None) -> Optional[dict]:
+    """成片库里有没有同一部剧的旧成片（有就带上路径和集数，接着往后续集）。"""
+    library = Path(cfg["settings"].get("library_dir") or "")
+    if not library.exists():
+        return None
+    best = None
+    for row in scan_library(library):
+        score = score_title(name, row["name"])
+        if score >= 0.86 and (best is None or score > best["score"]):
+            best = dict(row, score=score)
+    if best and say:
+        say(f"  成片库里有：{best['name']}（到第 {best['end']} 集）")
+    return best
+
+
+def _tg_search_candidates(chat: str, name: str, cfg: dict, say: Callable,
+                          max_candidates: int = 8, query_limit: int = 4) -> list[dict]:
+    """在指定频道里按剧名搜，把命中的**每一部**都列成候选（不是只留一条）。
+
+    一个词常常同时命中部剧，或者同一部的正式版和「…黄果版」；只返回第一条的话
+    用户就只看到一个候选、没法挑。这里按正文剧名分组，每组一条候选、带集数区间。
+    关键词先用全名，搜不到再逐级去尾巴；几条一起塞进同一 tgsearch 进程并发跑
+    （会话库只能被一个进程打开，并发只能在进程内做）。
+    """
+    limit = int(cfg["settings"].get("telegram_search_limit") or 100)
+    seconds = int(cfg["settings"].get("telegram_search_timeout") or 60)
+    queries = _tg_queries(name)[:max(1, int(query_limit))]
+    if not queries:
+        return []
+    say(f"  在 Telegram 频道 {chat} 里搜「{queries[0]}」…")
+    with contextlib.suppress(Exception):
+        tg_prefetch_searches([(chat, q) for q in queries], cfg, say, jobs=3)
+
+    merged: dict[str, dict] = {}
+    chat_title = str(chat)
+    chat_id = ""
+    for query in queries:
+        try:
+            page = _tg_search(chat, query, cfg, limit, seconds)
+        except Exception as exc:      # noqa: BLE001
+            say(f"    搜不了：{exc}")
+            break
+        chat_title = str(page.get("chatTitle") or chat_title)
+        chat_id = page.get("chatId") or chat_id
+        if not page.get("hits"):
+            continue
+        for key, group in _tg_group_hits(page["hits"], name).items():
+            if not group["eps"]:
+                continue
+            slot = merged.setdefault(key, {"title": group["title"], "eps": {},
+                                           "query": query, "hits": 0})
+            _tg_merge_eps(slot["eps"], group["eps"])
+            slot["hits"] += int(group.get("hits") or 0)
+            if _tg_title_score(group["title"], name) > _tg_title_score(slot["title"], name):
+                slot["title"] = group["title"]
+        # 已经有名字完全对得上的，就不必再换词（换词是为了兜小编写错字，不是找更多版本）
+        if any(_tg_title_score(g["title"], name) >= 0.86 for g in merged.values()):
+            break
+
+    out: list[dict] = []
+    for group in merged.values():
+        eps = sorted(group["eps"])
+        if not eps:
+            continue
+        score = _tg_title_score(group["title"], name)
+        if score < 0.6:
+            continue
+        span = f"{eps[0]}–{eps[-1]} 集" if eps[0] != eps[-1] else f"仅第 {eps[0]} 集"
+        out.append({
+            "kind": "telegram", "chat": chat, "chat_title": chat_title,
+            "chat_id": chat_id, "query": group["query"],
+            "title": group["title"], "url": "",
+            "latest": max(eps), "episodes": len(eps), "score": score,
+            "source_label": "Telegram",
+            "detail": f"{chat_title}｜{span}（命中 {int(group['hits'])} 条）",
+        })
+    out.sort(key=lambda c: (-float(c["score"]), -int(c["latest"])))
+    if len(out) > 1:
+        say(f"    频道里有 {len(out)} 部相近的，逐条列出来自己挑")
+    return out[:max_candidates]
+
+
+def _tg_search_name(chat: str, name: str, cfg: dict,
+                    say: Callable) -> Optional[dict]:
+    """在指定频道里按剧名搜，返回最像的一条（内部走多候选，取第一条）。"""
+    cands = _tg_search_candidates(chat, name, cfg, say, max_candidates=1)
+    if not cands:
+        return None
+    top = cands[0]
+    say(f"    {top['chat_title']} 里有「{top['title']}」，到第 {top['latest']} 集")
+    return top
+
+
+def smart_search(title: str, cfg: dict, log: Optional[Callable] = None,
+                 max_candidates: int = 8, mode: str = "auto",
+                 chat: str = "") -> dict:
+    """只给一个剧名，把「这部剧在哪儿」找出来。添加条目时就靠它。
+
+    mode 决定去哪个资源库找：
+      `juhe`      —— 只搜聚合影库（默认，多片源一起搜）；
+      `telegram`  —— 只搜用户填的那个频道（`chat`，ID 或用户名都行）；
+      `auto`      —— 影库优先，一条像的都没有再去清单里已追的频道兜底。
+
+    1. 聚合影库搜全部片源：快（1 秒级），命中率高；
+    2. Telegram 只搜指定频道，或 auto 下搜清单里已有的频道（几十个频道逐个搜会被限速）；
+    3. 顺手在成片目录里找有没有同名旧成片：认出来才能接着往后续集。
+
+    返回 {"title", "candidates": [...], "local": {...}|None, "notes": [...]}
+    """
+    say = log or (lambda _m: None)
+    name = str(title or "").strip()
+    out: dict = {"title": name, "candidates": [], "local": None, "notes": [],
+                 "mode": (mode or "auto").lower(), "chat": ""}
+    if not name:
+        out["notes"].append("先填剧名")
+        return out
+    mode = out["mode"]
+
+    # 选了 Telegram：只在指定频道里搜，不去影库
+    if mode == "telegram":
+        chat_ref = normalize_chat_ref(chat)
+        if not chat_ref:
+            out["notes"].append("选了 Telegram 就要填频道 ID 或用户名（@名字 / t.me/xxx / -100…）")
+            return out
+        out["chat"] = chat_ref
+        cands = _tg_search_candidates(chat_ref, name, cfg, say,
+                                      max_candidates=max_candidates)
+        if cands:
+            out["candidates"].extend(cands)
+        else:
+            out["notes"].append(f"{chat_ref} 里没搜到「{name}」")
+        out["local"] = find_local_movie(name, cfg, say)
+        return out
+
+    # 1) 聚合影库（柚子 + 野果，以及以后接进来的源）
+    catalog = None
+    try:
+        catalog = juhe_catalog()
+    except Exception as exc:      # noqa: BLE001 - 影库挂了还可以走 Telegram
+        out["notes"].append(f"聚合影库加载失败：{exc}")
+    if catalog is not None:
+        seen: set[tuple[str, str]] = set()
+        found: list[tuple[float, object, object]] = []
+        for query in match_queries(name):
+            say(f"  在聚合影库搜「{query}」…")
+            best_here = 0.0
+            for page_no in (1, 2, 3):
+                try:
+                    pages = catalog.search_all(query, page=page_no)
+                except Exception as exc:      # noqa: BLE001
+                    say(f"    搜索失败：{exc}")
+                    break
+                total_pages = 1
+                for source, page, error in pages:
+                    if error:
+                        continue
+                    total_pages = max(total_pages, int(getattr(page, "pages", 1) or 1))
+                    for section in page.sections:
+                        for entry in section.items:
+                            score = round(score_title(name, entry.title), 4)
+                            if source.id == "youzi":
+                                score += 0.005
+                            best_here = max(best_here, score)
+                            key = (source.id, normalize_series_url(entry.url) or str(entry.url))
+                            if key in seen:
+                                continue
+                            seen.add(key)
+                            found.append((score, entry, source))
+                if best_here >= 0.86 or page_no >= total_pages:
+                    break
+            if best_here >= 0.99:
+                break
+        found.sort(key=lambda x: x[0], reverse=True)
+        for score, entry, source in found:
+            if score < 0.80 or len(out["candidates"]) >= max_candidates:
+                break
+            out["candidates"].append({
+                "kind": "youzi", "source": source.id,
+                "source_label": SRC_LABELS.get(source.id, source.id),
+                "title": entry.title,
+                "url": normalize_series_url(entry.url) or str(entry.url),
+                "score": score, "detail": SRC_LABELS.get(source.id, source.id),
+            })
+        if not out["candidates"]:
+            out["notes"].append(f"聚合影库没有「{name}」")
+        else:
+            say(f"  聚合影库找到 {len(out['candidates'])} 条相近的")
+
+    # 2) 兜底：只有 auto 才去清单里已追的频道搜（选了「聚合影库」就只查影库，不越界）
+    if mode != "juhe" and not out["candidates"]:
+        chats: list[str] = []
+        for it in cfg.get("items") or []:
+            if it.get("kind") == "telegram":
+                chat = str(it.get("telegram_chat") or "").strip()
+                if chat and chat not in chats:
+                    chats.append(chat)
+        if not chats:
+            out["notes"].append("清单里还没有 Telegram 频道，没法去那边兜底")
+        else:
+            say(f"  去 {len(chats)} 个 Telegram 频道里搜…")
+            tg_hits: list[dict] = []
+            for chat in chats[:6]:
+                try:
+                    # 兜底只搜全名（关键词别铺太开，几十个频道会慢），但命中的每部都列出来
+                    cands = _tg_search_candidates(chat, name, cfg, say,
+                                                  max_candidates=2, query_limit=1)
+                except Exception as exc:      # noqa: BLE001 - 单个频道失败不影响别的
+                    say(f"    {chat} 搜不了：{exc}")
+                    continue
+                for cand in cands:
+                    tg_hits.append(cand)
+                    say(f"    {cand['chat_title']} 里有「{cand['title']}」，"
+                        f"到第 {cand['latest']} 集")
+            # 几个频道都搜完再排：同一个剧名在不同频道里可能是两条不同的线，
+            # 挑最像的排前面，但都留给用户看一眼再决定（不替他猜）
+            tg_hits.sort(key=lambda c: (-float(c["score"]), -int(c.get("latest") or 0)))
+            out["candidates"].extend(tg_hits[:6])
+            if not tg_hits:
+                out["notes"].append("Telegram 那几个频道里也没搜到")
+
+    # 3) 成片库里有没有同名旧成片（有的话带上路径和集数，接着往后续）
+    out["local"] = find_local_movie(name, cfg, say)
+
+    return out
+
+
+def match_items(cfg: dict, log: Callable, progress: Optional[Callable] = None,
+                threshold: float = 0.86, persist: bool = True,
+                workers: int = 3) -> int:
+    """自动匹配剧集页：先把候选全收集起来打分，再做「一个条目只认一个地址」的分配。
+
+    这样「剧名」这种不写版本标记的候选不会被版本 aa 和 bb 同时抢走，
+    也不会出现两个本地条目追同一部、把内容混进同一个成片。
+    落定后还会把同一部剧在其他源上的地址存进候选池，检查时谁的集数最全用谁。
+    """
+    catalog = juhe_catalog()
+    items = cfg["items"]
+    targets = [i for i in items if i.get("kind") == "youzi" and not i.get("url")]
+    # Telegram 条目也搜一遍：聚合影库有这部剧时至少提示出来，方便改用按源追更
+    tg_targets = [i for i in items if i.get("kind") == "telegram" and not i.get("url")]
+    targets = targets + tg_targets
+    if not targets:
+        _refresh_existing_sources(cfg, items, log, workers, persist)
+        return 0
+    log_lock = threading.Lock()
+
+    def slog(msg: str = "") -> None:
+        with log_lock:
+            log(msg)
+
+    def collect(item: dict) -> tuple[dict, list[tuple[float, object, object]]]:
+        name = strip_season(item["name"]) or item["name"]
+        want_season = int(item.get("season") or 0)
+        found: list[tuple[float, object, object]] = []
+        for query in match_queries(name):
+            slog(f"  搜索「{query}」…")
+            best_here = 0.0
+            for page_no in (1, 2, 3):
+                try:
+                    # 搜全部已启用片源（柚子 + 野果）；柚子链路验证最久，平分时略优先
+                    pages = catalog.search_all(query, page=page_no)
+                except Exception as exc:  # noqa: BLE001
+                    slog(f"    搜索失败：{exc}")
+                    break
+                total_pages = 1
+                for source, page, error in pages:
+                    if error:
+                        continue
+                    total_pages = max(total_pages, int(getattr(page, "pages", 1) or 1))
+                    for section in page.sections:
+                        for entry in section.items:
+                            score = score_title(name, entry.title)
+                            title_season = season_from_name(entry.title)
+                            if want_season and title_season:
+                                score += 0.04 if title_season == want_season else -0.08
+                            if source.id == "youzi":
+                                score += 0.005
+                            score = round(score, 4)
+                            best_here = max(best_here, score)
+                            found.append((score, entry, source))
+                # 第一页就有够像的，或者已经到最后一页，就不再往下翻
+                if best_here >= 0.86 or page_no >= total_pages:
+                    break
+            if best_here >= 0.99:
+                break
+        return item, found
+
+    total = len(targets)
+    done = 0
+    pairs: list[tuple[float, dict, object, object]] = []
+    best_of: dict[str, float] = {}
+    if int(workers) > 1 and total >= 4:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=int(workers)) as pool:
+            futures = [pool.submit(collect, t) for t in targets]
+            for fut in concurrent.futures.as_completed(futures):
+                item, found = fut.result()
+                pairs.extend((s, item, e, src) for s, e, src in found)
+                if found:
+                    best_of[item["id"]] = max(best_of.get(item["id"], 0.0),
+                                              max(s for s, _e, _s in found))
+                done += 1
+                if progress:
+                    progress(done / total, f"匹配 {done}/{total}")
+    else:
+        for t in targets:
+            item, found = collect(t)
+            pairs.extend((s, item, e, src) for s, e, src in found)
+            if found:
+                best_of[item["id"]] = max(s for s, _e, _s in found)
+            done += 1
+            if progress:
+                progress(done / total, f"匹配 {done}/{total}")
+            slog(f"  已处理 {done}/{total}")
+
+    pairs.sort(key=lambda x: x[0], reverse=True)
+    # 按条目归并候选，用于给匹配成功的条目攒「同剧的其他源」
+    by_item: dict[str, list[tuple[float, object, object]]] = {}
+    for score, item, entry, source in pairs:
+        by_item.setdefault(item["id"], []).append((score, entry, source))
+    assigned: dict[str, tuple[float, object, object]] = {}
+    used_urls: set[tuple[str, str]] = set()
+    for score, item, entry, source in pairs:
+        if score < threshold:
+            break
+        if item["id"] in assigned:
+            continue
+        key = (source.id, normalize_series_url(entry.url) or str(entry.url))
+        if key in used_urls:
+            continue
+        if item.get("kind") == "telegram":
+            continue                     # 频道条目只做提示，不抢地址、不改来源类型
+        assigned[item["id"]] = (score, entry, source)
+        used_urls.add(key)
+
+    # Telegram 条目：聚合影库里有这部剧就写在备注里，改不改来源由用户决定
+    for item in tg_targets:
+        cand = [(s, e, src) for s, e, src in by_item.get(item["id"], []) if s >= 0.95]
+        if not cand:
+            continue
+        cand.sort(key=lambda x: -x[0])
+        score, entry, source = cand[0]
+        item["note"] = (f"聚合影库也有「{entry.title}」（{source.name}，相似度 {score:.2f}）；"
+                        f"想按源追更就把来源类型改成「聚合影库」")
+        log(f"    · 频道条目「{item['name']}」在 {source.name} 也有：{entry.title}")
+
+    matched = 0
+    for item in targets:
+        if item.get("kind") == "telegram":
+            continue                     # 上面已经写过提示，别覆盖成「未匹配」
+        hit = assigned.get(item["id"])
+        if hit:
+            score, entry, source = hit
+            item["url"] = entry.url
+            item["source_id"] = source.id
+            # 不改条目名：本地成片名是资产，站点标题只作为对照记下来
+            item["source_title"] = entry.title
+            need_confirm = score < 0.95
+            if need_confirm:
+                # 站内没写版本标记时，「默认版」归谁要看同系列还得剩几条：
+                # 兄弟们都已各自匹配到别处 → 剩下唯一可能，可以认定；
+                # 还有兄弟空着 → 说不清是 aa 还是 bb，先不启用，交给人核对。
+                base = _title_base(item.get("name", ""))
+                siblings = [o for o in items
+                            if o is not item and o.get("kind") == "youzi"
+                            and _title_base(o.get("name", "")) == base]
+                free = [o for o in siblings if o["id"] not in assigned]
+                if free:
+                    item["enabled"] = False
+                    item["note"] = (f"疑似「{entry.title}」（{source.name}，相似度 {score:.2f}）"
+                                    f"，同系列还有 {len(free)} 条没匹配上，默认版归属不确定，"
+                                    f"请核对后在界面启用")
+                    log(f"    ? 疑似 {entry.title}（{score:.2f}），同系列有歧义，未自动启用")
+                    continue
+                item["enabled"] = True
+                item["note"] = (f"按默认版匹配「{entry.title}」（{source.name}，相似度 {score:.2f}）"
+                                f"，建议核对一眼")
+                matched += 1
+                log(f"    ≈ 默认版 {entry.title}（{score:.2f}）")
+                continue
+            if not item.get("enabled"):
+                item["enabled"] = True
+            item["note"] = f"自动匹配到「{entry.title}」（{source.name}，相似度 {score:.2f}）"
+            # 同一部剧在其他源上的地址一并记下，检查时谁的集数最全用谁
+            alt: list[dict] = []
+            seen_keys = {(source.id, normalize_series_url(entry.url) or str(entry.url))}
+            for alt_score, alt_entry, alt_source in by_item.get(item["id"], []):
+                if alt_score < 0.95:
+                    continue
+                alt_url = normalize_series_url(alt_entry.url) or str(alt_entry.url)
+                alt_key = (alt_source.id, alt_url)
+                if alt_key in seen_keys:
+                    continue
+                seen_keys.add(alt_key)
+                alt.append({
+                    "source_id": alt_source.id,
+                    "source_name": getattr(alt_source, "name", "") or SRC_LABELS.get(alt_source.id, alt_source.id),
+                    "url": alt_url,
+                    "title": alt_entry.title,
+                })
+            item["sources"] = alt
+            item["sources_at"] = now_text()
+            matched += 1
+            log(f"    → {entry.title}（{source.name}，{score:.2f}）")
+            if alt:
+                names = "、".join(a["source_name"] for a in alt)
+                log(f"      同剧另有：{names}")
+        else:
+            top = f"最高 {best_of[item['id']]:.2f}" if best_of.get(item["id"]) else "无结果"
+            item["note"] = f"未自动匹配（{top}），请手动填剧集页"
+            log(f"    未匹配（{top}）")
+
+    # 已经绑好主源的条目也补一份候选池（不动主源）
+    _refresh_existing_sources(cfg, items, log, workers, persist=False)
+    if persist:
+        save_config(cfg, keep_disk_settings=True)
+    return matched

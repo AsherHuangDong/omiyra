@@ -1,0 +1,1803 @@
+# -*- coding: utf-8 -*-
+"""视频追更管家 · 客户端
+
+两件事：
+1. 维护追更清单（哪些剧、片源在哪、已经追到第几集）；
+2. 看运行过程和结果（进度、当前动作、逐部结果、实时日志、历史记录）。
+
+任务本身用独立进程启动（和计划任务同一个入口），所以关闭窗口不会中断运行；
+计划任务在后台跑的时候，打开本窗口同样能实时看到它在做什么。
+"""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import queue
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+import updater_core as core
+
+APP_TITLE = "视频追更管家"
+TASK_NAME = "视频追更管家"
+# 任务栏按 AUMID 分组：这个值要和桌面快捷方式的 System.AppUserModel.ID 一致，
+# 否则窗口会被并到「pythonw」那一组里，和聚合影库、视频无损合并混在一起。
+AUMID = "HuangDong.VideoUpdater"
+
+# 片源 id → 界面显示名（聚合影库里启用哪个源就显示哪个）
+SRC_NAMES = {"youzi": "柚子短剧", "yeguo": "野果短剧"}
+
+# 添加条目时可选的自定义资源库（显示文案 → core.smart_search 的 mode）
+RES_JUHE = "聚合影库（默认）"
+RES_TG = "Telegram 频道"
+RES_AUTO = "自动（影库→已追频道）"
+RES_MODES = {RES_JUHE: "juhe", RES_TG: "telegram", RES_AUTO: "auto"}
+
+STATUS_TEXT = {
+    "ok": "已最新",
+    "updated": "已更新",
+    "pending": "有新集",
+    "error": "失败",
+    "skip": "跳过",
+    "done": "完成",
+}
+STATUS_TAG = {"updated": "ok_row", "pending": "warn_row", "error": "bad_row", "skip": "skip_row"}
+
+
+def center_window(win: tk.Misc, width: int, height: int,
+                  parent: tk.Misc | None = None) -> None:
+    """把窗口摆到父窗口正中间；没有父窗口（或父窗口还没显示）就摆到屏幕正中。
+
+    Tk 新建窗口默认落在左上角（+0+0）：主窗口看起来像贴在屏幕角上，对话框还会
+    甩到离父窗口很远的地方。所有窗口统一走这里定位。
+
+    注意 Tk 的 `+x+y` 指的是窗口外框，而人眼看到的是客户区，中间差着标题栏和边框；
+    所以先摆一次，量出这段偏移再回退一次，客户区中心才和父窗口客户区中心重合。
+    """
+    win.update_idletasks()
+    sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+    px = py = 0
+    pw, ph = sw, sh
+    if parent is not None:
+        try:
+            pw, ph = parent.winfo_width(), parent.winfo_height()
+            px, py = parent.winfo_rootx(), parent.winfo_rooty()
+        except tk.TclError:
+            pw = ph = 0
+            px = py = 0
+        if pw <= 1 or ph <= 1:
+            pw, ph = sw, sh
+            px = py = 0
+    x = px + (pw - width) // 2
+    y = py + (ph - height) // 2
+    win.geometry(f"{width}x{height}+{x}+{y}")
+    win.update_idletasks()
+    try:
+        dx = win.winfo_rootx() - x
+        dy = win.winfo_rooty() - y
+    except tk.TclError:
+        dx = dy = 0
+    if dx or dy:
+        x, y = x - dx, y - dy
+    # 别把标题栏推到屏幕外（父窗口贴着屏幕边、或窗口比屏幕还宽时）
+    x = max(0, min(x, max(0, sw - width)))
+    y = max(0, min(y, max(0, sh - height)))
+    win.geometry(f"{width}x{height}+{x}+{y}")
+
+    def _fine_tune() -> None:
+        """窗口真正显示出来后再对一次：没 map 的时候量不出标题栏有多高。"""
+        try:
+            if not win.winfo_exists():
+                return
+            cur_x, cur_y = win.winfo_rootx(), win.winfo_rooty()
+            gm = win.wm_geometry()
+        except tk.TclError:
+            return
+        tx = px + (pw - width) // 2
+        ty = py + (ph - height) // 2
+        ddx, ddy = cur_x - tx, cur_y - ty
+        if abs(ddx) <= 2 and abs(ddy) <= 2:
+            return
+        parts = gm.replace("x", "+").split("+")
+        if len(parts) != 4:
+            return
+        try:
+            gx, gy = int(parts[2]), int(parts[3])
+        except ValueError:
+            return
+        win.geometry(f"{width}x{height}+{max(0, gx - ddx)}+{max(0, gy - ddy)}")
+
+    with contextlib.suppress(tk.TclError):
+        win.after(20, _fine_tune)
+
+
+def enable_dpi() -> None:
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+
+
+def enable_aumid() -> None:
+    """给本进程一个独立的任务栏身份，避免和别的 pythonw 程序挤在一个图标里。"""
+    if os.name != "nt":
+        return
+    with contextlib.suppress(Exception):
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(AUMID)
+
+
+def current_aumid() -> str:
+    """读回本进程的 AUMID，用来确认任务栏身份真的生效（--diag 用）。"""
+    if os.name != "nt":
+        return ""
+    import ctypes
+    buf = ctypes.c_wchar_p()
+    hr = ctypes.windll.shell32.GetCurrentProcessExplicitAppUserModelID(ctypes.byref(buf))
+    if hr != 0:
+        return f"(读取失败 hr=0x{hr & 0xFFFFFFFF:08x})"
+    value = buf.value or ""
+    with contextlib.suppress(Exception):
+        ctypes.windll.ole32.CoTaskMemFree(buf)
+    return value
+
+
+def parse_time(text: str) -> datetime | None:
+    try:
+        return datetime.strptime(text, "%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return None
+
+
+class App:
+    def __init__(self, root: tk.Tk, initial_tab: str = "monitor") -> None:
+        self.root = root
+        self.initial_tab = initial_tab
+        self.cfg = core.load_config()
+        self.state = core.load_state()
+        self.log_path: Path | None = None
+        self.log_offset = 0
+        self.log_lines = 0
+        self.last_items_sig = ""
+        self.last_runs_sig = ""
+        self.stop_requested_at = 0.0
+
+        root.title(APP_TITLE)
+        center_window(root, 1180, 820)
+        root.minsize(1000, 660)
+        icon = core.RES_DIR / "icon.ico"
+        if icon.exists():
+            try:
+                root.iconbitmap(str(icon))
+            except Exception:
+                pass
+
+        self._build_style()
+        self._build_ui()
+        self.refresh_table()
+        self.refresh_history()
+        self._tail_log(first=True)
+        self.poll()
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+        if not self.cfg["items"]:
+            root.after(400, self.first_run)
+
+    # ------------------------------------------------------------------ 样式
+    def _build_style(self) -> None:
+        style = ttk.Style()
+        try:
+            style.theme_use("vista")
+        except Exception:
+            pass
+        base = ("Microsoft YaHei UI", 10)
+        style.configure(".", font=base)
+        style.configure("Title.TLabel", font=("Microsoft YaHei UI", 18, "bold"))
+        style.configure("Sub.TLabel", foreground="#6b7280")
+        style.configure("Hint.TLabel", foreground="#6b7280", font=("Microsoft YaHei UI", 9))
+        style.configure("Name.TLabel", font=("Microsoft YaHei UI", 13, "bold"))
+        style.configure("Badge.TLabel", font=("Microsoft YaHei UI", 10, "bold"))
+        style.configure("Treeview", rowheight=30, font=base)
+        style.configure("Treeview.Heading", font=("Microsoft YaHei UI", 10, "bold"))
+        style.configure("Accent.TButton", font=("Microsoft YaHei UI", 10, "bold"))
+        style.configure("Stop.TButton", font=("Microsoft YaHei UI", 10, "bold"))
+
+    # ------------------------------------------------------------------ 界面
+    def _build_ui(self) -> None:
+        outer = ttk.Frame(self.root, padding=(14, 10))
+        outer.pack(fill="both", expand=True)
+
+        head = ttk.Frame(outer)
+        head.pack(fill="x")
+        ttk.Label(head, text=APP_TITLE, style="Title.TLabel").pack(side="left")
+        ttk.Label(head, text="每天检查新集，下载后并回原来的成片，位置和命名都不变",
+                  style="Sub.TLabel").pack(side="left", padx=(14, 0), pady=(6, 0))
+        self.badge = ttk.Label(head, text="○ 空闲", style="Badge.TLabel", foreground="#6b7280")
+        self.badge.pack(side="right", pady=(6, 0))
+
+        paths = ttk.Frame(outer)
+        paths.pack(fill="x", pady=(10, 4))
+        ttk.Label(paths, text="成片目录").pack(side="left")
+        self.library_var = tk.StringVar(value=self.cfg["settings"]["library_dir"])
+        ttk.Entry(paths, textvariable=self.library_var, width=32).pack(side="left", padx=(6, 4))
+        ttk.Button(paths, text="选择", width=5, command=self.pick_library).pack(side="left")
+        ttk.Label(paths, text="素材目录").pack(side="left", padx=(16, 0))
+        self.material_var = tk.StringVar(value=self.cfg["settings"]["material_dir"])
+        ttk.Entry(paths, textvariable=self.material_var, width=34).pack(side="left", padx=(6, 4))
+        ttk.Button(paths, text="选择", width=5, command=self.pick_material).pack(side="left")
+
+        toolbar = ttk.Frame(outer)
+        toolbar.pack(fill="x", pady=(8, 6))
+        self.btn_scan = ttk.Button(toolbar, text="扫描成片库", command=self.scan_library)
+        self.btn_scan.pack(side="left")
+        self.btn_match = ttk.Button(toolbar, text="自动匹配片源", command=self.match_sources)
+        self.btn_match.pack(side="left", padx=(6, 0))
+        ttk.Separator(toolbar, orient="vertical").pack(side="left", fill="y", padx=10)
+        self.btn_add = ttk.Button(toolbar, text="添加", command=self.add_item)
+        self.btn_add.pack(side="left")
+        self.btn_edit = ttk.Button(toolbar, text="编辑", command=self.edit_item)
+        self.btn_edit.pack(side="left", padx=(6, 0))
+        self.btn_del = ttk.Button(toolbar, text="删除", command=self.delete_item)
+        self.btn_del.pack(side="left", padx=(6, 0))
+        ttk.Separator(toolbar, orient="vertical").pack(side="left", fill="y", padx=10)
+        self.btn_run = ttk.Button(toolbar, text="开始追更", style="Accent.TButton",
+                                  command=lambda: self.start_task(check_only=False))
+        self.btn_run.pack(side="left")
+        self.btn_check = ttk.Button(toolbar, text="只检查", command=lambda: self.start_task(check_only=True))
+        self.btn_check.pack(side="left", padx=(6, 0))
+        self.btn_stop = ttk.Button(toolbar, text="停止", style="Stop.TButton", command=self.stop_task)
+        self.btn_stop.pack(side="left", padx=(6, 0))
+        self.btn_task = ttk.Button(toolbar, text="设置每日定时", command=self.setup_daily)
+        self.btn_task.pack(side="right")
+        self.btn_logdir = ttk.Button(toolbar, text="打开日志目录", command=self.open_log_dir)
+        self.btn_logdir.pack(side="right", padx=(0, 6))
+
+        self.status_var = tk.StringVar()
+        ttk.Label(outer, textvariable=self.status_var, style="Hint.TLabel").pack(
+            side="bottom", fill="x", pady=(6, 0), anchor="w")
+
+        self.nb = ttk.Notebook(outer)
+        self.nb.pack(fill="both", expand=True, pady=(4, 0))
+
+        self.tab_list = ttk.Frame(self.nb, padding=(0, 8))
+        self.tab_monitor = ttk.Frame(self.nb, padding=(0, 8))
+        self.tab_history = ttk.Frame(self.nb, padding=(0, 8))
+        self.nb.add(self.tab_list, text="追更清单")
+        self.nb.add(self.tab_monitor, text="运行监控")
+        self.nb.add(self.tab_history, text="运行历史")
+
+        self._build_list_tab()
+        self._build_monitor_tab()
+        self._build_history_tab()
+        self._sync_buttons(False)
+        tabs = {"list": self.tab_list, "monitor": self.tab_monitor, "history": self.tab_history}
+        self.nb.select(tabs.get(self.initial_tab, self.tab_monitor))
+        self.root.after(1200, self._startup_reconcile)
+        self.root.after(2600, self._silent_gc)
+
+    def _startup_reconcile(self) -> None:
+        """启动时对一次账：成片被改名/挪动过就跟着更新，不用等用户手动扫描。"""
+        try:
+            merged = core.dedupe_items(self.cfg)
+            changes = core.reconcile_items(self.cfg)
+        except Exception:  # noqa: BLE001
+            return
+        if not changes and not merged:
+            return
+        core.save_config(self.cfg)
+        self.refresh_table()
+        bits = []
+        if changes:
+            names = "、".join(Path(c["new"]).name for c in changes[:2])
+            bits.append(f"成片位置已更新（{names}{' 等' + str(len(changes)) + ' 条' if len(changes) > 2 else ''}）")
+        if merged:
+            bits.append(f"合并了 {len(merged)} 条重复条目")
+        self.status_var.set("；".join(bits))
+
+    # ---------------------------------------------------------------- 清单页
+    def _build_list_tab(self) -> None:
+        frame = ttk.Frame(self.tab_list)
+        frame.pack(fill="both", expand=True)
+        columns = ("enabled", "name", "kind", "have", "latest", "source", "result")
+        self.tree = ttk.Treeview(frame, columns=columns, show="headings", selectmode="browse")
+        headings = {
+            "enabled": ("启用", 50, "center"),
+            "name": ("剧名", 250, "w"),
+            "kind": ("来源", 120, "w"),
+            "have": ("本地", 62, "center"),
+            "latest": ("源最新", 70, "center"),
+            "source": ("片源 / 频道", 250, "w"),
+            "result": ("上次结果", 270, "w"),
+        }
+        for key, (text, width, anchor) in headings.items():
+            self.tree.heading(key, text=text)
+            self.tree.column(key, width=width, anchor=anchor,
+                             stretch=(key in ("name", "source", "result")))
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scroll.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        self.tree.bind("<Double-1>", lambda e: self.edit_item())
+        self.tree.tag_configure("off", foreground="#9ca3af")
+        self.tree.tag_configure("behind", foreground="#b45309")
+
+    # ---------------------------------------------------------------- 监控页
+    def _build_monitor_tab(self) -> None:
+        page = self.tab_monitor
+
+        card = ttk.LabelFrame(page, text="本次运行", padding=(12, 8))
+        card.pack(fill="x")
+
+        row1 = ttk.Frame(card)
+        row1.pack(fill="x")
+        self.cur_name = ttk.Label(row1, text="没有正在运行的任务", style="Name.TLabel")
+        self.cur_name.pack(side="left")
+        self.cur_pos = ttk.Label(row1, text="", style="Hint.TLabel")
+        self.cur_pos.pack(side="left", padx=(10, 0), pady=(6, 0))
+        self.cur_clock = ttk.Label(row1, text="", style="Hint.TLabel")
+        self.cur_clock.pack(side="right", pady=(6, 0))
+
+        self.pb_total = ttk.Progressbar(card, maximum=1000, value=0)
+        self.pb_total.pack(fill="x", pady=(8, 4))
+
+        row2 = ttk.Frame(card)
+        row2.pack(fill="x")
+        ttk.Label(row2, text="当前条目", style="Hint.TLabel").pack(side="left")
+        self.pb_item = ttk.Progressbar(row2, maximum=1000, value=0, length=240)
+        self.pb_item.pack(side="left", padx=(6, 12))
+        self.action_var = tk.StringVar(value="空闲")
+        ttk.Label(row2, textvariable=self.action_var).pack(side="left")
+
+        self.stats_var = tk.StringVar(value="")
+        ttk.Label(card, textvariable=self.stats_var, style="Hint.TLabel").pack(anchor="w", pady=(6, 0))
+
+        paned = ttk.PanedWindow(page, orient="vertical")
+        paned.pack(fill="both", expand=True, pady=(10, 0))
+
+        res_frame = ttk.LabelFrame(paned, text="逐部结果", padding=(6, 4))
+        columns = ("status", "name", "have", "latest", "new", "message")
+        self.res_tree = ttk.Treeview(res_frame, columns=columns, show="headings", height=8)
+        for key, (text, width, anchor) in {
+            "status": ("状态", 70, "center"),
+            "name": ("剧名", 230, "w"),
+            "have": ("本地", 70, "center"),
+            "latest": ("源最新", 80, "center"),
+            "new": ("新增集", 60, "center"),
+            "message": ("说明", 400, "w"),
+        }.items():
+            self.res_tree.heading(key, text=text)
+            self.res_tree.column(key, width=width, anchor=anchor,
+                                 stretch=(key in ("name", "message")))
+        res_scroll = ttk.Scrollbar(res_frame, orient="vertical", command=self.res_tree.yview)
+        self.res_tree.configure(yscrollcommand=res_scroll.set)
+        self.res_tree.pack(side="left", fill="both", expand=True)
+        res_scroll.pack(side="right", fill="y")
+        self.res_tree.tag_configure("ok_row", foreground="#15803d")
+        self.res_tree.tag_configure("warn_row", foreground="#b45309")
+        self.res_tree.tag_configure("bad_row", foreground="#b91c1c")
+        self.res_tree.tag_configure("skip_row", foreground="#a16207")
+
+        log_frame = ttk.LabelFrame(paned, text="实时日志", padding=(6, 4))
+        self.log_text = tk.Text(log_frame, height=10, wrap="none", font=("Consolas", 9),
+                                background="#fbfbfd", relief="flat")
+        log_scroll = ttk.Scrollbar(log_frame, orient="vertical", command=self.log_text.yview)
+        self.log_text.configure(yscrollcommand=log_scroll.set, state="disabled")
+        self.log_text.pack(side="left", fill="both", expand=True)
+        log_scroll.pack(side="right", fill="y")
+
+        paned.add(res_frame, weight=3)
+        paned.add(log_frame, weight=2)
+
+    # ---------------------------------------------------------------- 历史页
+    def _build_history_tab(self) -> None:
+        page = self.tab_history
+        paned = ttk.PanedWindow(page, orient="horizontal")
+        paned.pack(fill="both", expand=True)
+
+        left = ttk.Frame(paned)
+        columns = ("time", "mode", "total", "updated", "new", "failed")
+        self.hist_tree = ttk.Treeview(left, columns=columns, show="headings", selectmode="browse")
+        for key, (text, width, anchor) in {
+            "time": ("开始时间", 150, "w"),
+            "mode": ("模式", 90, "w"),
+            "total": ("检查", 60, "center"),
+            "updated": ("更新", 60, "center"),
+            "new": ("新增集", 70, "center"),
+            "failed": ("失败", 60, "center"),
+        }.items():
+            self.hist_tree.heading(key, text=text)
+            self.hist_tree.column(key, width=width, anchor=anchor, stretch=(key == "time"))
+        hist_scroll = ttk.Scrollbar(left, orient="vertical", command=self.hist_tree.yview)
+        self.hist_tree.configure(yscrollcommand=hist_scroll.set)
+        self.hist_tree.pack(side="left", fill="both", expand=True)
+        hist_scroll.pack(side="right", fill="y")
+        self.hist_tree.bind("<<TreeviewSelect>>", lambda e: self.show_run_detail())
+
+        right = ttk.LabelFrame(paned, text="这次运行的明细", padding=(6, 4))
+        self.detail_text = tk.Text(right, wrap="word", font=("Microsoft YaHei UI", 9),
+                                   background="#fbfbfd", relief="flat")
+        det_scroll = ttk.Scrollbar(right, orient="vertical", command=self.detail_text.yview)
+        self.detail_text.configure(yscrollcommand=det_scroll.set, state="disabled")
+        self.detail_text.pack(side="left", fill="both", expand=True)
+        det_scroll.pack(side="right", fill="y")
+
+        paned.add(left, weight=2)
+        paned.add(right, weight=3)
+        self.runs_cache: list[dict] = []
+
+    # ------------------------------------------------------------------ 清单
+    @staticmethod
+    def _sort_key(item: dict) -> tuple:
+        """要更新的排最前，启用为否的一律压到最后。"""
+        enabled = 1 if item.get("enabled") else 0
+        have = int(item.get("have_upto") or 0)
+        latest = int(item.get("source_latest") or 0)
+        behind = 1 if (enabled and latest and latest > have) else 0
+        gap = (latest - have) if behind else 0
+        return (0 if enabled else 1, 0 if behind else 1, -gap,
+                (item.get("name") or ""))
+
+    def refresh_table(self) -> None:
+        self.tree.delete(*self.tree.get_children())
+        for item in sorted(self.cfg["items"], key=self._sort_key):
+            if item.get("kind") == "telegram":
+                kind = "Telegram"
+            else:
+                sid = (item.get("source_id") or "youzi").strip()
+                kind = SRC_NAMES.get(sid, sid)
+                # 还有同剧的其他源时标出来：检查时会比集数，谁的集数最全用谁
+                alts = item.get("sources") or []
+                if alts:
+                    kind = f"{kind} +{len(alts)}"
+            source = item.get("url") or item.get("telegram_chat") or "（未填来源）"
+            if item.get("kind") == "telegram":
+                source = f"{source} · {item.get('match') or '全部视频'}"
+            elif source.startswith("http"):
+                source = re.sub(r"^https?://", "", source).rstrip("/")
+            have = int(item.get("have_upto") or 0)
+            latest = int(item.get("source_latest") or 0)
+            latest_text = f"{latest} 集" if latest else "未查到"
+            behind = bool(latest) and latest > have
+            tags = []
+            if not item.get("enabled"):
+                tags.append("off")
+            if behind:
+                tags.append("behind")
+            self.tree.insert("", "end", iid=item["id"], values=(
+                "是" if item.get("enabled") else "否",
+                item.get("name") or "",
+                kind,
+                f"{have} 集",
+                latest_text,
+                source,
+                # 还没跑过检查时，把备注（比如自动匹配的「疑似…请核对」）显示出来
+                item.get("last_result") or item.get("note") or "",
+            ), tags=tuple(tags))
+
+    def selected_item(self):
+        sel = self.tree.selection()
+        if not sel:
+            return None
+        for item in self.cfg["items"]:
+            if item["id"] == sel[0]:
+                return item
+        return None
+
+    def _sync_settings(self) -> None:
+        self.cfg["settings"]["library_dir"] = self.library_var.get().strip()
+        self.cfg["settings"]["material_dir"] = self.material_var.get().strip()
+        core.save_config(self.cfg)
+
+    def pick_library(self) -> None:
+        folder = filedialog.askdirectory(title="选择成片目录", initialdir=self.library_var.get() or None)
+        if folder:
+            self.library_var.set(folder)
+            self._sync_settings()
+
+    def pick_material(self) -> None:
+        folder = filedialog.askdirectory(title="选择素材目录", initialdir=self.material_var.get() or None)
+        if folder:
+            self.material_var.set(folder)
+            self._sync_settings()
+
+    # ------------------------------------------------------------------ 动作
+    def _guard_running(self) -> bool:
+        pid = core.running_pid()
+        if pid:
+            messagebox.showinfo(APP_TITLE,
+                                f"任务正在运行（PID {pid}），清单暂时不能改。\n"
+                                "在「运行监控」里可以看到它的进度；需要修改清单请先停止任务。")
+            self.nb.select(self.tab_monitor)
+            return True
+        return False
+
+    def scan_library(self) -> None:
+        if self._guard_running():
+            return
+        self._sync_settings()
+        library = Path(self.library_var.get())
+        if not library.exists():
+            messagebox.showerror(APP_TITLE, f"成片目录不存在：\n{library}")
+            return
+        found = core.scan_library(library)
+        # 先把改名/挪动的成片接回原条目，再把改名留下的重复条目合成一条，
+        # 否则同一个文件会被记成两条
+        merged = core.dedupe_items(self.cfg)
+        reconciled = core.reconcile_items(self.cfg, library)
+        existing = {(i["name"], int(i.get("season") or 1)): i for i in self.cfg["items"]}
+        taken = {str(Path(i["merged_file"]).resolve())
+                 for i in self.cfg["items"] if i.get("merged_file")}
+        added = 0
+        for row in found:
+            if str(Path(row["path"]).resolve()) in taken:
+                continue
+            key = (row["name"], row["season"])
+            if key in existing:
+                item = existing[key]
+                item["merged_file"] = row["path"]
+                item["have_upto"] = max(int(item.get("have_upto") or 0), row["end"])
+                item["output_dir"] = item.get("output_dir") or str(Path(row["path"]).parent)
+                continue
+            item = core.new_item(row["name"], merged_file=row["path"], have_upto=row["end"],
+                                 output_dir=str(Path(row["path"]).parent), season=row["season"],
+                                 note="从成片库扫描生成")
+            self.cfg["items"].append(item)
+            existing[key] = item
+            added += 1
+        core.save_config(self.cfg)
+        self.refresh_table()
+        tip = f"识别 {len(found)} 部成片，新增 {added} 条。"
+        if merged:
+            tip += f"\n另外合并了 {len(merged)} 条重复条目（改名前后各一条）。"
+        if reconciled:
+            tip += f"\n另有 {len(reconciled)} 条按磁盘上的新文件名更新了位置。"
+        messagebox.showinfo(APP_TITLE, tip)
+        if added and not any(i.get("url") for i in self.cfg["items"] if i.get("kind") != "telegram"):
+            if messagebox.askyesno(APP_TITLE, f"新增 {added} 条追更条目。\n现在自动匹配它们的剧集页链接吗？"):
+                self.match_sources()
+
+    def match_sources(self) -> None:
+        if self._guard_running():
+            return
+        if not self.cfg["items"]:
+            messagebox.showinfo(APP_TITLE, "清单还是空的，先点「扫描成片库」。")
+            return
+        self._sync_settings()
+        self.nb.select(self.tab_monitor)
+        self.cur_name.configure(text="自动匹配片源")
+        self.pb_total.configure(value=0)
+        self.action_var.set("准备中…")
+
+        import threading
+
+        def work() -> None:
+            try:
+                core.match_items(self.cfg, lambda m: None, None)
+                self.root.after(0, self._match_done, None)
+            except Exception as exc:  # noqa: BLE001
+                self.root.after(0, self._match_done, str(exc))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _match_done(self, error: str | None) -> None:
+        self.refresh_table()
+        if error:
+            messagebox.showerror(APP_TITLE, f"自动匹配失败：{error}")
+        else:
+            matched = sum(1 for i in self.cfg["items"] if i.get("url") or i.get("telegram_chat"))
+            messagebox.showinfo(APP_TITLE, f"自动匹配完成，当前共有 {matched} 条填好片源。")
+
+    def _focus_item(self, item_id: str) -> None:
+        """在清单里选中某一条并滚到眼前。"""
+        try:
+            if self.tree.exists(item_id):
+                self.tree.selection_set(item_id)
+                self.tree.focus(item_id)
+                self.tree.see(item_id)
+        except tk.TclError:
+            pass
+
+    def add_item(self) -> None:
+        """只填剧名：先去聚合影库找，没有再在已追的 Telegram 频道里找。
+
+        加完直接开跑这一条（检查→下载→合并），不用再点「开始追更」；
+        清单里已经有同一部剧时不再重复添加，改成追更已有那条。
+        """
+        if self._guard_running():
+            return
+        dlg = SmartAddDialog(self.root, self.cfg)
+        if not dlg.result:
+            return
+        new = dlg.result
+        name = (new.get("name") or "").strip()
+        dup, score = core.find_same_item(self.cfg, name, int(new.get("season") or 1))
+        if dup:
+            have = int(dup.get("have_upto") or 0)
+            state_text = f"本地已到第 {have} 集" if have else "本地还没有集数"
+            self.refresh_table()
+            self._focus_item(dup["id"])
+            messagebox.showinfo(
+                APP_TITLE,
+                f"「{dup.get('name')}」已经在清单里了（{state_text}），没有重复添加。\n\n"
+                f"要给它加别的片源就点「编辑」在条目里加；\n"
+                f"现在直接开始追更这一条。",
+                parent=self.root)
+            self.start_task(check_only=False, only_id=dup["id"])
+            return
+        self.cfg["items"].append(new)
+        core.save_config(self.cfg)
+        self.refresh_table()
+        self._focus_item(new["id"])
+        self.status_var.set(f"已添加「{name}」，正在检查并追更…")
+        self.start_task(check_only=False, only_id=new["id"])
+
+    def edit_item(self) -> None:
+        item = self.selected_item()
+        if not item:
+            messagebox.showinfo(APP_TITLE, "先在列表里选一条。")
+            return
+        if self._guard_running():
+            return
+        dlg = ItemDialog(self.root, item, self.cfg)
+        if dlg.result:
+            core.save_config(self.cfg)
+            self.refresh_table()
+
+    def delete_item(self) -> None:
+        item = self.selected_item()
+        if not item:
+            return
+        if self._guard_running():
+            return
+        if not messagebox.askyesno(APP_TITLE, f"从清单里删除「{item['name']}」？\n（不会删除任何视频文件）"):
+            return
+        self.cfg["items"] = [i for i in self.cfg["items"] if i["id"] != item["id"]]
+        core.save_config(self.cfg)
+        self.refresh_table()
+
+    # ------------------------------------------------------------ 启动/停止
+    def start_task(self, check_only: bool, only_id: str = "") -> None:
+        pid = core.running_pid()
+        if pid:
+            messagebox.showinfo(APP_TITLE, f"已经有一个任务在跑（PID {pid}）。\n在「运行监控」里能看到它。")
+            self.nb.select(self.tab_monitor)
+            return
+        enabled = [i for i in self.cfg["items"] if i.get("enabled")]
+        if only_id:
+            enabled = [i for i in self.cfg["items"] if i["id"] == only_id] or enabled
+        if not enabled:
+            messagebox.showinfo(APP_TITLE, "没有启用的条目。先编辑条目并勾选「启用」。")
+            return
+        self._sync_settings()
+
+        # 文件名在资源管理器里改过的话，先对账再跑，否则会守着不存在的旧路径
+        try:
+            merged = core.dedupe_items(self.cfg)
+            changed = core.reconcile_items(self.cfg)
+            if merged or changed:
+                core.save_config(self.cfg)
+                self.refresh_table()
+        except Exception:  # noqa: BLE001
+            pass
+
+        # exe 版自己就是解释器 + 脚本；源码版起 pythonw 跑 video_updater.py
+        args = core.engine_cmd()
+        if only_id:
+            args += ["--item", only_id]
+        if check_only:
+            args.append("--check")
+        try:
+            subprocess.Popen(args, cwd=str(core.TOOL_DIR),
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                             close_fds=True)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror(APP_TITLE, f"启动失败：{exc}")
+            return
+
+        self.nb.select(self.tab_monitor)
+        if not check_only:
+            reusable = sum(1 for i in enabled
+                           if core.cached_check_result(i, self.cfg) is not None)
+            if reusable:
+                self.status_var.set(
+                    f"刚查过，{reusable} 条直接用上次结果（{core.reuse_minutes(self.cfg)} 分钟内有效），"
+                    f"不再重新检查，只把有新集的下载合并")
+        self.action_var.set("正在启动…")
+        self.cur_name.configure(text="正在启动任务")
+        self.pb_total.configure(value=0)
+        self.pb_item.configure(value=0)
+        self.stats_var.set("")
+        self.last_items_sig = ""
+        self.root.after(800, self.poll_once_soon)
+
+    def poll_once_soon(self) -> None:
+        self._tail_log()
+
+    def stop_task(self) -> None:
+        pid = core.running_pid()
+        if not pid:
+            messagebox.showinfo(APP_TITLE, "现在没有正在运行的任务。")
+            return
+        if not messagebox.askyesno(APP_TITLE,
+                                   "停止会中断当前的下载或合并。\n"
+                                   "已下载的素材和旧成片都会保留，下次运行会继续补做。\n\n确定停止？"):
+            return
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                       capture_output=True,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        self.stop_requested_at = time.time()
+        self.action_var.set("正在停止…")
+
+    def setup_daily(self) -> None:
+        # 计划任务实际在跑的时间才是真相：设置被旧进程盖回去过，这里也自愈回真实时间
+        current = query_task_time() or self.cfg["settings"].get("daily_time") or "09:00"
+        value = SimpleAsk(self.root, "每日定时", "每天几点自动检查？（24 小时制，例如 09:00）", current)
+        if value is None:
+            return
+        value = value.strip()
+        if not re_time(value):
+            messagebox.showerror(APP_TITLE, "时间格式不对，请填 09:00 这种。")
+            return
+        ok, message = register_task(value)
+        if not ok:
+            messagebox.showerror(APP_TITLE, f"定时任务创建失败：\n{message}")
+            return
+        # 先落磁盘再回读确认：引擎收尾写回会保留磁盘 settings，不会再把它盖回旧值
+        self.cfg["settings"]["daily_time"] = value
+        core.save_config(self.cfg)
+        self.cfg = core.load_config()
+        real = query_task_time()
+        if real and real != value:
+            messagebox.showwarning(
+                APP_TITLE,
+                f"设置已保存为 {value}，但计划任务实际是 {real}。\n"
+                f"多半是任务被别的脚本改过，再用「设置每日定时」设一次即可。")
+        else:
+            messagebox.showinfo(APP_TITLE, f"已设置每天 {value} 自动检查并追更。")
+        self._update_status_bar()
+
+    def open_log_dir(self) -> None:
+        core.LOG_DIR.mkdir(parents=True, exist_ok=True)
+        os.startfile(str(core.LOG_DIR))
+
+    # ------------------------------------------------------------ 自动垃圾回收
+    def _silent_gc(self) -> None:
+        """启动即自动清一次：上一轮残留的中间件、过期日志，有权时再清回收站。
+
+        全程不弹窗、不需要点按钮——垃圾回收是后台行为，不是用户任务。
+        """
+        parts = []
+        try:
+            res = core.gc_work_dir(self.cfg, max_age_hours=0)
+            core.gc_logs(self.cfg)
+        except Exception:  # noqa: BLE001
+            return
+        if res.get("removed"):
+            parts.append(f"中间件 {res['removed']} 个（{core.human_size(res['freed'])}）")
+        try:
+            if self.cfg["settings"].get("purge_recycle_bin", True):
+                if core.is_elevated():
+                    own = (core._own_output_dirs(self.cfg)
+                           if self.cfg["settings"].get("purge_own_videos", True) else None)
+                    info = core.scan_recycle_bin(own_dirs=own)
+                    if info["kill"]:
+                        res2 = core.purge_recycle_bin(None, own_dirs=own)
+                        if res2.get("deleted"):
+                            parts.append(f"回收站 {res2['deleted']} 项"
+                                         f"（{core.human_size(res2['freed'])}）")
+                elif core.run_purge_task():
+                    # 普通权限动不了 $Recycle.Bin：踢一下后台任务（它以最高权限跑），一样不用手动
+                    parts.append("回收站交给后台清理任务")
+                elif not core.purge_task_exists():
+                    self.root.after(0, self._offer_purge_task)
+        except Exception:  # noqa: BLE001
+            pass
+        if parts:
+            self.status_var.set("已自动清理：" + "、".join(parts))
+
+    def _offer_purge_task(self) -> None:
+        """回收站清理由独立的后台任务负责；任务没装时问一次要不要装（只是安装，不是手动清理）。"""
+        if self.cfg["settings"].get("purge_task_offered"):
+            return
+        self.cfg["settings"]["purge_task_offered"] = True
+        with contextlib.suppress(Exception):
+            core.save_config(self.cfg)
+        if not messagebox.askyesno(
+                "装一次自动清理",
+                "回收站里堆的垃圾（每次检查/追更产生的临时文件、豆包客户端丢进去的 json）\n"
+                "会由系统后台任务自动清空，不需要你点任何按钮。\n\n"
+                "这一步只是把那个后台任务装上，Windows 会弹一次管理员授权，装完就再也不用管了。\n\n"
+                "现在装吗？", parent=self.root):
+            return
+        try:
+            cmd = core.engine_cmd("--install-purge-task")
+            exe = cmd[0]
+            if not core.FROZEN:
+                py = Path(exe)
+                if py.name.lower() == "python.exe":
+                    pw = py.with_name("pythonw.exe")
+                    if pw.exists():
+                        py = pw
+                exe = str(py)
+            arg_list = ",".join(f"'{a}'" for a in cmd[1:])
+            subprocess.Popen(
+                ["pwsh.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+                 f"Start-Process -FilePath '{exe}' -ArgumentList {arg_list} "
+                 f"-Verb RunAs -WindowStyle Hidden -Wait"],
+                creationflags=core._no_window())
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showwarning("装不上", f"安装自动清理失败：{exc}", parent=self.root)
+            return
+        self.status_var.set("后台清理任务已安装（之后回收站自动清空，不用再管）")
+
+    # -------------------------------------------------------------- 刷新循环
+    def _reload_if_changed(self) -> bool:
+        """追更/只检查是独立进程写的清单，磁盘变了界面就得跟着变。"""
+        changed = False
+        try:
+            st_state = core.STATE_FILE.stat()
+            state_sig = (round(st_state.st_mtime, 3), st_state.st_size)
+        except OSError:
+            state_sig = None
+        if state_sig and state_sig != getattr(self, "state_sig", None):
+            first_state = getattr(self, "state_sig", None) is None
+            self.state_sig = state_sig
+            if not first_state:
+                self.state = core.load_state()
+                changed = True
+        for w in self.root.winfo_children():
+            if isinstance(w, tk.Toplevel):   # 有对话框开着，先别换数据
+                return changed
+        try:
+            st = core.CONFIG_FILE.stat()
+        except OSError:
+            return changed
+        sig = (round(st.st_mtime, 3), st.st_size)
+        if sig == getattr(self, "cfg_sig", None):
+            return changed
+        first = getattr(self, "cfg_sig", None) is None
+        self.cfg_sig = sig
+        if first:
+            return changed
+        old_settings = self.cfg.get("settings") or {}
+        self.cfg = core.load_config()
+        new_settings = self.cfg.get("settings") or {}
+        # 用户正在输入框里改的路径不覆盖
+        if self.library_var.get().strip() in ("", str(old_settings.get("library_dir") or "")):
+            self.library_var.set(str(new_settings.get("library_dir") or ""))
+        if self.material_var.get().strip() in ("", str(old_settings.get("material_dir") or "")):
+            self.material_var.set(str(new_settings.get("material_dir") or ""))
+        self.refresh_table()
+        return True
+
+    def poll(self) -> None:
+        try:
+            self._refresh_monitor()
+            self._tail_log()
+            self._update_status_bar()
+            if self.nb.index("current") == 2:
+                self.refresh_history()
+            self._reload_if_changed()
+            self._auto_reconcile()
+        except Exception:  # noqa: BLE001
+            pass
+        self.root.after(800, self.poll)
+
+    def _auto_reconcile(self) -> None:
+        """定时跟磁盘对账：成片在文件管理器里被改名后，界面上跟着更新。"""
+        self._reconcile_tick = getattr(self, "_reconcile_tick", 0) + 1
+        if self._reconcile_tick % 20:          # 大约每 16 秒看一次
+            return
+        missing = [i for i in self.cfg["items"]
+                   if i.get("kind") != "telegram" and i.get("merged_file")
+                   and not Path(i["merged_file"]).exists()]
+        if not missing:
+            return
+        merged = core.dedupe_items(self.cfg)
+        changes = core.reconcile_items(self.cfg)
+        if not changes and not merged:
+            return
+        core.save_config(self.cfg)
+        self.refresh_table()
+        bits = []
+        if changes:
+            names = "、".join(Path(c["new"]).name for c in changes[:2])
+            bits.append(f"成片位置已更新（{names}{' 等' + str(len(changes)) + ' 条' if len(changes) > 2 else ''}）")
+        if merged:
+            bits.append(f"合并了 {len(merged)} 条重复条目")
+        self.status_var.set("；".join(bits))
+
+    def _refresh_monitor(self) -> None:
+        pid = core.running_pid()
+        prog = core.load_progress()
+        running = pid > 0
+        self._sync_buttons(running)
+
+        if running:
+            self.badge.configure(text=f"● 运行中 · PID {pid}", foreground="#16a34a")
+        elif self.stop_requested_at:
+            self.badge.configure(text="○ 已停止", foreground="#6b7280")
+        else:
+            self.badge.configure(text="○ 空闲", foreground="#6b7280")
+
+        use_prog = bool(prog.get("total")) and (not running or prog.get("pid") == pid)
+        started = None
+        if use_prog:
+            total = int(prog.get("total") or 0)
+            index = int(prog.get("index") or 0)
+            done = int(prog.get("done") or 0)
+            global_pct = float(prog.get("global_pct") or 0)
+            stats = prog.get("stats") or {}
+            items = list(prog.get("items") or [])
+            current = prog.get("current") or {}
+            mode = "只检查" if prog.get("dry_run") else "追更"
+            started = parse_time(str(prog.get("started_at") or ""))
+        else:
+            tail = core.read_log_tail(core.latest_log_path(), 160_000)
+            info = core.parse_log_progress(tail)
+            total = int(info["total"] or 0)
+            index = int(info["index"] or 0)
+            done = max(0, index - 1) if total else 0
+            global_pct = (done / total) if total else 0.0
+            stats = {}
+            current = {"name": info["name"], "text": info["detail"], "pct": 0.0}
+            mode = "追更"
+            run_since = self._run_start_from_log(tail)
+            started = parse_time(run_since) if run_since else None
+            items = self._items_from_watchlist(run_since) if running else []
+            stats = {
+                "ok": sum(1 for i in items if i.get("status") == "ok"),
+                "updated": sum(1 for i in items if i.get("status") in ("updated", "pending")),
+                "skipped": sum(1 for i in items if i.get("status") == "skip"),
+                "failed": sum(1 for i in items if i.get("status") == "error"),
+                "new_episodes": None,
+            }
+
+        # 名称与位置
+        if running:
+            name = current.get("name") or "准备中…"
+            self.cur_name.configure(text=name)
+            pos = f"第 {index}/{total} 部" if total else ""
+            self.cur_pos.configure(text=pos)
+            self.pb_total.configure(value=int(global_pct * 1000))
+            self.pb_item.configure(value=int(float(current.get("pct") or 0) * 1000))
+            self.action_var.set(current.get("text") or "运行中…")
+            if started:
+                used = (datetime.now() - started).total_seconds()
+                eta = ""
+                if 0.02 < global_pct < 1:
+                    remain = used * (1 - global_pct) / global_pct
+                    eta = f" · 预计还需 {core.human_duration(remain)}"
+                self.cur_clock.configure(text=f"{mode} · 已用 {core.human_duration(used)}{eta}")
+            else:
+                self.cur_clock.configure(text=f"{mode} · 运行中")
+        else:
+            if prog.get("finished"):
+                self.cur_name.configure(text=prog.get("summary") or "上次运行已完成")
+                self.cur_pos.configure(text=str(prog.get("finished_at") or ""))
+                self.pb_total.configure(value=1000)
+                self.pb_item.configure(value=1000)
+                self.action_var.set("空闲：等待下一次运行")
+                self.cur_clock.configure(text=f"{mode} · 已完成")
+            elif prog.get("started_at"):
+                self.cur_name.configure(text="上次运行被中断")
+                self.cur_pos.configure(text=str(prog.get("started_at") or ""))
+                self.pb_total.configure(value=int(float(prog.get("global_pct") or 0) * 1000))
+                self.action_var.set("任务没有正常结束，下次运行会从断点继续")
+                self.cur_clock.configure(text="")
+            else:
+                self.cur_name.configure(text="没有运行记录")
+                self.cur_pos.configure(text="")
+                self.pb_total.configure(value=0)
+                self.pb_item.configure(value=0)
+                self.action_var.set("点「开始追更」或等每日定时")
+                self.cur_clock.configure(text="")
+
+        # 统计
+        if running or (stats and any(stats.values())):
+            parts = [f"已检查 {done}/{total or '?'}",
+                     f"更新 {stats.get('updated', 0)} 部"]
+            if stats.get("new_episodes") is not None:
+                parts.append(f"新增 {stats['new_episodes']} 集")
+            parts.append(f"已最新 {stats.get('ok', 0)} 部")
+            if stats.get("skipped"):
+                parts.append(f"跳过 {stats['skipped']} 部")
+            if stats.get("failed"):
+                parts.append(f"失败 {stats['failed']} 部")
+            self.stats_var.set("　·　".join(parts))
+        else:
+            self.stats_var.set("")
+
+        self._refresh_results(items)
+
+    def _run_start_from_log(self, tail: str) -> str:
+        """从日志里找本轮第一条的时间，用来算已用时长和筛本轮结果。"""
+        path = self.log_path or core.latest_log_path()
+        if not path:
+            return ""
+        found = re.findall(r"^\[(\d{2}:\d{2}:\d{2})\] 【1/\d+】", tail, re.M)
+        if not found:
+            return ""
+        return f"{path.stem} {found[-1]}"
+
+    def _items_from_watchlist(self, since: str) -> list[dict]:
+        """没有 progress.json 时，用清单里「本轮已检查」的条目补出逐部结果。"""
+        if not since:
+            return []
+        cfg = core.load_config()
+        out: list[dict] = []
+        for it in cfg.get("items") or []:
+            if not it.get("enabled"):
+                continue
+            checked = str(it.get("last_check") or "")
+            if checked < since:
+                continue
+            text = str(it.get("last_result") or "")
+            if "失败" in text:
+                status = "error"
+            elif "已更新到" in text:
+                status = "updated"
+            elif "试运行" in text and "发现" in text:
+                status = "pending"
+            elif "跳过" in text or "锁定" in text:
+                status = "skip"
+            else:
+                status = "ok"
+            out.append({"name": it.get("name"), "status": status,
+                        "message": text, "new": 0,
+                        "have": int(it.get("have_upto") or 0),
+                        "latest": int(it.get("source_latest") or 0)})
+        return out
+
+    def _refresh_results(self, items: list[dict]) -> None:
+        sig = f"{len(items)}|" + "|".join(
+            f"{i.get('status')}{i.get('new')}{i.get('have')}{i.get('latest')}" for i in items)
+        if sig == self.last_items_sig:
+            return
+        self.last_items_sig = sig
+        self.res_tree.delete(*self.res_tree.get_children())
+        for row in items:
+            status = str(row.get("status") or "ok")
+            latest = int(row.get("latest") or 0)
+            self.res_tree.insert("", "end", values=(
+                STATUS_TEXT.get(status, status),
+                row.get("name") or "",
+                f"{int(row.get('have') or 0)} 集" if row.get("have") else "—",
+                f"{latest} 集" if latest else "—",
+                row.get("new") or "",
+                row.get("message") or "",
+            ), tags=(STATUS_TAG.get(status, ""),))
+        children = self.res_tree.get_children()
+        if children:
+            self.res_tree.see(children[-1])
+
+    def _sync_buttons(self, running: bool) -> None:
+        edit_state = "disabled" if running else "normal"
+        for btn in (self.btn_scan, self.btn_match, self.btn_add,
+                    self.btn_edit, self.btn_del, self.btn_task):
+            btn.configure(state=edit_state)
+        self.btn_run.configure(state=edit_state)
+        self.btn_check.configure(state=edit_state)
+        self.btn_stop.configure(state="normal" if running else "disabled")
+
+    # ------------------------------------------------------------------ 日志
+    def _tail_log(self, first: bool = False) -> None:
+        path = core.latest_log_path()
+        if path is None:
+            return
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return
+        if path != self.log_path:
+            self.log_path = path
+            self.log_offset = max(0, size - 80_000) if (first or size > 80_000) else 0
+        if size < self.log_offset:
+            self.log_offset = 0
+        if size == self.log_offset:
+            return
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                fh.seek(self.log_offset)
+                chunk = fh.read()
+                self.log_offset = fh.tell()
+        except OSError:
+            return
+        chunk = chunk.strip("\n")
+        if not chunk:
+            return
+        at_bottom = self.log_text.yview()[1] > 0.97
+        self.log_text.configure(state="normal")
+        self.log_text.insert("end", chunk + "\n")
+        self.log_lines += chunk.count("\n") + 1
+        if self.log_lines > 2500:
+            self.log_text.delete("1.0", "800.0")
+            self.log_lines -= 799
+        if at_bottom or first:
+            self.log_text.see("end")
+        self.log_text.configure(state="disabled")
+
+    # ------------------------------------------------------------------ 历史
+    def refresh_history(self) -> None:
+        try:
+            sig = str(core.RUNS_FILE.stat().st_mtime) if core.RUNS_FILE.exists() else "0"
+        except OSError:
+            sig = "0"
+        if sig == self.last_runs_sig:
+            return
+        self.last_runs_sig = sig
+        self.runs_cache = core.load_runs()
+        self.hist_tree.delete(*self.hist_tree.get_children())
+        for idx, run in enumerate(self.runs_cache):
+            stats = run.get("stats") or {}
+            self.hist_tree.insert("", "end", iid=str(idx), values=(
+                run.get("started_at") or "",
+                "只检查" if run.get("dry_run") else "追更",
+                run.get("total") or 0,
+                stats.get("updated", 0),
+                stats.get("new_episodes", 0),
+                stats.get("failed", 0),
+            ))
+        children = self.hist_tree.get_children()
+        if children:
+            self.hist_tree.selection_set(children[0])
+            self.show_run_detail()
+        elif not self.runs_cache:
+            self.detail_text.configure(state="normal")
+            self.detail_text.delete("1.0", "end")
+            self.detail_text.insert(
+                "end",
+                "还没有完整运行的记录。\n\n"
+                "点「开始追更」或等每日定时跑完一次，这里会留下：开始/结束时间、\n"
+                "检查了多少部、更新了几部、新增几集、失败几部，以及每一部的结果。\n\n"
+                "（当前正在跑的那一次，过程在「运行监控」里看。）")
+            self.detail_text.configure(state="disabled")
+
+    def show_run_detail(self) -> None:
+        sel = self.hist_tree.selection()
+        if not sel:
+            return
+        try:
+            run = self.runs_cache[int(sel[0])]
+        except (IndexError, ValueError):
+            return
+        stats = run.get("stats") or {}
+        lines = [
+            f"开始：{run.get('started_at') or '-'}",
+            f"结束：{run.get('finished_at') or '-'}",
+            f"模式：{'只检查' if run.get('dry_run') else '追更（下载 + 合并）'}",
+            f"结果：{run.get('summary') or '-'}",
+            f"统计：检查 {run.get('total') or 0} 部 · 更新 {stats.get('updated', 0)} 部 · "
+            f"新增 {stats.get('new_episodes', 0)} 集 · 已最新 {stats.get('ok', 0)} 部 · "
+            f"失败 {stats.get('failed', 0)} 部",
+            "",
+        ]
+        items = run.get("items") or []
+        if not items:
+            lines.append("（这次没有留下逐部明细）")
+        for row in items:
+            status = str(row.get("status") or "ok")
+            mark = STATUS_TEXT.get(status, status)
+            extra = f"（+{row['new']} 集）" if row.get("new") else ""
+            lines.append(f"[{mark}]{extra} {row.get('name') or ''}：{row.get('message') or ''}")
+        self.detail_text.configure(state="normal")
+        self.detail_text.delete("1.0", "end")
+        self.detail_text.insert("end", "\n".join(lines))
+        self.detail_text.configure(state="disabled")
+
+    # ------------------------------------------------------------------ 状态栏
+    def _update_status_bar(self) -> None:
+        last_run = self.state.get("last_run") or "从未运行"
+        summary = self.state.get("last_summary") or "-"
+        daily = self.cfg["settings"].get("daily_time") or "09:00"
+        real = query_task_time()
+        if real and real != daily:
+            # 设置和计划任务实际跑的时间不一致时把两个都摆出来，别让人以为设置没生效
+            daily_text = f"每日 {daily} 自动检查（计划任务实际 {real}，点「设置每日定时」可同步）"
+        else:
+            daily_text = f"每日 {daily} 自动检查"
+        enabled = sum(1 for i in self.cfg["items"] if i.get("enabled"))
+        self.status_var.set(
+            f"上次运行：{last_run} · {summary}　|　已启用 {enabled}/{len(self.cfg['items'])} 条　|　"
+            f"{daily_text}　|　实时进度：progress.json　|　日志：{core.LOG_DIR}"
+        )
+
+    def first_run(self) -> None:
+        library = Path(self.cfg["settings"]["library_dir"])
+        if not library.exists():
+            return
+        found = core.scan_library(library)
+        if not found:
+            return
+        if messagebox.askyesno(
+                APP_TITLE,
+                f"识别到 {len(found)} 部成片。\n是否现在建立追更清单并自动匹配片源？\n"
+                "（匹配只在柚子短剧里按剧名搜索，不会改动任何视频文件）"):
+            self.scan_library()
+
+    def on_close(self) -> None:
+        if core.running_pid():
+            if not messagebox.askyesno(
+                    APP_TITLE,
+                    "任务正在后台运行，关闭窗口不会中断它。\n"
+                    "下次打开窗口还能继续看这次的过程和结果。\n\n确定关闭？"):
+                return
+        self.root.destroy()
+
+
+# ---------------------------------------------------------------------- 编辑对话框
+class ItemDialog:
+    def __init__(self, parent: tk.Tk, item: dict | None, cfg: dict) -> None:
+        self.result = None
+        self.item = item or core.new_item("")
+        self.cfg = cfg
+        self.win = tk.Toplevel(parent)
+        self.win.title("编辑追更条目" if item else "添加追更条目")
+        self.win.transient(parent)
+        center_window(self.win, 640, 580, parent)
+        self.win.grab_set()
+
+        pad = {"padx": 12, "pady": 6}
+        body = ttk.Frame(self.win, padding=14)
+        body.pack(fill="both", expand=True)
+
+        self.name_var = tk.StringVar(value=self.item.get("name") or "")
+        self.kind_var = tk.StringVar(value=self.item.get("kind") or "youzi")
+        self.url_var = tk.StringVar(value=self.item.get("url") or "")
+        self.chat_var = tk.StringVar(value=self.item.get("telegram_chat") or "")
+        self.match_var = tk.StringVar(value=self.item.get("match") or "")
+        self.season_var = tk.StringVar(value=str(self.item.get("season") or 1))
+        self.file_var = tk.StringVar(value=self.item.get("merged_file") or "")
+        self.upto_var = tk.StringVar(value=str(self.item.get("have_upto") or 0))
+        self.material_var = tk.StringVar(value=self.item.get("material_dir") or "")
+        self.enabled_var = tk.BooleanVar(value=bool(self.item.get("enabled")))
+        self.automerge_var = tk.BooleanVar(value=bool(self.item.get("auto_merge", True)))
+        self.note_var = tk.StringVar(value=self.item.get("note") or "")
+
+        ttk.Label(body, text="剧名").grid(row=0, column=0, sticky="w", **pad)
+        ttk.Entry(body, textvariable=self.name_var, width=44).grid(row=0, column=1, columnspan=3,
+                                                                   sticky="we", **pad)
+
+        ttk.Label(body, text="来源类型").grid(row=1, column=0, sticky="w", **pad)
+        kind_box = ttk.Combobox(body, textvariable=self.kind_var, state="readonly",
+                                values=("youzi", "telegram"), width=14)
+        kind_box.grid(row=1, column=1, sticky="w", **pad)
+        kind_box.bind("<<ComboboxSelected>>", lambda e: self._toggle())
+
+        self.lbl_url = ttk.Label(body, text="剧集页链接")
+        self.lbl_url.grid(row=2, column=0, sticky="nw", **pad)
+        self.ent_url = ttk.Entry(body, textvariable=self.url_var, width=44)
+        self.ent_url.grid(row=2, column=1, columnspan=3, sticky="we", **pad)
+        ttk.Label(body, text="例：https://youzidj.com/dramas/xxx/",
+                  style="Hint.TLabel").grid(row=3, column=1, columnspan=3, sticky="w", padx=12)
+
+        self.lbl_chat = ttk.Label(body, text="Telegram 频道")
+        self.lbl_chat.grid(row=4, column=0, sticky="nw", **pad)
+        self.ent_chat = ttk.Entry(body, textvariable=self.chat_var, width=44)
+        self.ent_chat.grid(row=4, column=1, columnspan=3, sticky="we", **pad)
+        ttk.Label(body, text="填 @用户名 或频道 ID；首次检查只记基线，不补下历史",
+                  style="Hint.TLabel").grid(row=5, column=1, columnspan=3, sticky="w", padx=12)
+
+        self.lbl_match = ttk.Label(body, text="文件名关键字")
+        self.lbl_match.grid(row=6, column=0, sticky="w", **pad)
+        self.ent_match = ttk.Entry(body, textvariable=self.match_var, width=24)
+        self.ent_match.grid(row=6, column=1, sticky="w", **pad)
+        ttk.Label(body, text="只追文件名包含这个词的视频（留空=全部）",
+                  style="Hint.TLabel").grid(row=6, column=2, columnspan=2, sticky="w")
+
+        ttk.Separator(body, orient="horizontal").grid(row=7, column=0, columnspan=4,
+                                                      sticky="we", pady=10)
+
+        ttk.Label(body, text="季号").grid(row=8, column=0, sticky="w", **pad)
+        ttk.Spinbox(body, from_=0, to=99, textvariable=self.season_var, width=6).grid(
+            row=8, column=1, sticky="w", **pad)
+
+        ttk.Label(body, text="已收录到第几集").grid(row=9, column=0, sticky="w", **pad)
+        ttk.Spinbox(body, from_=0, to=9999, textvariable=self.upto_var, width=8).grid(
+            row=9, column=1, sticky="w", **pad)
+
+        ttk.Label(body, text="现有成片").grid(row=10, column=0, sticky="w", **pad)
+        ttk.Entry(body, textvariable=self.file_var, width=34).grid(row=10, column=1, columnspan=2,
+                                                                   sticky="we", **pad)
+        ttk.Button(body, text="浏览", width=6, command=self._pick_file).grid(row=10, column=3, **pad)
+
+        ttk.Label(body, text="素材目录").grid(row=11, column=0, sticky="w", **pad)
+        ttk.Entry(body, textvariable=self.material_var, width=34).grid(row=11, column=1, columnspan=2,
+                                                                       sticky="we", **pad)
+        ttk.Button(body, text="浏览", width=6, command=self._pick_material).grid(row=11, column=3, **pad)
+        ttk.Label(body, text="留空=用全局素材目录", style="Hint.TLabel").grid(
+            row=12, column=1, columnspan=3, sticky="w", padx=12)
+
+        ttk.Checkbutton(body, text="启用（参与每天自动检查）", variable=self.enabled_var).grid(
+            row=13, column=1, sticky="w", **pad)
+        self.chk_auto = ttk.Checkbutton(body, text="下载后自动并入现有成片",
+                                        variable=self.automerge_var)
+        self.chk_auto.grid(row=14, column=1, sticky="w", **pad)
+
+        ttk.Label(body, text="备注").grid(row=15, column=0, sticky="w", **pad)
+        ttk.Entry(body, textvariable=self.note_var, width=44).grid(row=15, column=1, columnspan=3,
+                                                                   sticky="we", **pad)
+
+        footer = ttk.Frame(body)
+        footer.grid(row=16, column=0, columnspan=4, sticky="e", pady=(16, 0))
+        ttk.Button(footer, text="取消", width=9, command=self.win.destroy).pack(side="right")
+        ttk.Button(footer, text="保存", width=9, command=self._save).pack(side="right", padx=(0, 8))
+
+        body.columnconfigure(1, weight=1)
+        self._toggle()
+        self.win.wait_window()
+
+    def _toggle(self) -> None:
+        telegram = self.kind_var.get() == "telegram"
+        for widget in (self.lbl_url, self.ent_url):
+            widget.configure(state="disabled" if telegram else "normal")
+        for widget in (self.lbl_chat, self.ent_chat, self.lbl_match, self.ent_match):
+            widget.configure(state="normal" if telegram else "disabled")
+        self.chk_auto.configure(state="normal")
+
+    def _pick_file(self) -> None:
+        path = filedialog.askopenfilename(
+            title="选择现有成片",
+            initialdir=str(Path(self.file_var.get()).parent) if self.file_var.get() else None,
+            filetypes=[("视频", "*.mp4 *.mkv *.mov"), ("全部", "*.*")])
+        if path:
+            self.file_var.set(path)
+            parsed = core.parse_merged_file(Path(path))
+            if parsed:
+                self.upto_var.set(str(parsed["end"]))
+                if not self.name_var.get().strip():
+                    self.name_var.set(parsed["name"])
+                self.season_var.set(str(parsed["season"]))
+
+    def _pick_material(self) -> None:
+        folder = filedialog.askdirectory(title="选择素材目录")
+        if folder:
+            self.material_var.set(folder)
+
+    def _save(self) -> None:
+        name = self.name_var.get().strip()
+        if not name:
+            messagebox.showerror(APP_TITLE, "剧名不能为空。", parent=self.win)
+            return
+        kind = self.kind_var.get()
+        if kind == "youzi" and not self.url_var.get().strip():
+            messagebox.showerror(APP_TITLE, "柚子短剧条目需要填剧集页链接。", parent=self.win)
+            return
+        if kind == "telegram" and not self.chat_var.get().strip():
+            messagebox.showerror(APP_TITLE, "Telegram 条目需要填频道。", parent=self.win)
+            return
+        try:
+            season = int(self.season_var.get() or 0)
+            upto = int(self.upto_var.get() or 0)
+        except ValueError:
+            messagebox.showerror(APP_TITLE, "季号和集数要填数字。", parent=self.win)
+            return
+        merged = self.file_var.get().strip()
+        if merged and not Path(merged).exists():
+            if not messagebox.askyesno(APP_TITLE, "这个成片文件现在不存在，仍然保存吗？", parent=self.win):
+                return
+        url = core.normalize_series_url(self.url_var.get().strip()) if kind == "youzi" else ""
+        guess = core.source_id_of_url(url)
+        if guess and guess != self.item.get("source_id"):
+            # 粘贴的是野果的链接、来源还留着柚子，就会「一集都解析不出来」
+            self.item["sources"] = []
+            self.item["sources_at"] = ""
+            self.win.bell()
+            messagebox.showinfo(
+                APP_TITLE,
+                f"这个链接是{core.SRC_LABELS.get(guess, guess)}的，"
+                f"来源已自动改成{core.SRC_LABELS.get(guess, guess)}。",
+                parent=self.win)
+        self.item.update({
+            "name": name,
+            "kind": kind,
+            "url": url,
+            "source_id": guess or self.item.get("source_id") or "youzi",
+            "telegram_chat": self.chat_var.get().strip() if kind == "telegram" else "",
+            "match": self.match_var.get().strip() if kind == "telegram" else "",
+            "season": season,
+            "merged_file": merged,
+            "have_upto": upto,
+            "material_dir": self.material_var.get().strip(),
+            "enabled": bool(self.enabled_var.get()),
+            "auto_merge": bool(self.automerge_var.get()),
+            "note": self.note_var.get().strip(),
+        })
+        self.result = self.item
+        self.win.destroy()
+
+
+class SmartAddDialog:
+    """添加条目：只填一个剧名。
+
+    先去聚合影库搜（1 秒级、命中率高），影库里没有才去清单里已经在追的 Telegram 频道搜。
+    搜到的候选列出来选一条；「旧成片 / 已经到第几集」自动从成片库认，认不到就从 0 开始。
+    """
+
+    def __init__(self, parent: tk.Tk, cfg: dict) -> None:
+        self.result: dict | None = None
+        self.cfg = cfg
+        self.alive = True
+        self.hits: list[dict] = []
+        self.local: dict | None = None
+        # 搜索跑在后台线程，线程里只往队列丢消息，Tk 控件一律在主线程改
+        # （子线程直接调 after 会报 "main thread is not in main loop"）
+        self._queue: queue.Queue = queue.Queue()
+
+        self.win = tk.Toplevel(parent)
+        self.win.title("添加追更条目")
+        self.win.transient(parent)
+        center_window(self.win, 820, 540, parent)
+        self.win.grab_set()
+        self.win.protocol("WM_DELETE_WINDOW", self._close)
+
+        body = ttk.Frame(self.win, padding=14)
+        body.pack(fill="both", expand=True)
+
+        top = ttk.Frame(body)
+        top.pack(fill="x")
+        ttk.Label(top, text="剧名").pack(side="left")
+        self.name_var = tk.StringVar(value="")
+        self.ent = ttk.Entry(top, textvariable=self.name_var, width=40)
+        self.ent.pack(side="left", padx=(8, 8), fill="x", expand=True)
+        self.ent.focus_set()
+        self.btn_search = ttk.Button(top, text="搜索", width=8, command=self._search)
+        self.btn_search.pack(side="left")
+        self.win.bind("<Return>", lambda e: self._search())
+
+        # 资源库：默认聚合影库；选 Telegram 就自己指定频道，不去影库
+        row2 = ttk.Frame(body)
+        row2.pack(fill="x", pady=(8, 0))
+        ttk.Label(row2, text="资源库").pack(side="left")
+        self.res_var = tk.StringVar(value=RES_JUHE)
+        self.cbo_res = ttk.Combobox(row2, textvariable=self.res_var, width=18,
+                                    state="readonly",
+                                    values=(RES_JUHE, RES_TG, RES_AUTO))
+        self.cbo_res.pack(side="left", padx=(8, 12))
+        self.cbo_res.bind("<<ComboboxSelected>>", lambda e: self._on_res_change())
+        self.lbl_chat = ttk.Label(row2, text="频道")
+        self.var_chat = tk.StringVar(value="")
+        self.ent_chat = ttk.Entry(row2, textvariable=self.var_chat)
+
+        self.hint = ttk.Label(body, text="在聚合影库的所有片源里搜（柚子、野果等）。",
+                              style="Hint.TLabel")
+        self.hint.pack(anchor="w", pady=(6, 0))
+
+        self.status = ttk.Label(body, text="填剧名，回车搜索", style="Hint.TLabel")
+        self.status.pack(anchor="w", pady=(6, 6))
+
+        cols = ("source", "title", "ep", "detail", "score")
+        self.tv = ttk.Treeview(body, columns=cols, show="headings", height=8, selectmode="browse")
+        for col, text, width, anchor in (
+                ("source", "来源", 100, "w"), ("title", "搜到的剧名", 250, "w"),
+                ("ep", "集数", 70, "center"), ("detail", "在哪个频道/站点", 170, "w"),
+                ("score", "相似度", 60, "center")):
+            self.tv.heading(col, text=text)
+            self.tv.column(col, width=width, anchor=anchor)
+        self.tv.pack(fill="both", expand=True)
+        self.tv.bind("<Double-1>", lambda e: self._add())
+
+        self.local_var = tk.BooleanVar(value=False)
+        loc = ttk.Frame(body)
+        loc.pack(fill="x", pady=(10, 0))
+        self.local_lbl = ttk.Label(loc, text="还没搜索", style="Hint.TLabel")
+        self.local_lbl.pack(side="left")
+        self.chk_local = ttk.Checkbutton(loc, text="接着往后续集", variable=self.local_var,
+                                         state="disabled")
+        self.chk_local.pack(side="right")
+
+        footer = ttk.Frame(body)
+        footer.pack(fill="x", pady=(14, 0))
+        ttk.Button(footer, text="取消", width=9, command=self._close).pack(side="right")
+        ttk.Button(footer, text="添加选中", width=10, command=self._add).pack(side="right", padx=(0, 8))
+
+        self.win.wait_window()
+
+    # ------------------------------------------------------------------ 资源库
+    def _mode(self) -> str:
+        return RES_MODES.get(self.res_var.get(), "juhe")
+
+    def _on_res_change(self) -> None:
+        """选 Telegram 才露出频道输入框，并说清要填什么。"""
+        if self._mode() == "telegram":
+            self.lbl_chat.pack(side="left")
+            self.ent_chat.pack(side="left", padx=(8, 0), fill="x", expand=True)
+            self.ent_chat.focus_set()
+            self.hint.configure(
+                text="在指定的 Telegram 频道里搜：填 @用户名、t.me/xxx 或 -100 开头的频道 ID。")
+        else:
+            self.lbl_chat.pack_forget()
+            self.ent_chat.pack_forget()
+            if self._mode() == "juhe":
+                self.hint.configure(text="在聚合影库的所有片源里搜（柚子、野果等）。")
+            else:
+                self.hint.configure(
+                    text="先在聚合影库所有片源里搜；一条像的都没有，再去清单里已在追的 Telegram 频道找。")
+
+    # ------------------------------------------------------------------ 搜索
+    def _search(self) -> None:
+        title = self.name_var.get().strip()
+        if not title:
+            messagebox.showinfo(APP_TITLE, "先填剧名。", parent=self.win)
+            return
+        mode = self._mode()
+        chat = self.var_chat.get().strip()
+        if mode == "telegram" and not chat:
+            messagebox.showinfo(
+                APP_TITLE,
+                "资源库选了 Telegram，就要填频道：\n@用户名、t.me/xxx 或 -100 开头的频道 ID。",
+                parent=self.win)
+            self.ent_chat.focus_set()
+            return
+        self.btn_search.configure(state="disabled")
+        self.tv.delete(*self.tv.get_children())
+        self.hits = []
+        self.local = None
+        self.local_var.set(False)
+        self.chk_local.configure(state="disabled")
+        self.local_lbl.configure(text="搜索中…")
+        if mode == "telegram":
+            self.status.configure(text=f"正在 {chat} 里搜…")
+        elif mode == "juhe":
+            self.status.configure(text="正在聚合影库搜…")
+        else:
+            self.status.configure(text="正在聚合影库搜（没有再去已追频道）…")
+
+        def log(msg: str) -> None:
+            text = str(msg).strip()
+            if text and self.alive:
+                self._queue.put(("log", text, ""))
+
+        def work() -> None:
+            try:
+                res = core.smart_search(title, self.cfg, log, mode=mode, chat=chat)
+                self._queue.put(("done", res, ""))
+            except Exception as exc:      # noqa: BLE001
+                self._queue.put(("done", None, str(exc)))
+
+        import threading
+        threading.Thread(target=work, daemon=True).start()
+        self._poll()
+
+    def _poll(self) -> None:
+        """主线程这边不停地从队列取消息，再改界面。"""
+        if not self.alive:
+            return
+        try:
+            while True:
+                kind, payload, extra = self._queue.get_nowait()
+                if kind == "log":
+                    self.status.configure(text=payload)
+                elif kind == "done":
+                    self._done(payload, extra)
+                    return
+        except queue.Empty:
+            pass
+        self.win.after(120, self._poll)
+
+    def _done(self, res: dict | None, error: str) -> None:
+        if not self.alive:
+            return
+        self.btn_search.configure(state="normal")
+        if error or res is None:
+            self.status.configure(text=f"搜索失败：{error or '没有结果'}")
+            self.local_lbl.configure(text="没搜到，旧成片也没法认")
+            return
+        self.hits = list(res.get("candidates") or [])
+        self.local = res.get("local")
+        for cand in self.hits:
+            latest = cand.get("latest")
+            self.tv.insert("", "end", values=(
+                cand.get("source_label") or cand.get("source") or "",
+                cand.get("title") or "",
+                f"第 {latest} 集" if latest else "—",
+                cand.get("detail") or "",
+                f"{float(cand.get('score') or 0):.2f}",
+            ))
+        if self.hits:
+            first = self.tv.get_children()[0]
+            self.tv.selection_set(first)
+            self.tv.focus(first)
+            self.status.configure(text=f"找到 {len(self.hits)} 条，选一条双击或点「添加选中」")
+        else:
+            note = "；".join(res.get("notes") or []) or "哪里都没搜到"
+            self.status.configure(text=f"没找到（{note}）")
+        if self.local:
+            self.local_lbl.configure(
+                text=f"成片库里有：{Path(self.local['path']).name}（到第 {self.local['end']} 集）")
+            self.chk_local.configure(state="normal")
+            self.local_var.set(True)
+        else:
+            self.local_lbl.configure(text="成片库里没找到同名旧成片，将从第 0 集开始新建")
+        # 清单里已经有的，搜出来就说清楚，别让人加完才被拦
+        dup, _score = core.find_same_item(self.cfg, self.name_var.get().strip())
+        if dup:
+            have = int(dup.get("have_upto") or 0)
+            self.status.configure(
+                text=f"⚠ 清单里已经有「{dup.get('name')}」（本地第 {have} 集），"
+                     f"添加会直接追更这一条，不会重复建")
+        else:
+            near, near_score = core.find_similar_item(self.cfg, self.name_var.get().strip())
+            if near:
+                self.status.configure(
+                    text=f"清单里有相近的「{near.get('name')}」（相似度 {near_score:.2f}）。"
+                         f"是同一部就直接去清单里编辑它，确认是另一部再添加")
+
+    # ------------------------------------------------------------------ 添加
+    def _add(self) -> None:
+        sel = self.tv.selection()
+        if not sel:
+            messagebox.showinfo(APP_TITLE, "先在上面选一条结果。", parent=self.win)
+            return
+        cand = self.hits[self.tv.index(sel[0])]
+        title = self.name_var.get().strip()
+        item = core.new_item(title, enabled=True)
+        if cand.get("kind") == "telegram":
+            item["kind"] = "telegram"
+            item["telegram_chat"] = core.normalize_chat_ref(str(cand.get("chat") or ""))
+            origin = "自选频道" if self._mode() == "telegram" else "已追频道里搜到"
+            item["note"] = (f"{origin}：{cand.get('chat_title') or cand.get('chat')}"
+                            f"｜频道里的标题：{cand.get('title')}")
+        else:
+            item["kind"] = "youzi"
+            item["source_id"] = cand.get("source") or "youzi"
+            item["url"] = cand.get("url") or ""
+            item["note"] = "从聚合影库搜到"
+        if self.local_var.get() and self.local:
+            item["merged_file"] = self.local["path"]
+            item["have_upto"] = int(self.local.get("end") or 0)
+            item["output_dir"] = str(Path(self.local["path"]).parent)
+            item["season"] = int(self.local.get("season") or 1)
+        self.result = item
+        self._close()
+
+    def _close(self) -> None:
+        self.alive = False
+        self.win.destroy()
+
+
+class SimpleAsk:
+    """一个极简输入框，避免依赖 simpledialog 的字体问题。"""
+
+    def __init__(self, parent: tk.Tk, title: str, prompt: str, initial: str = "") -> None:
+        self.value = None
+        self.win = tk.Toplevel(parent)
+        self.win.title(title)
+        self.win.transient(parent)
+        center_window(self.win, 380, 160, parent)
+        self.win.grab_set()
+        frame = ttk.Frame(self.win, padding=16)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text=prompt).pack(anchor="w")
+        self.var = tk.StringVar(value=initial)
+        entry = ttk.Entry(frame, textvariable=self.var)
+        entry.pack(fill="x", pady=(8, 12))
+        entry.focus_set()
+        row = ttk.Frame(frame)
+        row.pack(fill="x")
+        ttk.Button(row, text="取消", command=self.win.destroy).pack(side="right")
+        ttk.Button(row, text="确定", command=self._ok).pack(side="right", padx=(0, 8))
+        self.win.bind("<Return>", lambda e: self._ok())
+        self.win.wait_window()
+
+    def _ok(self) -> None:
+        self.value = self.var.get()
+        self.win.destroy()
+
+
+def re_time(text: str) -> bool:
+    return bool(re.match(r"^([01]?\d|2[0-3]):[0-5]\d$", text or ""))
+
+
+# ---------------------------------------------------------------------- 计划任务
+def query_task_time() -> str:
+    """计划任务「视频追更管家」实际每天几点跑（读不到返回空串）。"""
+    if os.name != "nt":
+        return ""
+    try:
+        proc = subprocess.run(["schtasks", "/Query", "/TN", TASK_NAME, "/FO", "LIST", "/V"],
+                              capture_output=True, text=True, encoding="mbcs",
+                              errors="replace",
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except Exception:      # noqa: BLE001
+        return ""
+    text = proc.stdout or ""
+    for pat in (r"开始时间:\s*(\d{1,2}:\d{2})", r"Start Time:\s*(\d{1,2}:\d{2})"):
+        found = re.search(pat, text)
+        if found:
+            hh, mm = found.group(1).split(":")
+            return f"{int(hh):02d}:{mm}"
+    return ""
+
+
+def _register_task_elevated(daily_time: str) -> tuple[bool, str]:
+    """提权重注册计划任务。
+
+    已有的每日任务是按最高权限建的，普通权限 `schtasks /Create /F` 覆盖不了它
+    （「拒绝访问」），所以这一步会弹一次 UAC。任务建好后仍然每天自动跑、不用再授权。
+    """
+    script = core.TOOL_DIR / ".work" / "set_daily_time.ps1"
+    script.parent.mkdir(parents=True, exist_ok=True)
+    cmd = core.engine_cmd("--quiet")
+    action = (f'"{cmd[0]}" '
+              + " ".join(f'"{a}"' if " " in a else a for a in cmd[1:]))
+    script.write_text(
+        "$ErrorActionPreference = 'Stop'\n"
+        f"$action = '{action}'\n"
+        f"schtasks /Create /TN '{TASK_NAME}' /TR $action /SC DAILY /ST '{daily_time}' "
+        "/F /RL HIGHEST | Out-Null\n"
+        "exit $LASTEXITCODE\n", encoding="utf-8-sig")
+    inner = (f"$p = Start-Process pwsh.exe -Verb RunAs -WindowStyle Hidden -PassThru -Wait "
+             f"-ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','{script}'; "
+             f"exit $p.ExitCode")
+    try:
+        proc = subprocess.run(["pwsh.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                               "-Command", inner],
+                              capture_output=True, text=True, encoding="mbcs",
+                              errors="replace",
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except Exception as exc:      # noqa: BLE001
+        return False, f"提权失败：{exc}"
+    if proc.returncode == 0:
+        return True, ""
+    detail = (proc.stderr or proc.stdout or "").strip()[-300:]
+    return False, detail or "管理员授权被取消"
+
+
+def register_task(daily_time: str) -> tuple[bool, str]:
+    if os.name != "nt":
+        return False, "只有 Windows 支持计划任务"
+    argv = core.engine_cmd("--quiet")
+    command = (f'"{argv[0]}" '
+               + " ".join(f'"{a}"' if " " in a else a for a in argv[1:]))
+    cmd = ["schtasks", "/Create", "/TN", TASK_NAME, "/TR", command,
+           "/SC", "DAILY", "/ST", daily_time, "/F", "/RL", "LIMITED"]
+    proc = subprocess.run(cmd, capture_output=True, text=True,
+                          encoding="mbcs", errors="replace",
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if proc.returncode == 0:
+        return True, "已注册到 Windows 计划任务"
+    # 已有的任务是最高权限建的，普通权限覆盖不了：提权再来一次（只弹这一次 UAC）
+    ok, detail = _register_task_elevated(daily_time)
+    if ok:
+        return True, "已以管理员身份更新计划任务（每天按新时间跑，之后不用再授权）"
+    first = (proc.stderr or proc.stdout or "").strip()[-200:]
+    return False, f"{first}\n提权重试：{detail}"
+
+
+def main() -> None:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="视频追更管家 · 客户端")
+    parser.add_argument("--tab", default="monitor", choices=("list", "monitor", "history"),
+                        help="打开时显示哪个标签页，默认运行监控")
+    parser.add_argument("--diag", action="store_true",
+                        help="只打印任务栏身份和路径就退出，用于排查图标/分组问题")
+    args, _unknown = parser.parse_known_args()
+
+    enable_aumid()
+    if args.diag:
+        print(f"AUMID={current_aumid()}")
+        print(f"TOOL_DIR={core.TOOL_DIR}")
+        print(f"icon={(core.TOOL_DIR / 'icon.ico').exists()}")
+        return
+
+    enable_dpi()
+    root = tk.Tk()
+    App(root, initial_tab=args.tab)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

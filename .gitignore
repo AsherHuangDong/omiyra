@@ -1,0 +1,25 @@
+# 运行时数据，绝不进版本库（里面有本机的真实路径和追更记录）
+watchlist.json
+state.json
+progress.json
+runs.json
+check_cache.json
+.running.lock
+logs/
+.work/
+
+# 打包残留
+build/
+dist/*.json
+dist/*.log
+*.spec
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 备份
+watchlist*.bak
+*.backup
