@@ -57,7 +57,7 @@ ChatGPT 本轮裁定（原文要点）：**Q1 立即修、Q2 保留并补齐后�
 | WP3 | 断点续传补齐：身份指纹、manifest、大小校验、同集旧身份清理、GC 白名单、失败保留 | `updater_core.py` `seg_cache_dir` / `write_seg_manifest` / `_gc_seg_cache` / `hls_download_to` | ✅ 已完成 |
 | WP4 | 真实文件级故障注入测试（不用 `py_compile` 冒充） | `tests/test_phase01.py`、`tests/test_seg_cache.py` | ✅ 已完成 |
 | WP5 | 文档 As-Is 修正 + To-Be 新建 | `ARCHITECTURE.md`、`docs/PRODUCT_ARCHITECTURE.md`、本文件 | ✅ 已完成 |
-| WP6 | 基线冻结：独立提交 + Git 标签 | `git tag v0.9.0-phase0.1` | ✅ 已完成 |
+| WP6 | 基线冻结：独立提交 + Git 标签 | `git tag v0.9.0-phase0.1` | ✅ 已完成：`e5c285c`（代码+测试）、`efdc1f8`（文档）、标签 `v0.9.0-phase0.1` |
 
 ---
 
