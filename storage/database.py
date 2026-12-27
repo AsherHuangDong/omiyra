@@ -25,7 +25,7 @@ from typing import Iterable, Optional
 DB_NAME = "library.db"
 DB_PATH = Path(__file__).resolve().parent.parent / DB_NAME
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 # 一次事务里最多等 5 秒锁，超时抛 sqlite3.OperationalError（调用方决定是否重试）
 BUSY_TIMEOUT_MS = 5000
@@ -82,7 +82,44 @@ CREATE TABLE IF NOT EXISTS app_setting (
 );
 """
 
-MIGRATIONS: tuple[tuple[int, str], ...] = ((1, _MIGRATION_1),)
+_MIGRATION_2 = """
+CREATE TABLE IF NOT EXISTS source (
+    id            TEXT PRIMARY KEY,
+    adapter_id    TEXT NOT NULL,
+    name          TEXT NOT NULL,
+    config_json   TEXT,
+    enabled       INTEGER NOT NULL DEFAULT 1,
+    status        TEXT NOT NULL DEFAULT 'unknown',
+    last_check_at TEXT,
+    last_error    TEXT,
+    last_note     TEXT,
+    meta_json     TEXT,
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_source_adapter ON source(adapter_id);
+
+CREATE TABLE IF NOT EXISTS discovered_item (
+    id             TEXT PRIMARY KEY,
+    source_id      TEXT NOT NULL REFERENCES source(id) ON DELETE CASCADE,
+    source_item_id TEXT NOT NULL,
+    title          TEXT NOT NULL,
+    item_uri       TEXT,
+    published_at   TEXT,
+    filename       TEXT,
+    size_bytes     INTEGER,
+    media_type     TEXT,
+    fingerprint    TEXT,
+    meta_json      TEXT,
+    first_seen_at  TEXT NOT NULL,
+    last_seen_at   TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_discovered_source_item
+    ON discovered_item(source_id, source_item_id);
+CREATE INDEX IF NOT EXISTS idx_discovered_title ON discovered_item(title);
+"""
+
+MIGRATIONS: tuple[tuple[int, str], ...] = ((1, _MIGRATION_1), (2, _MIGRATION_2))
 
 _ASSET_SQL = """
     INSERT INTO asset(id, title, season, media_type, kind, have_upto, enabled,
@@ -165,7 +202,8 @@ def open_db(path: Optional[Path] = None) -> sqlite3.Connection:
 
 def table_counts(conn: sqlite3.Connection) -> dict:
     out = {}
-    for name in ("asset", "file_record", "app_setting", "schema_migrations"):
+    for name in ("asset", "file_record", "app_setting", "source", "discovered_item",
+                 "schema_migrations"):
         try:
             out[name] = int(conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0])
         except sqlite3.DatabaseError:
@@ -319,3 +357,137 @@ def note_seen(conn: sqlite3.Connection, path_keys: Iterable[str]) -> int:
             )
             n += cur.rowcount
     return n
+
+
+# ---------------------------------------------------------------- 来源与发现条目（P3）
+
+_SOURCE_SQL = """
+    INSERT INTO source(id, adapter_id, name, config_json, enabled, status,
+                       last_check_at, last_error, last_note, meta_json, created_at, updated_at)
+    VALUES (:id, :adapter_id, :name, :config_json, :enabled, :status,
+            :last_check_at, :last_error, :last_note, :meta_json, :created_at, :updated_at)
+    ON CONFLICT(id) DO UPDATE SET
+        adapter_id=excluded.adapter_id, name=excluded.name, config_json=excluded.config_json,
+        enabled=excluded.enabled, status=excluded.status,
+        last_check_at=COALESCE(excluded.last_check_at, source.last_check_at),
+        last_error=excluded.last_error, last_note=excluded.last_note,
+        meta_json=excluded.meta_json, updated_at=excluded.updated_at
+"""
+
+# 唯一键是 (source_id, source_item_id)：同一条目重复发现只更新时间，不产生第二行。
+# 没有稳定 id 的来源由调用方用 fingerprint 充当 source_item_id（见 adapters/base.py）。
+_DISCOVERED_SQL = """
+    INSERT INTO discovered_item(id, source_id, source_item_id, title, item_uri, published_at,
+                                filename, size_bytes, media_type, fingerprint, meta_json,
+                                first_seen_at, last_seen_at)
+    VALUES (:id, :source_id, :source_item_id, :title, :item_uri, :published_at,
+            :filename, :size_bytes, :media_type, :fingerprint, :meta_json,
+            :first_seen_at, :last_seen_at)
+    ON CONFLICT(source_id, source_item_id) DO UPDATE SET
+        title=excluded.title, item_uri=excluded.item_uri,
+        published_at=COALESCE(excluded.published_at, discovered_item.published_at),
+        filename=COALESCE(excluded.filename, discovered_item.filename),
+        size_bytes=COALESCE(excluded.size_bytes, discovered_item.size_bytes),
+        media_type=COALESCE(excluded.media_type, discovered_item.media_type),
+        fingerprint=COALESCE(excluded.fingerprint, discovered_item.fingerprint),
+        meta_json=COALESCE(excluded.meta_json, discovered_item.meta_json),
+        last_seen_at=excluded.last_seen_at
+"""
+
+
+def _source_params(row: dict, ts: str) -> dict:
+    return {
+        "id": str(row["id"]),
+        "adapter_id": str(row["adapter_id"]),
+        "name": str(row["name"]),
+        "config_json": row.get("config_json"),
+        "enabled": 1 if row.get("enabled", True) else 0,
+        "status": row.get("status") or "unknown",
+        "last_check_at": row.get("last_check_at"),
+        "last_error": row.get("last_error") or "",
+        "last_note": row.get("last_note") or "",
+        "meta_json": row.get("meta_json"),
+        "created_at": row.get("created_at") or ts,
+        "updated_at": ts,
+    }
+
+
+def upsert_source(conn: sqlite3.Connection, row: dict) -> None:
+    with conn:
+        conn.execute(_SOURCE_SQL, _source_params(row, now_text()))
+
+
+def get_source(conn: sqlite3.Connection, source_id: str) -> Optional[dict]:
+    row = conn.execute("SELECT * FROM source WHERE id=?", (source_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def list_sources(conn: sqlite3.Connection, enabled_only: bool = False) -> list[dict]:
+    sql = "SELECT * FROM source"
+    if enabled_only:
+        sql += " WHERE enabled=1"
+    sql += " ORDER BY enabled DESC, name"
+    return [dict(r) for r in conn.execute(sql)]
+
+
+def set_source_enabled(conn: sqlite3.Connection, source_id: str, enabled: bool) -> int:
+    with conn:
+        cur = conn.execute("UPDATE source SET enabled=?, updated_at=? WHERE id=?",
+                           (1 if enabled else 0, now_text(), source_id))
+    return cur.rowcount
+
+
+def delete_source(conn: sqlite3.Connection, source_id: str) -> int:
+    """删来源会级联删它的发现条目（外键 ON DELETE CASCADE）。"""
+    with conn:
+        cur = conn.execute("DELETE FROM source WHERE id=?", (source_id,))
+    return cur.rowcount
+
+
+def record_source_check(conn: sqlite3.Connection, source_id: str, status: str,
+                        error: str = "", note: str = "") -> int:
+    """记一次检查结果：状态、时间、错误。不动启停。"""
+    with conn:
+        cur = conn.execute(
+            "UPDATE source SET status=?, last_check_at=?, last_error=?, last_note=?, updated_at=? "
+            "WHERE id=?",
+            (status or "unknown", now_text(), error or "", note or "", now_text(), source_id),
+        )
+    return cur.rowcount
+
+
+def upsert_discovered_many(conn: sqlite3.Connection, rows: Iterable[dict]) -> int:
+    ts = now_text()
+    params = []
+    for row in rows:
+        params.append({
+            "id": str(row["id"]),
+            "source_id": str(row["source_id"]),
+            "source_item_id": str(row["source_item_id"]),
+            "title": str(row.get("title") or ""),
+            "item_uri": row.get("item_uri"),
+            "published_at": row.get("published_at"),
+            "filename": row.get("filename"),
+            "size_bytes": row.get("size_bytes"),
+            "media_type": row.get("media_type"),
+            "fingerprint": row.get("fingerprint"),
+            "meta_json": row.get("meta_json"),
+            "first_seen_at": row.get("first_seen_at") or ts,
+            "last_seen_at": ts,
+        })
+    if not params:
+        return 0
+    with conn:
+        conn.executemany(_DISCOVERED_SQL, params)
+    return len(params)
+
+
+def list_discovered(conn: sqlite3.Connection, source_id: str = "", limit: int = 0) -> list[dict]:
+    if source_id:
+        rows = conn.execute(
+            "SELECT * FROM discovered_item WHERE source_id=? ORDER BY last_seen_at DESC",
+            (source_id,))
+    else:
+        rows = conn.execute("SELECT * FROM discovered_item ORDER BY last_seen_at DESC")
+    out = [dict(r) for r in rows]
+    return out[:limit] if limit else out

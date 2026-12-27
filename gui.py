@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import queue
 import re
@@ -31,6 +32,9 @@ import storage.database as db_lib
 import storage.library as lib_media
 import storage.migrate_json as mig_json
 import shared.schema as schema
+import adapters.sources as src_adapters
+from adapters.sources import base as src_base
+from engine import rule_engine as rules_eng
 
 APP_TITLE = "视频追更管家"
 TASK_NAME = "视频追更管家"
@@ -56,6 +60,15 @@ STATUS_TEXT = {
     "done": "完成",
 }
 STATUS_TAG = {"updated": "ok_row", "pending": "warn_row", "error": "bad_row", "skip": "skip_row"}
+
+# 来源检查状态 → 界面文案（P3）
+SRC_STATUS_TEXT = {
+    "unknown": "未检查",
+    "ready": "可用",
+    "empty": "没取到内容",
+    "invalid": "配置不对",
+    "error": "检查失败",
+}
 
 
 def center_window(win: tk.Misc, width: int, height: int,
@@ -280,18 +293,25 @@ class App:
         self.tab_monitor = ttk.Frame(self.nb, padding=(0, 8))
         self.tab_history = ttk.Frame(self.nb, padding=(0, 8))
         self.tab_library = ttk.Frame(self.nb, padding=(0, 8))
+        self.tab_source = ttk.Frame(self.nb, padding=(0, 8))
+        self.tab_rule = ttk.Frame(self.nb, padding=(0, 8))
         self.nb.add(self.tab_list, text="追更清单")
         self.nb.add(self.tab_monitor, text="运行监控")
         self.nb.add(self.tab_history, text="运行历史")
         self.nb.add(self.tab_library, text="媒体库")
+        self.nb.add(self.tab_source, text="来源")
+        self.nb.add(self.tab_rule, text="规则")
 
         self._build_list_tab()
         self._build_monitor_tab()
         self._build_history_tab()
         self._build_library_tab()
+        self._build_source_tab()
+        self._build_rule_tab()
         self._sync_buttons(False)
         tabs = {"list": self.tab_list, "monitor": self.tab_monitor,
-                "history": self.tab_history, "library": self.tab_library}
+                "history": self.tab_history, "library": self.tab_library,
+                "source": self.tab_source, "rule": self.tab_rule}
         self.nb.select(tabs.get(self.initial_tab, self.tab_monitor))
         self.nb.bind("<<NotebookTabChanged>>", self._on_tab_changed)
         self.root.after(1200, self._startup_reconcile)
@@ -518,9 +538,431 @@ class App:
 
     def _on_tab_changed(self, _event=None) -> None:
         with contextlib.suppress(Exception):
-            if self.nb.select() == str(self.tab_library) and not self._lib_loaded_once:
+            sel = self.nb.select()
+            if sel == str(self.tab_library) and not self._lib_loaded_once:
                 self._lib_loaded_once = True
                 self.refresh_library()
+            elif sel == str(self.tab_source) and not self._src_loaded_once:
+                self._src_loaded_once = True
+                self.refresh_sources()
+            elif sel == str(self.tab_rule) and not self._rule_loaded_once:
+                self._rule_loaded_once = True
+                self.refresh_rules()
+
+    # ---------------------------------------------------------------- 来源页（P3）
+    def _build_source_tab(self) -> None:
+        """来源页：适配器声明的能力、启停、手动检查。
+
+        检查会联网，放在后台线程；结果只写进索引库（`discovered_item` + 来源状态），
+        不动追更清单、不动磁盘上的任何文件。
+        """
+        page = self.tab_source
+        self._src_loaded_once = False
+        self._src_checking: set[str] = set()
+        self._src_rows: dict[str, dict] = {}
+
+        bar = ttk.Frame(page)
+        bar.pack(fill="x")
+        ttk.Button(bar, text="新增来源", style="Accent.TButton",
+                   command=self.add_source).pack(side="left")
+        ttk.Button(bar, text="编辑", command=self.edit_source).pack(side="left", padx=(6, 0))
+        ttk.Button(bar, text="删除", command=self.delete_source).pack(side="left", padx=(6, 0))
+        ttk.Button(bar, text="启用 / 停用",
+                   command=self.toggle_source).pack(side="left", padx=(6, 0))
+        ttk.Button(bar, text="立即检查",
+                   command=self.check_source_now).pack(side="left", padx=(6, 0))
+        ttk.Button(bar, text="刷新", command=self.refresh_sources).pack(side="right")
+
+        frame = ttk.Frame(page)
+        frame.pack(fill="both", expand=True, pady=(8, 0))
+        columns = ("name", "adapter", "enabled", "status", "last", "note", "caps")
+        self.src_tree = ttk.Treeview(frame, columns=columns, show="headings", selectmode="browse")
+        for key, (text, width, anchor) in {
+            "name": ("名称", 150, "w"),
+            "adapter": ("适配器", 110, "w"),
+            "enabled": ("启用", 44, "center"),
+            "status": ("状态", 66, "center"),
+            "last": ("上次检查", 118, "center"),
+            "note": ("说明 / 错误", 226, "w"),
+            "caps": ("能力（✓支持 ✗不支持）", 286, "w"),
+        }.items():
+            self.src_tree.heading(key, text=text)
+            self.src_tree.column(key, width=width, anchor=anchor,
+                                 stretch=(key in ("note", "caps")))
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=self.src_tree.yview)
+        self.src_tree.configure(yscrollcommand=scroll.set)
+        self.src_tree.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        self.src_tree.tag_configure("off", foreground="#9ca3af")
+        self.src_tree.tag_configure("bad", foreground="#b91c1c")
+        self.src_tree.bind("<Double-1>", lambda e: self.edit_source())
+
+        self.src_hint_var = tk.StringVar(value="")
+        ttk.Label(page, textvariable=self.src_hint_var, style="Hint.TLabel").pack(
+            anchor="w", pady=(6, 0))
+
+    def refresh_sources(self) -> None:
+        tree = getattr(self, "src_tree", None)
+        if tree is None or not tree.winfo_exists():
+            return
+        tree.delete(*tree.get_children())
+        self._src_rows.clear()
+        conn = None
+        try:
+            conn = db_lib.open_db()
+            src_adapters.ensure_builtin_sources(conn)
+            rows = src_adapters.describe_sources(conn)
+        except Exception as exc:  # noqa: BLE001
+            self.src_hint_var.set(f"索引库打不开：{exc}")
+            return
+        finally:
+            with contextlib.suppress(Exception):
+                if conn is not None:
+                    conn.close()
+
+        for r in rows:
+            note = r.get("last_error") or r.get("last_note") or ""
+            if r.get("capability_problems"):
+                note = "能力声明不完整：" + "；".join(r["capability_problems"])
+            iid = tree.insert("", "end", values=(
+                r.get("name") or "",
+                r.get("display_name") or r.get("adapter_id") or "",
+                "是" if r.get("enabled") else "否",
+                SRC_STATUS_TEXT.get(r.get("status") or "unknown", r.get("status") or ""),
+                r.get("last_check_at") or "-",
+                note,
+                r.get("capabilities_short") or r.get("capabilities_text") or "",
+            ))
+            self._src_rows[iid] = r
+            tags = []
+            if not r.get("enabled"):
+                tags.append("off")
+            if r.get("status") in ("error", "invalid"):
+                tags.append("bad")
+            if tags:
+                tree.item(iid, tags=tuple(tags))
+        self.src_hint_var.set(
+            f"来源 {len(rows)} 个（内置 3 个可停用、不可删）；"
+            "「立即检查」按配置里的剧名/频道取一次内容，只写索引库")
+
+    def _src_selected(self) -> dict:
+        tree = getattr(self, "src_tree", None)
+        if tree is None:
+            return {}
+        sel = tree.selection()
+        if not sel:
+            return {}
+        return self._src_rows.get(sel[0]) or {}
+
+    def add_source(self) -> None:
+        data = SourceDialog(self.root, None).result
+        if not data:
+            return
+        adapter = src_adapters.get_adapter(data["adapter_id"])
+        if adapter is None:
+            messagebox.showerror(APP_TITLE, "适配器不认识", parent=self.root)
+            return
+        problems = adapter.validate_config(data["config"])
+        if problems:
+            messagebox.showwarning(APP_TITLE, "配置有问题：\n" + "\n".join(problems),
+                                   parent=self.root)
+            return
+        from adapters import ids as adapter_ids
+
+        row = {
+            "id": adapter_ids.source_row_id(data["name"]),
+            "adapter_id": data["adapter_id"],
+            "name": data["name"],
+            "config_json": json.dumps(data["config"], ensure_ascii=False),
+            "enabled": True,
+            "status": "unknown",
+        }
+        with contextlib.suppress(Exception):
+            conn = db_lib.open_db()
+            try:
+                db_lib.upsert_source(conn, row)
+            finally:
+                conn.close()
+        self.refresh_sources()
+
+    def edit_source(self) -> None:
+        row = self._src_selected()
+        if not row:
+            messagebox.showinfo(APP_TITLE, "先在列表里选一个来源", parent=self.root)
+            return
+        data = SourceDialog(self.root, row).result
+        if not data:
+            return
+        adapter = src_adapters.get_adapter(data["adapter_id"])
+        if adapter is None:
+            messagebox.showerror(APP_TITLE, "适配器不认识", parent=self.root)
+            return
+        problems = adapter.validate_config(data["config"])
+        if problems:
+            messagebox.showwarning(APP_TITLE, "配置有问题：\n" + "\n".join(problems),
+                                   parent=self.root)
+            return
+        row.update({"adapter_id": data["adapter_id"], "name": data["name"],
+                    "config_json": json.dumps(data["config"], ensure_ascii=False)})
+        with contextlib.suppress(Exception):
+            conn = db_lib.open_db()
+            try:
+                db_lib.upsert_source(conn, row)
+            finally:
+                conn.close()
+        self.refresh_sources()
+
+    def delete_source(self) -> None:
+        row = self._src_selected()
+        if not row:
+            messagebox.showinfo(APP_TITLE, "先在列表里选一个来源", parent=self.root)
+            return
+        if row.get("id") in src_adapters.BUILTIN_SOURCE_IDS:
+            messagebox.showinfo(APP_TITLE, "内置来源不能删，只能停用。", parent=self.root)
+            return
+        if not messagebox.askyesno(APP_TITLE,
+                                   f"删除来源「{row.get('name')}」？\n"
+                                   "它抓到的内容记录会一起删掉，追更清单和磁盘文件不受影响。",
+                                   parent=self.root):
+            return
+        with contextlib.suppress(Exception):
+            conn = db_lib.open_db()
+            try:
+                db_lib.delete_source(conn, row["id"])
+            finally:
+                conn.close()
+        self.refresh_sources()
+
+    def toggle_source(self) -> None:
+        row = self._src_selected()
+        if not row:
+            messagebox.showinfo(APP_TITLE, "先在列表里选一个来源", parent=self.root)
+            return
+        with contextlib.suppress(Exception):
+            conn = db_lib.open_db()
+            try:
+                db_lib.set_source_enabled(conn, row["id"], not bool(row.get("enabled")))
+            finally:
+                conn.close()
+        self.refresh_sources()
+
+    def check_source_now(self) -> None:
+        """手动检查：按来源配置取一次内容。联网，放后台线程。"""
+        row = self._src_selected()
+        if not row:
+            messagebox.showinfo(APP_TITLE, "先在列表里选一个来源", parent=self.root)
+            return
+        sid = row["id"]
+        if sid in self._src_checking:
+            self.src_hint_var.set("这个来源正在检查，等它跑完")
+            return
+        adapter = src_adapters.get_adapter(row.get("adapter_id") or "")
+        if adapter is None:
+            self.src_hint_var.set(f"没有适配器「{row.get('adapter_id')}」，检查不了")
+            return
+        config = row.get("config") or {}
+        problems = adapter.validate_config(config)
+        if problems:
+            self._on_source_checked(sid, "invalid", "；".join(problems), "", [])
+            return
+        if not (config.get("query") or config.get("url") or config.get("chat")):
+            self.src_hint_var.set("这个来源还没配剧名/链接/频道，先在「编辑」里填上")
+            return
+
+        self._src_checking.add(sid)
+        self.src_hint_var.set(f"正在检查「{row.get('name')}」…（取一次内容，只写索引库）")
+        cfg = self.cfg
+
+        def work() -> None:
+            status, err, note, items = "ready", "", "", []
+            try:
+                res = adapter.fetch_items(config, cfg, None, lambda _m: None)
+                items = res.get("items") or []
+                notes = "；".join(res.get("notes") or [])
+                if not items:
+                    status = "empty"
+                    note = notes or "没取到内容"
+                else:
+                    note = f"取到 {len(items)} 条" + (f"（{notes}）" if notes else "")
+            except Exception as exc:  # noqa: BLE001
+                status, err = "error", str(exc)
+            self.root.after(0, lambda: self._on_source_checked(sid, status, err, note, items))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_source_checked(self, sid: str, status: str, err: str, note: str,
+                           items: list) -> None:
+        self._src_checking.discard(sid)
+        written = 0
+        with contextlib.suppress(Exception):
+            conn = db_lib.open_db()
+            try:
+                rows = []
+                for it in items or []:
+                    try:
+                        rows.append(it.as_row())
+                    except Exception:  # noqa: BLE001 - 单条错不影响别的
+                        continue
+                if rows:
+                    db_lib.upsert_discovered_many(conn, rows)
+                    written = len(rows)
+                db_lib.record_source_check(conn, sid, status, err, note)
+            finally:
+                conn.close()
+        self.refresh_sources()
+        head = SRC_STATUS_TEXT.get(status, status)
+        detail = err or note
+        self.src_hint_var.set(
+            f"检查完成：{head}" + (f"（{detail}）" if detail else "")
+            + (f"，新内容 {written} 条已写进索引库" if written else ""))
+
+    # ---------------------------------------------------------------- 规则页（P3）
+    def _build_rule_tab(self) -> None:
+        """规则页：条件 → 动作。测试模式只判定、不建任务。"""
+        page = self.tab_rule
+        self._rule_loaded_once = False
+        self._rule_rows: list[dict] = []
+
+        bar = ttk.Frame(page)
+        bar.pack(fill="x")
+        ttk.Button(bar, text="新增规则", style="Accent.TButton",
+                   command=self.add_rule).pack(side="left")
+        ttk.Button(bar, text="编辑", command=self.edit_rule).pack(side="left", padx=(6, 0))
+        ttk.Button(bar, text="删除", command=self.delete_rule).pack(side="left", padx=(6, 0))
+        ttk.Button(bar, text="启用 / 停用",
+                   command=self.toggle_rule).pack(side="left", padx=(6, 0))
+        ttk.Button(bar, text="测试模式", command=self.test_rules).pack(side="left", padx=(6, 0))
+        ttk.Button(bar, text="刷新", command=self.refresh_rules).pack(side="right")
+
+        frame = ttk.Frame(page)
+        frame.pack(fill="both", expand=True, pady=(8, 0))
+        columns = ("name", "desc", "state", "kind")
+        self.rule_tree = ttk.Treeview(frame, columns=columns, show="headings",
+                                      selectmode="browse")
+        for key, (text, width, anchor) in {
+            "name": ("规则", 220, "w"),
+            "desc": ("条件 → 动作", 620, "w"),
+            "state": ("状态", 80, "center"),
+            "kind": ("类型", 90, "center"),
+        }.items():
+            self.rule_tree.heading(key, text=text)
+            self.rule_tree.column(key, width=width, anchor=anchor, stretch=(key == "desc"))
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=self.rule_tree.yview)
+        self.rule_tree.configure(yscrollcommand=scroll.set)
+        self.rule_tree.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        self.rule_tree.tag_configure("off", foreground="#9ca3af")
+        self.rule_tree.bind("<Double-1>", lambda e: self.edit_rule())
+
+        self.rule_hint_var = tk.StringVar(value="")
+        ttk.Label(page, textvariable=self.rule_hint_var, style="Hint.TLabel").pack(
+            anchor="w", pady=(6, 0))
+
+    def _rule_conn_load(self) -> list[dict]:
+        conn = db_lib.open_db()
+        try:
+            return rules_eng.load_rules(conn)
+        finally:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+    def refresh_rules(self) -> None:
+        tree = getattr(self, "rule_tree", None)
+        if tree is None or not tree.winfo_exists():
+            return
+        tree.delete(*tree.get_children())
+        try:
+            self._rule_rows = self._rule_conn_load()
+        except Exception as exc:  # noqa: BLE001
+            self.rule_hint_var.set(f"规则读不出来：{exc}")
+            return
+        for idx, rule in enumerate(self._rule_rows):
+            iid = tree.insert("", "end", values=(
+                rule["name"],
+                rules_eng.describe_rule(rule),
+                "启用" if rule["enabled"] else "停用",
+                "内置" if rule["builtin"] else "自定义",
+            ))
+            if not rule["enabled"]:
+                tree.item(iid, tags=("off",))
+        self.rule_hint_var.set(
+            f"规则 {len(self._rule_rows)} 条。内置规则无条件、动作=建任务，等价于现有行为；"
+            "\n自定义规则只在「测试模式」里验证，实际执行仍走现有 run 流程（P4 接任务化）")
+
+    def _rule_selected(self) -> tuple[int, dict]:
+        tree = getattr(self, "rule_tree", None)
+        if tree is None:
+            return -1, {}
+        sel = tree.selection()
+        if not sel:
+            return -1, {}
+        idx = tree.index(sel[0])
+        if 0 <= idx < len(self._rule_rows):
+            return idx, self._rule_rows[idx]
+        return -1, {}
+
+    def _save_rule_rows(self) -> None:
+        conn = db_lib.open_db()
+        try:
+            self._rule_rows = rules_eng.save_rules(conn, self._rule_rows)
+        finally:
+            with contextlib.suppress(Exception):
+                conn.close()
+        self.refresh_rules()
+
+    def add_rule(self) -> None:
+        data = RuleDialog(self.root, None).result
+        if not data:
+            return
+        problems = rules_eng.validate_rule(data)
+        if problems:
+            messagebox.showwarning(APP_TITLE, "规则有问题：\n" + "\n".join(problems),
+                                   parent=self.root)
+            return
+        self._rule_rows.append(rules_eng.normalize_rule(data))
+        self._save_rule_rows()
+
+    def edit_rule(self) -> None:
+        idx, rule = self._rule_selected()
+        if idx < 0:
+            messagebox.showinfo(APP_TITLE, "先在列表里选一条规则", parent=self.root)
+            return
+        data = RuleDialog(self.root, rule).result
+        if not data:
+            return
+        problems = rules_eng.validate_rule(data)
+        if problems:
+            messagebox.showwarning(APP_TITLE, "规则有问题：\n" + "\n".join(problems),
+                                   parent=self.root)
+            return
+        data["id"] = rule["id"]
+        data["builtin"] = rule.get("builtin", False)
+        self._rule_rows[idx] = rules_eng.normalize_rule(data)
+        self._save_rule_rows()
+
+    def delete_rule(self) -> None:
+        idx, rule = self._rule_selected()
+        if idx < 0:
+            messagebox.showinfo(APP_TITLE, "先在列表里选一条规则", parent=self.root)
+            return
+        if rule.get("builtin"):
+            messagebox.showinfo(APP_TITLE, "内置规则不能删，只能停用。", parent=self.root)
+            return
+        if not messagebox.askyesno(APP_TITLE, f"删除规则「{rule['name']}」？", parent=self.root):
+            return
+        del self._rule_rows[idx]
+        self._save_rule_rows()
+
+    def toggle_rule(self) -> None:
+        idx, rule = self._rule_selected()
+        if idx < 0:
+            messagebox.showinfo(APP_TITLE, "先在列表里选一条规则", parent=self.root)
+            return
+        rule["enabled"] = not rule["enabled"]
+        self._save_rule_rows()
+
+    def test_rules(self) -> None:
+        RuleTestDialog(self.root, self._rule_conn_load)
 
     def _schedule_lib_refresh(self) -> None:
         """搜索框每敲一个字都重排列表太浪费，等 250ms 再刷。"""
@@ -2032,11 +2474,349 @@ def register_task(daily_time: str) -> tuple[bool, str]:
     return False, f"{first}\n提权重试：{detail}"
 
 
+# ---------------------------------------------------------------------- 来源对话框（P3）
+class SourceDialog:
+    """新增 / 编辑来源。
+
+    适配器下拉只列已实现的三个（youzi / yeguo / telegram）；
+    没有实测过的平台不进这个列表，避免"界面说支持、实际跑不通"。
+    """
+
+    def __init__(self, parent: tk.Tk, row: dict | None) -> None:
+        self.result = None
+        row = row or {}
+        self.win = tk.Toplevel(parent)
+        self.win.title("编辑来源" if row else "新增来源")
+        self.win.transient(parent)
+        center_window(self.win, 640, 430, parent)
+        self.win.grab_set()
+
+        body = ttk.Frame(self.win, padding=14)
+        body.pack(fill="both", expand=True)
+        pad = {"padx": 10, "pady": 6}
+
+        self.adapters = src_adapters.list_adapters()
+        self._labels = [f"{a.display_name}（{a.adapter_id}）" for a in self.adapters]
+        cfg = src_adapters.source_config(row) if row else {}
+        cur_adapter = str(row.get("adapter_id") or self.adapters[0].adapter_id)
+        cur_label = self._labels[next((i for i, a in enumerate(self.adapters)
+                                       if a.adapter_id == cur_adapter), 0)]
+
+        self.name_var = tk.StringVar(value=str(row.get("name") or ""))
+        self.adapter_var = tk.StringVar(value=cur_label)
+        self.query_var = tk.StringVar(value=str(cfg.get("query") or ""))
+        self.url_var = tk.StringVar(value=str(cfg.get("url") or ""))
+        self.chat_var = tk.StringVar(value=str(cfg.get("chat") or ""))
+
+        ttk.Label(body, text="名称").grid(row=0, column=0, sticky="w", **pad)
+        ttk.Entry(body, textvariable=self.name_var, width=40).grid(
+            row=0, column=1, columnspan=2, sticky="we", **pad)
+
+        ttk.Label(body, text="适配器").grid(row=1, column=0, sticky="w", **pad)
+        box = ttk.Combobox(body, textvariable=self.adapter_var, state="readonly",
+                           values=self._labels, width=30)
+        box.grid(row=1, column=1, sticky="w", **pad)
+        box.bind("<<ComboboxSelected>>", lambda e: self._sync_fields())
+
+        ttk.Label(body, text="搜索词（剧名）").grid(row=2, column=0, sticky="w", **pad)
+        ttk.Entry(body, textvariable=self.query_var, width=40).grid(
+            row=2, column=1, columnspan=2, sticky="we", **pad)
+        ttk.Label(body, text="「立即检查」就按这个词取一次内容",
+                  style="Hint.TLabel").grid(row=3, column=1, columnspan=2, sticky="w", padx=10)
+
+        self.lbl_url = ttk.Label(body, text="剧集页链接")
+        self.lbl_url.grid(row=4, column=0, sticky="w", **pad)
+        self.ent_url = ttk.Entry(body, textvariable=self.url_var, width=40)
+        self.ent_url.grid(row=4, column=1, columnspan=2, sticky="we", **pad)
+
+        self.lbl_chat = ttk.Label(body, text="频道")
+        self.lbl_chat.grid(row=6, column=0, sticky="w", **pad)
+        self.ent_chat = ttk.Entry(body, textvariable=self.chat_var, width=40)
+        self.ent_chat.grid(row=6, column=1, columnspan=2, sticky="we", **pad)
+
+        ttk.Label(body, text="能力声明").grid(row=7, column=0, sticky="nw", **pad)
+        self.caps_var = tk.StringVar(value="")
+        ttk.Label(body, textvariable=self.caps_var, style="Hint.TLabel", wraplength=460,
+                  justify="left").grid(row=7, column=1, columnspan=2, sticky="w", **pad)
+
+        footer = ttk.Frame(body)
+        footer.grid(row=8, column=0, columnspan=3, sticky="we", pady=(14, 0))
+        ttk.Button(footer, text="取消", width=9, command=self._close).pack(side="right")
+        ttk.Button(footer, text="保存", width=9, style="Accent.TButton",
+                   command=self._save).pack(side="right", padx=(0, 8))
+
+        body.columnconfigure(1, weight=1)
+        self._sync_fields()
+        self.win.wait_window()
+
+    def _adapter(self):
+        label = self.adapter_var.get()
+        for idx, text in enumerate(self._labels):
+            if text == label:
+                return self.adapters[idx]
+        return self.adapters[0]
+
+    def _sync_fields(self) -> None:
+        adapter = self._adapter()
+        if adapter.adapter_id == "telegram":
+            self.lbl_url.grid_remove()
+            self.ent_url.grid_remove()
+            self.lbl_chat.grid()
+            self.ent_chat.grid()
+        else:
+            self.lbl_url.grid()
+            self.ent_url.grid()
+            self.lbl_chat.grid_remove()
+            self.ent_chat.grid_remove()
+        self.caps_var.set(adapter.describe_capabilities())
+
+    def _save(self) -> None:
+        adapter = self._adapter()
+        name = self.name_var.get().strip()
+        if not name:
+            messagebox.showwarning(APP_TITLE, "名称不能空", parent=self.win)
+            return
+        config = {"query": self.query_var.get().strip()}
+        if adapter.adapter_id == "telegram":
+            config["chat"] = self.chat_var.get().strip()
+        else:
+            config["url"] = self.url_var.get().strip()
+        self.result = {"name": name, "adapter_id": adapter.adapter_id, "config": config}
+        self.win.destroy()
+
+    def _close(self) -> None:
+        self.result = None
+        self.win.destroy()
+
+
+# ---------------------------------------------------------------------- 规则对话框（P3）
+class RuleDialog:
+    """新增 / 编辑规则。条件用固定字段，不搞表达式语言——写错一个符号就该报错，而不是静默不匹配。"""
+
+    def __init__(self, parent: tk.Tk, rule: dict | None) -> None:
+        self.result = None
+        rule = rules_eng.normalize_rule(rule) if rule else None
+        self.win = tk.Toplevel(parent)
+        self.win.title("编辑规则" if rule else "新增规则")
+        self.win.transient(parent)
+        center_window(self.win, 680, 520, parent)
+        self.win.grab_set()
+
+        body = ttk.Frame(self.win, padding=14)
+        body.pack(fill="both", expand=True)
+        pad = {"padx": 10, "pady": 5}
+
+        conds: dict[str, str] = {}
+        for cond in (rule or {}).get("conditions") or []:
+            conds[str(cond.get("type"))] = str(cond.get("value") or "")
+        actions = (rule or {}).get("actions") or {}
+
+        self.name_var = tk.StringVar(value=(rule or {}).get("name") or "")
+        self.logic_var = tk.StringVar(value="全部满足（AND）" if (rule or {}).get("logic", "and") == "and"
+                                               else "任一满足（OR）")
+        self.title_in = tk.StringVar(value=conds.get("title_contains", ""))
+        self.title_out = tk.StringVar(value=conds.get("title_not_contains", ""))
+        self.ext_var = tk.StringVar(value=conds.get("ext_in", ""))
+        self.size_min = tk.StringVar(value=conds.get("size_min", ""))
+        self.size_max = tk.StringVar(value=conds.get("size_max", ""))
+        self.source_in = tk.StringVar(value=conds.get("source_in", ""))
+        self.create_task = tk.BooleanVar(value=bool(actions.get("create_task", True)))
+        self.target_dir = tk.StringVar(value=str(actions.get("target_dir") or ""))
+        self.naming = tk.StringVar(value=str(actions.get("naming") or ""))
+
+        ttk.Label(body, text="规则名").grid(row=0, column=0, sticky="w", **pad)
+        ttk.Entry(body, textvariable=self.name_var, width=40).grid(
+            row=0, column=1, columnspan=2, sticky="we", **pad)
+
+        ttk.Label(body, text="条件关系").grid(row=1, column=0, sticky="w", **pad)
+        ttk.Combobox(body, textvariable=self.logic_var, state="readonly", width=16,
+                     values=("全部满足（AND）", "任一满足（OR）")).grid(
+            row=1, column=1, sticky="w", **pad)
+
+        ttk.Separator(body, orient="horizontal").grid(row=2, column=0, columnspan=3,
+                                                      sticky="we", pady=8)
+
+        rows = (
+            ("标题包含", self.title_in, "多个词用逗号分隔，命中任一即可"),
+            ("标题不含", self.title_out, "命中任一词就排除这条"),
+            ("扩展名", self.ext_var, "例：mp4,mkv（不带点也行）"),
+            ("大小不小于(MB)", self.size_min, "留空表示不限"),
+            ("大小不超过(MB)", self.size_max, "没有大小信息的内容按不通过"),
+            ("来源", self.source_in, "youzi / yeguo / telegram，逗号分隔"),
+        )
+        for i, (label, var, hint) in enumerate(rows, start=3):
+            ttk.Label(body, text=label).grid(row=i, column=0, sticky="w", **pad)
+            ttk.Entry(body, textvariable=var, width=28).grid(row=i, column=1, sticky="w", **pad)
+            ttk.Label(body, text=hint, style="Hint.TLabel").grid(
+                row=i, column=2, sticky="w", padx=(4, 10))
+
+        base = 3 + len(rows)
+        ttk.Separator(body, orient="horizontal").grid(row=base, column=0, columnspan=3,
+                                                      sticky="we", pady=8)
+        ttk.Label(body, text="动作").grid(row=base + 1, column=0, sticky="nw", **pad)
+        act = ttk.Frame(body)
+        act.grid(row=base + 1, column=1, columnspan=2, sticky="we", **pad)
+        ttk.Checkbutton(act, text="匹配后建任务", variable=self.create_task).pack(anchor="w")
+        row_dir = ttk.Frame(act)
+        row_dir.pack(fill="x", pady=(4, 0))
+        ttk.Label(row_dir, text="目标目录").pack(side="left")
+        ttk.Entry(row_dir, textvariable=self.target_dir, width=30).pack(side="left", padx=(6, 0))
+        row_name = ttk.Frame(act)
+        row_name.pack(fill="x", pady=(4, 0))
+        ttk.Label(row_name, text="命名模板").pack(side="left")
+        ttk.Entry(row_name, textvariable=self.naming, width=30).pack(side="left", padx=(6, 0))
+        ttk.Label(act, text="命名模板留空 = 沿用现有命名（P3 只保存，实际生效在 P4 任务化之后）",
+                  style="Hint.TLabel").pack(anchor="w", pady=(4, 0))
+
+        footer = ttk.Frame(body)
+        footer.grid(row=base + 2, column=0, columnspan=3, sticky="we", pady=(14, 0))
+        ttk.Button(footer, text="取消", width=9, command=self._close).pack(side="right")
+        ttk.Button(footer, text="保存", width=9, style="Accent.TButton",
+                   command=self._save).pack(side="right", padx=(0, 8))
+
+        body.columnconfigure(1, weight=1)
+        self.win.wait_window()
+
+    def _save(self) -> None:
+        name = self.name_var.get().strip()
+        if not name:
+            messagebox.showwarning(APP_TITLE, "规则名不能空", parent=self.win)
+            return
+        conditions = []
+        for ctype, var in (("title_contains", self.title_in),
+                           ("title_not_contains", self.title_out),
+                           ("ext_in", self.ext_var),
+                           ("size_min", self.size_min),
+                           ("size_max", self.size_max),
+                           ("source_in", self.source_in)):
+            value = var.get().strip()
+            if value:
+                conditions.append({"type": ctype, "value": value})
+        for ctype, var in (("size_min", self.size_min), ("size_max", self.size_max)):
+            value = var.get().strip()
+            if value:
+                try:
+                    float(value)
+                except ValueError:
+                    messagebox.showwarning(APP_TITLE, f"{ctype} 要填数字（MB）", parent=self.win)
+                    return
+        self.result = {
+            "id": rules_eng.rule_row_id(name),
+            "name": name,
+            "logic": "and" if self.logic_var.get().startswith("全部") else "or",
+            "conditions": conditions,
+            "actions": {
+                "create_task": bool(self.create_task.get()),
+                "target_dir": self.target_dir.get().strip(),
+                "naming": self.naming.get().strip(),
+            },
+        }
+        self.win.destroy()
+
+    def _close(self) -> None:
+        self.result = None
+        self.win.destroy()
+
+
+# ---------------------------------------------------------------------- 规则测试模式（P3）
+class RuleTestDialog:
+    """规则测试：只判定、只解释原因，不建任务、不写库。"""
+
+    def __init__(self, parent: tk.Tk, loader) -> None:
+        self.loader = loader
+        self.win = tk.Toplevel(parent)
+        self.win.title("规则测试（不建任务）")
+        self.win.transient(parent)
+        center_window(self.win, 720, 540, parent)
+        self.win.grab_set()
+
+        body = ttk.Frame(self.win, padding=14)
+        body.pack(fill="both", expand=True)
+
+        form = ttk.Frame(body)
+        form.pack(fill="x")
+        self.title_var = tk.StringVar(value="修仙狂徒1-10.mp4")
+        self.file_var = tk.StringVar(value="修仙狂徒1-10.mp4")
+        self.size_var = tk.StringVar(value="350")
+        self.source_var = tk.StringVar(value="youzi")
+
+        ttk.Label(form, text="标题").pack(side="left")
+        ttk.Entry(form, textvariable=self.title_var, width=24).pack(side="left", padx=(4, 10))
+        ttk.Label(form, text="文件名").pack(side="left")
+        ttk.Entry(form, textvariable=self.file_var, width=22).pack(side="left", padx=(4, 10))
+        ttk.Label(form, text="大小(MB)").pack(side="left")
+        ttk.Entry(form, textvariable=self.size_var, width=7).pack(side="left", padx=(4, 10))
+        ttk.Label(form, text="来源").pack(side="left")
+        ttk.Combobox(form, textvariable=self.source_var, width=9, state="readonly",
+                     values=("youzi", "yeguo", "telegram", "")).pack(side="left", padx=(4, 0))
+
+        ttk.Button(body, text="判定", style="Accent.TButton",
+                   command=self._run).pack(anchor="w", pady=(8, 4))
+        ttk.Label(body, text="只比较条件、给出原因；不会创建任务、不会改追更清单。",
+                  style="Hint.TLabel").pack(anchor="w")
+
+        frame = ttk.Frame(body)
+        frame.pack(fill="both", expand=True, pady=(8, 0))
+        self.out = tk.Text(frame, wrap="word", font=("Consolas", 9), height=18)
+        out_scroll = ttk.Scrollbar(frame, orient="vertical", command=self.out.yview)
+        self.out.configure(yscrollcommand=out_scroll.set)
+        self.out.pack(side="left", fill="both", expand=True)
+        out_scroll.pack(side="right", fill="y")
+
+        ttk.Button(body, text="关闭", width=9, command=self.win.destroy).pack(
+            anchor="e", pady=(8, 0))
+        self._run()
+        self.win.wait_window()
+
+    def _run(self) -> None:
+        size_mb = self.size_var.get().strip()
+        try:
+            size_bytes = int(float(size_mb) * 1024 * 1024) if size_mb else None
+        except ValueError:
+            size_bytes = None
+        ctx = {
+            "title": self.title_var.get(),
+            "filename": self.file_var.get(),
+            "size_bytes": size_bytes,
+            "source_id": self.source_var.get(),
+        }
+        try:
+            rules = self.loader()
+        except Exception as exc:  # noqa: BLE001
+            self._write(f"规则读不出来：{exc}\n")
+            return
+        results = rules_eng.evaluate(rules, ctx)
+        lines = [f"输入：{ctx['title']}｜{ctx['filename']}｜"
+                 f"{'-' if size_bytes is None else f'{size_bytes / 1024 / 1024:.1f}MB'}｜"
+                 f"{ctx['source_id'] or '(无来源)'}", ""]
+        hit = 0
+        for res in results:
+            mark = "命中" if res["matched"] else "不命中"
+            lines.append(f"[{mark}] {res['name']}（{res['summary']}）")
+            for cond in res["conditions"]:
+                lines.append(f"    - {cond['why']}")
+            if res["matched"]:
+                hit += 1
+                act = res["actions"]
+                lines.append(f"    → 动作：{'建任务' if act['create_task'] else '只记录'}"
+                             + (f"，目录 {act['target_dir']}" if act["target_dir"] else ""))
+            lines.append("")
+        lines.append(f"共 {len(results)} 条规则，命中 {hit} 条。测试模式不产生任何任务。")
+        self._write("\n".join(lines) + "\n")
+
+    def _write(self, text: str) -> None:
+        self.out.configure(state="normal")
+        self.out.delete("1.0", "end")
+        self.out.insert("1.0", text)
+        self.out.configure(state="disabled")
+
+
 def main() -> None:
     import argparse
 
     parser = argparse.ArgumentParser(description="视频追更管家 · 客户端")
-    parser.add_argument("--tab", default="monitor", choices=("list", "monitor", "history", "library"),
+    parser.add_argument("--tab", default="monitor",
+                        choices=("list", "monitor", "history", "library", "source", "rule"),
                         help="打开时显示哪个标签页，默认运行监控")
     parser.add_argument("--diag", action="store_true",
                         help="只打印任务栏身份和路径就退出，用于排查图标/分组问题")

@@ -47,15 +47,20 @@ def touch(path: Path, size: int = 1024) -> Path:
 def test_database() -> None:
     _DBP = DBP_A
     c = db.open_db(_DBP)
-    check("A1 建库到 v1", db.schema_version(c) == 1, str(db.schema_version(c)))
+    check("A1 建库到最新版本", db.schema_version(c) == db.SCHEMA_VERSION,
+          f"{db.schema_version(c)} vs {db.SCHEMA_VERSION}")
     counts = db.table_counts(c)
-    check("A2 四张表都在", all(counts.get(t) == 0 for t in ("asset", "file_record", "app_setting"))
-          and counts.get("schema_migrations") == 1, str(counts))
+    # P3 起多了 source / discovered_item，表清单跟着 SCHEMA_VERSION 走
+    check("A2 表都在且都是空的",
+          all(counts.get(t) == 0 for t in
+              ("asset", "file_record", "app_setting", "source", "discovered_item"))
+          and counts.get("schema_migrations") == len(db.MIGRATIONS), str(counts))
     c.close()
 
     c2 = db.open_db(_DBP)
     check("A3 重复打开幂等（迁移不重复记录）",
-          db.schema_version(c2) == 1 and db.table_counts(c2)["schema_migrations"] == 1)
+          db.schema_version(c2) == db.SCHEMA_VERSION
+          and db.table_counts(c2)["schema_migrations"] == len(db.MIGRATIONS))
     check("A4 路径键忽略大小写", db.norm_key(r"C:\A\b.mp4") == db.norm_key(r"c:\a\B.mp4"))
 
     db.upsert_asset(c2, {"id": "a1", "title": "同一部", "season": 1})
