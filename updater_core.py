@@ -746,6 +746,9 @@ def default_config() -> dict:
             "tdl_exe": str(TDL_EXE),
             "tdl_namespace": "default",
             "keep_season_folder": True,
+            # U2：客户端开着时按「来源」各自的检查间隔自动查一次（单源、串行、只写索引库）。
+            # 关掉它不影响每日定时那一轮；各来源间隔默认 0（=不单独检查），所以默认不会多出请求。
+            "auto_source_check": True,
         },
         "items": [],
     }

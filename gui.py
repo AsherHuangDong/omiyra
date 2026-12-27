@@ -36,6 +36,7 @@ import shared.schema as schema
 import adapters.sources as src_adapters
 from adapters.sources import base as src_base
 from engine import rule_engine as rules_eng
+from engine import sources_due as due_mod
 # 界面层：颜色/字号/间距令牌与全部 ttk 样式都收在 ui.theme 里（A 方案·渐进换皮）
 from ui import theme as ui_theme
 from ui import widgets as ui_w
@@ -1337,16 +1338,18 @@ class App:
 
         card, frame = ui_w.section(page, padding=(8, 6))
         card.pack(fill="both", expand=True, pady=(ui_theme.px(page, 8), 0))
-        columns = ("name", "adapter", "enabled", "status", "last", "note", "caps")
+        columns = ("name", "adapter", "enabled", "status", "last", "interval", "next",
+                   "note")
         self.src_tree = ttk.Treeview(frame, columns=columns, show="headings", selectmode="browse")
         for key, (text, width, anchor) in {
             "name": ("名称", 150, "w"),
             "adapter": ("适配器", 110, "w"),
             "enabled": ("启用", 44, "center"),
             "status": ("状态", 66, "center"),
-            "last": ("上次检查", 140, "center"),
-            "note": ("说明 / 错误", 226, "w"),
-            "caps": ("能力（✓支持 ✗不支持）", 286, "w"),
+            "last": ("上次检查", 152, "center"),
+            "interval": ("检查间隔", 150, "w"),
+            "next": ("下次检查", 100, "center"),
+            "note": ("说明 / 错误", 300, "w"),
         }.items():
             self.src_tree.heading(key, text=text)
             self.src_tree.column(key, width=width, anchor=anchor,
@@ -1358,6 +1361,8 @@ class App:
         self.src_tree.tag_configure("off", foreground=ui_theme.INK_DIM)
         self.src_tree.tag_configure("bad", foreground=ui_theme.DANGER)
         self.src_tree.bind("<Double-1>", lambda e: self.edit_source())
+        # 能力全文放底部提示行：表格里塞不下，选中一行就能看到（不丢信息）
+        self.src_tree.bind("<<TreeviewSelect>>", lambda e: self._show_source_caps())
         self.src_empty = ui_w.empty_state(
             frame, "还没有可用的来源", "点「新增来源」添加站点/频道；内置来源会自动出现",
             icon=40, bg=ui_theme.SURFACE)
@@ -1391,8 +1396,9 @@ class App:
                 "是" if r.get("enabled") else "否",
                 SRC_STATUS_TEXT.get(r.get("status") or "unknown", r.get("status") or ""),
                 r.get("last_check_at") or "-",
+                due_mod.interval_text(due_mod.interval_seconds(r)),
+                due_mod.next_text(r) if r.get("enabled") else "—",
                 note,
-                r.get("capabilities_short") or r.get("capabilities_text") or "",
             ))
             self._src_rows[iid] = r
             tags = []
@@ -1404,8 +1410,21 @@ class App:
                 tree.item(iid, tags=tuple(tags))
         self.src_hint_var.set(
             f"来源 {len(rows)} 个（内置 3 个可停用、不可删）；"
-            "「立即检查」按配置里的剧名/频道取一次内容，只写索引库")
+            "「立即检查」按配置里的剧名/频道取一次内容，只写索引库；"
+            "「检查间隔」设了就按它自动查（要客户端开着）")
         self._toggle_overlay(getattr(self, "src_empty", None), not rows)
+
+    def _show_source_caps(self) -> None:
+        """把选中来源的能力声明与配置摘要放到提示行（表格里没有能力列了）。"""
+        row = self._src_selected()
+        if not row:
+            return
+        caps = row.get("capabilities_text") or "未知适配器"
+        cfg = row.get("config") or {}
+        bits = [f"{k}={v}" for k, v in cfg.items() if v]
+        self.src_hint_var.set(
+            f"「{row.get('name')}」能力：{caps}"
+            + (("；配置：" + "，".join(bits)) if bits else "；配置还没填"))
 
     def _src_selected(self) -> dict:
         tree = getattr(self, "src_tree", None)
@@ -1438,6 +1457,7 @@ class App:
             "config_json": json.dumps(data["config"], ensure_ascii=False),
             "enabled": True,
             "status": "unknown",
+            "check_interval_seconds": int(data.get("check_interval_seconds") or 0),
         }
         with contextlib.suppress(Exception):
             conn = db_lib.open_db()
@@ -1465,7 +1485,8 @@ class App:
                                    parent=self.root)
             return
         row.update({"adapter_id": data["adapter_id"], "name": data["name"],
-                    "config_json": json.dumps(data["config"], ensure_ascii=False)})
+                    "config_json": json.dumps(data["config"], ensure_ascii=False),
+                    "check_interval_seconds": int(data.get("check_interval_seconds") or 0)})
         with contextlib.suppress(Exception):
             conn = db_lib.open_db()
             try:
@@ -1514,25 +1535,41 @@ class App:
         if not row:
             messagebox.showinfo(APP_TITLE, "先在列表里选一个来源", parent=self.root)
             return
+        self._start_source_check(row)
+
+    def _start_source_check(self, row: dict, auto: bool = False) -> bool:
+        """一个来源的检查：校验配置 → 后台线程取内容 → 回主线程写库。
+
+        手动「立即检查」和 U2 的到期自动检查共用这一段（只有提示文案不同），
+        免得两条路各写一遍线程与写库逻辑。
+        """
         sid = row["id"]
-        if sid in self._src_checking:
-            self.src_hint_var.set("这个来源正在检查，等它跑完")
-            return
+        if sid in getattr(self, "_src_checking", set()):
+            if not auto:
+                self.src_hint_var.set("这个来源正在检查，等它跑完")
+            return False
         adapter = src_adapters.get_adapter(row.get("adapter_id") or "")
         if adapter is None:
-            self.src_hint_var.set(f"没有适配器「{row.get('adapter_id')}」，检查不了")
-            return
+            if not auto:
+                self.src_hint_var.set(f"没有适配器「{row.get('adapter_id')}」，检查不了")
+            return False
         config = row.get("config") or {}
         problems = adapter.validate_config(config)
         if problems:
-            self._on_source_checked(sid, "invalid", "；".join(problems), "", [])
-            return
+            if auto:
+                # 自动检查时配置坏了不要每 60 秒重试一遍：记 invalid，等用户改
+                self._on_source_checked(sid, "invalid", "；".join(problems), "", [], auto)
+            else:
+                self._on_source_checked(sid, "invalid", "；".join(problems), "", [])
+            return False
         if not (config.get("query") or config.get("url") or config.get("chat")):
-            self.src_hint_var.set("这个来源还没配剧名/链接/频道，先在「编辑」里填上")
-            return
+            if not auto:
+                self.src_hint_var.set("这个来源还没配剧名/链接/频道，先在「编辑」里填上")
+            return False
 
         self._src_checking.add(sid)
-        self.src_hint_var.set(f"正在检查「{row.get('name')}」…（取一次内容，只写索引库）")
+        print_prefix = "自动检查" if auto else "正在检查"
+        self.src_hint_var.set(f"{print_prefix}「{row.get('name')}」…（取一次内容，只写索引库）")
         cfg = self.cfg
 
         def work() -> None:
@@ -1548,12 +1585,40 @@ class App:
                     note = f"取到 {len(items)} 条" + (f"（{notes}）" if notes else "")
             except Exception as exc:  # noqa: BLE001
                 status, err = "error", str(exc)
-            self.root.after(0, lambda: self._on_source_checked(sid, status, err, note, items))
+            self.root.after(0, lambda: self._on_source_checked(
+                sid, status, err, note, items, auto))
 
         threading.Thread(target=work, daemon=True).start()
+        return True
+
+    def _auto_source_check_tick(self) -> None:
+        """U2：每 60 秒看一次有没有来源到点了，一次只跑一个（不并发打站点）。
+
+        只在客户端开着时生效：没有常驻服务，所以不会在用户不知情时偷偷联网。
+        各来源间隔默认 0（不单独检查），因此这条链路默认什么都不做。
+        """
+        if not (self.cfg.get("settings") or {}).get("auto_source_check", True):
+            return
+        if getattr(self, "_src_checking", None):
+            return                                  # 手上还有检查在跑
+        if time.time() - getattr(self, "_auto_src_at", 0.0) < 60:
+            return
+        self._auto_src_at = time.time()
+        try:
+            conn = db_lib.open_db()
+            try:
+                rows = src_adapters.describe_sources(conn)
+            finally:
+                conn.close()
+        except Exception:  # noqa: BLE001
+            return
+        picked = due_mod.due_sources(rows)
+        if not picked:
+            return
+        self._start_source_check(picked[0], auto=True)
 
     def _on_source_checked(self, sid: str, status: str, err: str, note: str,
-                           items: list) -> None:
+                           items: list, auto: bool = False) -> None:
         self._src_checking.discard(sid)
         written = 0
         with contextlib.suppress(Exception):
@@ -1575,7 +1640,8 @@ class App:
         head = SRC_STATUS_TEXT.get(status, status)
         detail = err or note
         self.src_hint_var.set(
-            f"检查完成：{head}" + (f"（{detail}）" if detail else "")
+            ("自动" if auto else "") + f"检查完成：{head}"
+            + (f"（{detail}）" if detail else "")
             + (f"，新内容 {written} 条已写进索引库" if written else ""))
 
     # ---------------------------------------------------------------- 规则页（P3）
@@ -2351,6 +2417,7 @@ class App:
                 self._refresh_overview_throttled()
             self._reload_if_changed()
             self._auto_reconcile()
+            self._auto_source_check_tick()
         except Exception:  # noqa: BLE001
             pass
         self.root.after(800, self.poll)
@@ -3758,7 +3825,7 @@ class SourceDialog:
         self.win = tk.Toplevel(parent)
         self.win.title("编辑来源" if row else "新增来源")
         self.win.transient(parent)
-        center_window(self.win, 640, 430, parent)
+        center_window(self.win, 640, 460, parent)
         self.win.grab_set()
         ui_theme.style_dialog(self.win)
 
@@ -3778,6 +3845,12 @@ class SourceDialog:
         self.query_var = tk.StringVar(value=str(cfg.get("query") or ""))
         self.url_var = tk.StringVar(value=str(cfg.get("url") or ""))
         self.chat_var = tk.StringVar(value=str(cfg.get("chat") or ""))
+        # U2：来源级检查间隔。0 是默认值（不单独检查），老来源打开也是这一项。
+        cur_interval = due_mod.interval_seconds(row) if row else 0
+        cur_iv_label = next((label for value, label in due_mod.INTERVAL_CHOICES
+                             if value == cur_interval),
+                            due_mod.interval_text(cur_interval))
+        self.interval_var = tk.StringVar(value=cur_iv_label)
 
         ttk.Label(body, text="名称").grid(row=0, column=0, sticky="w", **pad)
         ttk.Entry(body, textvariable=self.name_var, width=40).grid(
@@ -3805,13 +3878,23 @@ class SourceDialog:
         self.ent_chat = ttk.Entry(body, textvariable=self.chat_var, width=40)
         self.ent_chat.grid(row=6, column=1, columnspan=2, sticky="we", **pad)
 
-        ttk.Label(body, text="能力声明").grid(row=7, column=0, sticky="nw", **pad)
+        ttk.Label(body, text="能力声明").grid(row=8, column=0, sticky="nw", **pad)
         self.caps_var = tk.StringVar(value="")
         ttk.Label(body, textvariable=self.caps_var, style="Hint.TLabel", wraplength=460,
-                  justify="left").grid(row=7, column=1, columnspan=2, sticky="w", **pad)
+                  justify="left").grid(row=8, column=1, columnspan=2, sticky="w", **pad)
+
+        # U2：检查间隔（放在能力声明之后：先看能做什么，再决定多久查一次）
+        ttk.Label(body, text="检查间隔").grid(row=7, column=0, sticky="w", **pad)
+        iv_box = ttk.Combobox(body, textvariable=self.interval_var, state="readonly",
+                              values=[label for _value, label in due_mod.INTERVAL_CHOICES],
+                              width=34)
+        iv_box.grid(row=7, column=1, sticky="w", **pad)
+        ttk.Label(body, text="只在客户端开着时按这个间隔自动检查；每日定时那轮不受影响",
+                  style="Hint.TLabel").grid(row=10, column=0, columnspan=3, sticky="w",
+                                            padx=10, pady=(2, 0))
 
         footer = ttk.Frame(body)
-        footer.grid(row=8, column=0, columnspan=3, sticky="we", pady=(14, 0))
+        footer.grid(row=11, column=0, columnspan=3, sticky="we", pady=(14, 0))
         ttk.Button(footer, text="保存", width=9, style="Accent.TButton",
                    command=self._save).pack(side="right")
         ttk.Button(footer, text="取消", width=9, command=self._close).pack(side="right", padx=(0, 8))
@@ -3852,7 +3935,10 @@ class SourceDialog:
             config["chat"] = self.chat_var.get().strip()
         else:
             config["url"] = self.url_var.get().strip()
-        self.result = {"name": name, "adapter_id": adapter.adapter_id, "config": config}
+        interval = next((value for value, label in due_mod.INTERVAL_CHOICES
+                         if label == self.interval_var.get()), 0)
+        self.result = {"name": name, "adapter_id": adapter.adapter_id, "config": config,
+                       "check_interval_seconds": interval}
         self.win.destroy()
 
     def _close(self) -> None:

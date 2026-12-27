@@ -86,9 +86,12 @@
 
 删除来源配置不得自动删除已下载文件或历史资产。
 
-> **实现状态（P3）**：添加 / 编辑 / 删除 / 启停 / 手动检查 / 查看能力 已可用；
-> 「检查历史」目前只保留最近一次（`status` + `last_check_at` + `last_error`/`last_note`），
-> 多次历史留到 P4 的 TaskEvent；`check_interval_seconds` 未实现（只有手动检查 + 每日 09:00 的整轮追更）。
+> **实现状态（P3 / U2）**：添加 / 编辑 / 删除 / 启停 / 手动检查 / 查看能力 已可用；
+> 「检查历史」只保留最近一次（`status` + `last_check_at` + `last_error`/`last_note`），
+> 多次历史走 `task_event` 与 `activity_log`。
+> `check_interval_seconds` **U2 已实现**（schema v5）：来源可各自设间隔（15 分钟～每天），
+> 客户端开着时每分钟判定一次到期、单源串行检查，仍只写索引库；默认 0 = 不单独检查，
+> 每日 09:00 的整轮追更不受影响。
 
 ## 6. 内容发现
 

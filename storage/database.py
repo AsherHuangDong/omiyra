@@ -52,7 +52,7 @@ def default_db_path() -> Path:
 
 DB_PATH = default_db_path()
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 # 一次事务里最多等 5 秒锁，超时抛 sqlite3.OperationalError（调用方决定是否重试）
 BUSY_TIMEOUT_MS = 5000
@@ -240,8 +240,15 @@ CREATE INDEX IF NOT EXISTS idx_managed_kind ON managed_file(kind);
 CREATE INDEX IF NOT EXISTS idx_managed_item ON managed_file(item_id);
 """
 
+# U2（v5）：来源级检查间隔。0 = 不单独按间隔检查（只随整轮追更），
+# 老库升级后默认 0，行为与升级前完全一致。
+_MIGRATION_5 = """
+ALTER TABLE source ADD COLUMN check_interval_seconds INTEGER NOT NULL DEFAULT 0;
+"""
+
 MIGRATIONS: tuple[tuple[int, str], ...] = ((1, _MIGRATION_1), (2, _MIGRATION_2),
-                                          (3, _MIGRATION_3), (4, _MIGRATION_4))
+                                          (3, _MIGRATION_3), (4, _MIGRATION_4),
+                                          (5, _MIGRATION_5))
 _ASSET_SQL = """
     INSERT INTO asset(id, title, season, media_type, kind, have_upto, enabled,
                       source_id, source_item_id, status, meta_json, created_at, updated_at)
@@ -492,15 +499,19 @@ def note_seen(conn: sqlite3.Connection, path_keys: Iterable[str]) -> int:
 
 _SOURCE_SQL = """
     INSERT INTO source(id, adapter_id, name, config_json, enabled, status,
-                       last_check_at, last_error, last_note, meta_json, created_at, updated_at)
+                       last_check_at, last_error, last_note, meta_json,
+                       check_interval_seconds, created_at, updated_at)
     VALUES (:id, :adapter_id, :name, :config_json, :enabled, :status,
-            :last_check_at, :last_error, :last_note, :meta_json, :created_at, :updated_at)
+            :last_check_at, :last_error, :last_note, :meta_json,
+            :check_interval_seconds, :created_at, :updated_at)
     ON CONFLICT(id) DO UPDATE SET
         adapter_id=excluded.adapter_id, name=excluded.name, config_json=excluded.config_json,
         enabled=excluded.enabled, status=excluded.status,
         last_check_at=COALESCE(excluded.last_check_at, source.last_check_at),
         last_error=excluded.last_error, last_note=excluded.last_note,
-        meta_json=excluded.meta_json, updated_at=excluded.updated_at
+        meta_json=excluded.meta_json,
+        check_interval_seconds=excluded.check_interval_seconds,
+        updated_at=excluded.updated_at
 """
 
 # 唯一键是 (source_id, source_item_id)：同一条目重复发现只更新时间，不产生第二行。
@@ -536,9 +547,19 @@ def _source_params(row: dict, ts: str) -> dict:
         "last_error": row.get("last_error") or "",
         "last_note": row.get("last_note") or "",
         "meta_json": row.get("meta_json"),
+        "check_interval_seconds": _as_interval(row.get("check_interval_seconds")),
         "created_at": row.get("created_at") or ts,
         "updated_at": ts,
     }
+
+
+def _as_interval(value) -> int:
+    """间隔必须是 >=0 的整数秒；非法值一律按 0（不单独检查）处理，不抛给调用方。"""
+    try:
+        got = int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+    return got if got > 0 else 0
 
 
 def upsert_source(conn: sqlite3.Connection, row: dict) -> None:
