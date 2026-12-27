@@ -230,6 +230,26 @@ pwsh -ExecutionPolicy Bypass -File build_exe.ps1
 
 ---
 
+## 装成 AI Agent 的 Skill
+
+仓库根的 `SKILL.md` 是给 Agent（豆包 / Claude 等）看的操作手册：固定环境、常用命令表、代码结构要点、护栏（踩过的坑）、交付验证习惯。装上之后，你可以直接对 Agent 说「跑一次检查」「把这部加进追更」「改每天的追更时间」，它会照手册里的真实命令和约束去做。
+
+两步装好：
+
+1. 把 `SKILL.md` 放进 Agent 的 skills 目录，目录名用 `video-updater`：
+
+   ```
+   <Agent 配置目录>\.user_skills\video-updater\SKILL.md
+   ```
+
+   想让它同时带上工程代码（推荐），直接把整个仓库目录改名成 `video-updater` 放过去即可，`SKILL.md` 就在仓库根，两层合成一层。
+
+2. 重开 Agent 客户端（skills 只在启动时加载），然后问一句「追更管家现在什么状态」验证。
+
+**换机器必须先改 `SKILL.md` 的「固定环境」**：里面写的是当前这台机器的工程根、Python、`youzi-dl` / `VideoMerger` / `tgsearch` / `tdl` / ffmpeg 路径。改完再让 Agent 动手，否则它会照着旧路径找工具。
+
+---
+
 ## 许可
 
 个人自用工具，代码公开供参考。片源、下载内容请自行确认合法性。
