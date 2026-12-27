@@ -1,4 +1,4 @@
-# 己间 Desktop · 差距分析（GAP ANALYSIS）
+# 己间 OMIYRA · 差距分析（GAP ANALYSIS）
 
 - 日期：2026-12-27
 - 对照物：`docs/00`–`09`（十份规范）+ 长版 `docs/PRD.md`

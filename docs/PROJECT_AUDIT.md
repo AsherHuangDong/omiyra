@@ -1,4 +1,4 @@
-# 己间 Desktop · 项目审查报告（PROJECT AUDIT）
+# 己间 OMIYRA · 项目审查报告（PROJECT AUDIT）
 
 - 审查日期：2026-12-27
 - 审查对象：`C:\Users\黄东\Doubao\chats\2026-12-26\new-chat-1\视频追更管家`（确认为项目根目录：存在 `app.py`/`gui.py`/`updater_core.py`/`docs/`/`tests/`/`.git`）

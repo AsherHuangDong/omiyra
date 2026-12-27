@@ -1,4 +1,4 @@
-# 己间 Desktop · 分阶段开发计划（IMPLEMENTATION PLAN）
+# 己间 OMIYRA · 分阶段开发计划（IMPLEMENTATION PLAN）
 
 - 日期：2026-12-27
 - 依据：`docs/00`–`09` 十份规范 + `docs/PROJECT_AUDIT.md` + `docs/GAP_ANALYSIS.md`
@@ -107,6 +107,28 @@ P2–P4 的界面增补按阶段增量做（每阶段只加该阶段对应的一
 ## 3. P2 媒体库（Phase 2）
 
 **目标**：从"剧名清单"升级为"资产 + 文件记录"，新增媒体库页。
+
+### P2 执行状态（2026-12-27）
+
+| 任务 | 状态 | 证据 |
+|---|---|---|
+| T2.1 索引库 | 已实现 | `storage/database.py`：SQLite + WAL + `busy_timeout=5000` + `foreign_keys=ON`；`asset`/`file_record`/`app_setting` + `schema_migrations`；`SCHEMA_VERSION=1`；路径唯一键 `path_key`（`normcase(abspath)`），`file_path` 保留原大小写用于展示 |
+| T2.2 JSON 迁移 | 已实现 | `storage/migrate_json.py`：备份到 `.work/backups/` 并逐字节比对；迁移后 `verify`（条数 + id 集合 + 文件归属）；**不删原件**，`watchlist.json` 原样保留，删库可重来 |
+| T2.3 扫描入库 | 已实现 | `storage/library.py::scan_and_ingest`：复用 `core.parse_merged_file`；同剧多文件归一个资产；二次扫描新增 0 |
+| T2.4 MISSING 检测 | 已实现 | `db.mark_missing` 只改状态不删记录；真机缺失 1 条在"缺失文件"视图可见，文件回归即复活 |
+| T2.5 媒体库页 | 已实现 | `gui.py` 第 4 标签「媒体库」：搜索（250ms 防抖）/ 视图（全部·缺失·疑似重复）/ 打开文件 / 打开所在目录；扫描与 ffprobe 都在后台线程 + `after` 回主线程，不阻塞 UI |
+| T2.6 时长/分辨率 | 已实现 | `probe_metadata` 调 `ffprobe`，失败留空不阻断 |
+
+**出口条件达成**：`tests/test_p2_migration.py` 25 项全过；三套旧测试 23 / 15 / 31 全过；真机 `F:/girls` 扫到 140 个视频文件、资产 139（迁移 134 + 扫描新增 5）、文件记录 141、缺失 1、疑似重复 0。
+
+**P2 期间的三个实现决定**（已告知用户）：
+1. 本阶段 DB 是**影子索引**——GUI 仍以 `watchlist.json` 为唯一读写源，DB 只写不读；等价性由 `tests/test_p2_migration.py` 保证，切换主存放 P3。
+2. 迁移不删任何原件，删除 `library.db` 即可重来。
+3. 媒体库是**新增第 4 标签**，现有三个标签布局零改动。
+
+**真实数据暴露并修掉的两个问题**（写进代码注释）：
+- 扫描若命中迁移来的业务条目，早期版本会用 `kind='local'` 覆盖它并抹掉 `meta_json`（sources/url）→ 改为命中时只提升 `have_upto`，绝不改写业务条目的 kind/meta/启停。
+- 无集数区间的散片（如 `精华/<剧名>.mp4`）会单独建一条同名资产，列表里看着像重复 → 改为先按同名同季挂到已有资产，确无才单独建条；并清理无文件挂载的扫描空壳。
 
 | 任务 | 内容 | 关键约束 |
 | --- | --- | --- |

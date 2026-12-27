@@ -1,4 +1,4 @@
-# 己间 Desktop · 当前真实架构（CURRENT ARCHITECTURE）
+# 己间 OMIYRA · 当前真实架构（CURRENT ARCHITECTURE）
 
 - 审查对象：`C:\Users\黄东\Doubao\chats\2026-12-26\new-chat-1\视频追更管家`
 - 审查日期：2026-12-27
