@@ -109,6 +109,20 @@ STATUS_TEXT = {
 STATUS_TAG = {"updated": "ok_row", "pending": "warn_row", "error": "bad_row",
               "skip": "skip_row", "skipped": "skip_row"}
 
+
+def _mid_ellipsis(text: str, limit: int = 30) -> str:
+    """文件名太长时掐中间：保住开头的剧名和结尾的「-15.mp4」这类关键信息。
+
+    对话框底部那行是"成片库里有：<文件名>（到第 N 集）"，
+    剧名动辄七八十个字，整行会把右边的「接着往后续集」开关挤出窗口。
+    """
+    s = str(text or "")
+    if len(s) <= limit or limit < 8:
+        return s
+    head = (limit - 1) // 2 + 1
+    tail = limit - head - 1
+    return s[:head] + "…" + s[-tail:]
+
 # 来源检查状态 → 界面文案（P3）。前置「●」让状态列和媒体库/清单读起来同一种语言，
 # 状态列的整行着色仍由 tag 负责（Treeview 单元格不能单独上底色）
 SRC_STATUS_TEXT = {
@@ -3782,7 +3796,11 @@ class SmartAddDialog:
         self.status.pack(anchor="w", pady=(6, 6))
 
         cols = ("source", "title", "ep", "detail", "score")
-        self.tv = ttk.Treeview(body, columns=cols, show="headings", height=8, selectmode="browse")
+        # 树单独放进一层：空态要铺满整块（含表头），挂在树自己身上只能盖中间一小块
+        self.tv_box = ttk.Frame(body)
+        self.tv_box.pack(fill="both", expand=True)
+        self.tv = ttk.Treeview(self.tv_box, columns=cols, show="headings", height=8,
+                               selectmode="browse")
         for col, text, width, anchor in (
                 ("source", "来源", 100, "w"), ("title", "搜到的剧名", 250, "w"),
                 ("ep", "集数", 70, "center"), ("detail", "在哪个频道/站点", 170, "w"),
@@ -3793,18 +3811,32 @@ class SmartAddDialog:
         self.tv.bind("<Double-1>", lambda e: self._add())
         # 空表格先给一句人话：不然一进来就是一片白，像界面没加载完
         self.tv_empty = ui_w.empty_state(
-            self.tv, "还没有候选", "填剧名回车，搜到的剧会列在这里", icon=36,
+            self.tv_box, "还没有候选", "填剧名回车，搜到的剧会列在这里", icon=36,
             bg=ui_theme.SURFACE)
-        self.tv_empty.place(relx=0.5, rely=0.42, anchor="center")
+        self.tv_empty.place(x=0, y=0, relwidth=1, relheight=1)
+        self.tv.configure(show="")      # 还没有行，表头也别亮着
 
         self.local_var = tk.BooleanVar(value=False)
         loc = ttk.Frame(body)
         loc.pack(fill="x", pady=(10, 0))
-        self.local_lbl = ttk.Label(loc, text="还没搜索", style="Hint.TLabel")
-        self.local_lbl.pack(side="left")
+        # 信息在左、开关在右，用 grid 让左边的 label 只拿"剩下的宽度"：
+        # 以前两边都 pack，左侧"成片库里有：<长文件名>"一长就把右边的
+        # 「接着往后续集」整个挤出窗口，只剩半个字露在外面。
+        loc.columnconfigure(0, weight=1)
+        self.local_lbl = ttk.Label(loc, text="还没搜索", style="Hint.TLabel",
+                                   justify="left", wraplength=560)
+        self.local_lbl.grid(row=0, column=0, sticky="w")
         self.chk_local = ttk.Checkbutton(loc, text="接着往后续集", variable=self.local_var,
                                          state="disabled")
-        self.chk_local.pack(side="right")
+        self.chk_local.grid(row=0, column=1, sticky="e", padx=(12, 0))
+
+        def _wrap(_event=None) -> None:
+            """换行宽度按"这一行的实际宽度减掉开关的宽度"来定，文字长就折行而不是被裁。"""
+            avail = loc.winfo_width() - self.chk_local.winfo_reqwidth() - 16
+            if avail > 120:
+                self.local_lbl.configure(wraplength=avail)
+
+        loc.bind("<Configure>", _wrap)
 
         self.win.wait_window()
 
@@ -3830,6 +3862,27 @@ class SmartAddDialog:
                     text="先在聚合影库所有片源里搜；一条像的都没有，再去清单里已在追的 Telegram 频道找。")
 
     # ------------------------------------------------------------------ 搜索
+    def _show_empty(self, show: bool, title: str | None = None,
+                    sub: str | None = None) -> None:
+        """空态显隐 + 表头开关，和主窗口监控页同一套口径（没行就不该亮表头）。"""
+        box = getattr(self, "tv_empty", None)
+        if box is None:
+            return
+        if title is not None or sub is not None:
+            box.set_text(title, sub)
+        shown = bool(box.place_info())
+        if show and not shown:
+            box.place(x=0, y=0, relwidth=1, relheight=1)
+        elif not show and shown:
+            box.place_forget()
+        try:
+            wants_head = not show
+            has_head = "headings" in str(self.tv.cget("show"))
+            if has_head != wants_head:
+                self.tv.configure(show="headings" if wants_head else "")
+        except tk.TclError:
+            pass
+
     def _search(self) -> None:
         title = self.name_var.get().strip()
         if not title:
@@ -3845,7 +3898,7 @@ class SmartAddDialog:
             self.ent_chat.focus_set()
             return
         self.btn_search.configure(state="disabled")
-        self.tv_empty.place_forget()
+        self._show_empty(True, "正在搜索…", "搜到后会一条条列在这里")
         self.tv.delete(*self.tv.get_children())
         self.hits = []
         self.local = None
@@ -3898,6 +3951,7 @@ class SmartAddDialog:
         if error or res is None:
             self.status.configure(text=f"搜索失败：{error or '没有结果'}")
             self.local_lbl.configure(text="没搜到，旧成片也没法认")
+            self._show_empty(True, "没搜到", "换个更短的剧名再试，或改资源库")
             return
         self.hits = list(res.get("candidates") or [])
         self.local = res.get("local")
@@ -3911,6 +3965,7 @@ class SmartAddDialog:
                 f"{float(cand.get('score') or 0):.2f}",
             ))
         if self.hits:
+            self._show_empty(False)
             first = self.tv.get_children()[0]
             self.tv.selection_set(first)
             self.tv.focus(first)
@@ -3918,9 +3973,11 @@ class SmartAddDialog:
         else:
             note = "；".join(res.get("notes") or []) or "哪里都没搜到"
             self.status.configure(text=f"没找到（{note}）")
+            self._show_empty(True, "没搜到", note)
         if self.local:
             self.local_lbl.configure(
-                text=f"成片库里有：{Path(self.local['path']).name}（到第 {self.local['end']} 集）")
+                text=f"成片库里有：{_mid_ellipsis(Path(self.local['path']).name, 34)}"
+                     f"（到第 {self.local['end']} 集）")
             self.chk_local.configure(state="normal")
             self.local_var.set(True)
         else:
