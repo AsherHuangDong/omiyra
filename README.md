@@ -100,9 +100,19 @@ python video_updater.py --status   # 命令行看清单
 
 ---
 
-## 依赖：追更链路需要的三个配套工具
+## 依赖：Python 包 + 三个配套工具
 
-界面和清单管理不依赖任何东西；**真正下载+合并**要有下面这几个。缺哪个就在设置里指哪个。
+**Python 侧并不是纯标准库**。三个包是函数内延迟导入，所以「只开界面/只改清单」不装也能跑，但一旦点检查或下载就会报 `ModuleNotFoundError`：
+
+| 包 | 版本（实测） | 用在哪 |
+| --- | --- | --- |
+| `requests` | 2.32.4 | 所有 HTTP 抓取 |
+| `pycryptodome`（`Crypto.Cipher.AES`） | 3.23.0 | HLS AES-128 分片解密 |
+| `juhe.net` | 聚合影库内部模块 | 片源解析，随 `youzi-dl` 一起提供 |
+
+装依赖：`python -m pip install requests pycryptodome`（`juhe.net` 不用装，指对 `youzi-dl` 目录即可）。
+
+**真正下载+合并**还要有下面这几个外部工具，缺哪个就在设置里指哪个。
 
 | 工具 | 干什么 | 默认找的位置 | 环境变量覆盖 |
 | --- | --- | --- | --- |
