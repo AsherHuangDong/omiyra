@@ -47,10 +47,16 @@ def due(interval_minutes: int, last_ts: Optional[float], now: Optional[float] = 
 
 
 class SourceGate:
-    """同一来源不许并发。多来源可以并行（互不影响）。"""
+    """同一来源不许并发。多来源可以并行（互不影响）。
+
+    `acquire` 是非阻塞的（拿不到就返回 False，老调用方按跳过处理）；
+    `hold()` 是阻塞排队的上下文管理器，给"并发检查"这类必须全部跑完的场景用：
+    同源的线程在这里等前一条跑完，不同源照常并行。
+    """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
         self._busy: set[str] = set()
 
     def acquire(self, name: str) -> bool:
@@ -62,12 +68,41 @@ class SourceGate:
             return True
 
     def release(self, name: str) -> None:
-        with self._lock:
+        with self._cond:
             self._busy.discard(str(name or ""))
+            self._cond.notify_all()
 
     def busy(self) -> list[str]:
         with self._lock:
             return sorted(self._busy)
+
+    def hold(self, name: str, timeout: float = 900.0):
+        """占住某个来源直到这一条跑完；同源排队，超时则放行（宁可多一次并发，不卡死整轮）。"""
+        return _SourceHold(self, name, timeout)
+
+
+class _SourceHold:
+    def __init__(self, gate: SourceGate, name: str, timeout: float) -> None:
+        self.gate = gate
+        self.key = str(name or "")
+        self.timeout = max(1.0, float(timeout or 1.0))
+        self.waited = 0.0
+
+    def __enter__(self) -> "_SourceHold":
+        deadline = time.monotonic() + self.timeout
+        with self.gate._cond:
+            while self.key in self.gate._busy:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                step = min(left, 1.0)
+                self.gate._cond.wait(step)
+                self.waited += step
+            self.gate._busy.add(self.key)
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.gate.release(self.key)
 
 
 class RunGate:

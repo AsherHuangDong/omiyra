@@ -257,16 +257,23 @@ class App:
                   style="Sub.TLabel").pack(side="left", padx=(14, 0), pady=(6, 0))
         self.badge = ttk.Label(head, text="○ 空闲", style="Badge.TLabel", foreground="#6b7280")
         self.badge.pack(side="right", pady=(6, 0))
+        # 设置/关于放标题行右侧：工具栏那一行已经排满，塞进去会把「开始追更」挤变形
+        self.btn_settings = ttk.Button(head, text="设置", width=6, command=self.show_settings)
+        self.btn_settings.pack(side="right", padx=(10, 6), pady=(4, 0))
+        self.btn_about = ttk.Button(head, text="关于", width=6, command=self.show_about)
+        self.btn_about.pack(side="right", padx=(0, 0), pady=(4, 0))
 
         paths = ttk.Frame(outer)
         paths.pack(fill="x", pady=(10, 4))
         ttk.Label(paths, text="成片目录").pack(side="left")
         self.library_var = tk.StringVar(value=self.cfg["settings"]["library_dir"])
-        ttk.Entry(paths, textvariable=self.library_var, width=32).pack(side="left", padx=(6, 4))
+        ttk.Entry(paths, textvariable=self.library_var, width=24).pack(
+            side="left", padx=(6, 4), fill="x", expand=True)
         ttk.Button(paths, text="选择", width=5, command=self.pick_library).pack(side="left")
         ttk.Label(paths, text="素材目录").pack(side="left", padx=(16, 0))
         self.material_var = tk.StringVar(value=self.cfg["settings"]["material_dir"])
-        ttk.Entry(paths, textvariable=self.material_var, width=34).pack(side="left", padx=(6, 4))
+        ttk.Entry(paths, textvariable=self.material_var, width=26).pack(
+            side="left", padx=(6, 4), fill="x", expand=True)
         ttk.Button(paths, text="选择", width=5, command=self.pick_material).pack(side="left")
 
         toolbar = ttk.Frame(outer)
@@ -290,9 +297,9 @@ class App:
         self.btn_check.pack(side="left", padx=(6, 0))
         self.btn_stop = ttk.Button(toolbar, text="停止", style="Stop.TButton", command=self.stop_task)
         self.btn_stop.pack(side="left", padx=(6, 0))
-        self.btn_task = ttk.Button(toolbar, text="设置每日定时", command=self.setup_daily)
+        self.btn_task = ttk.Button(toolbar, text="每日定时", command=self.setup_daily)
         self.btn_task.pack(side="right")
-        self.btn_logdir = ttk.Button(toolbar, text="打开日志目录", command=self.open_log_dir)
+        self.btn_logdir = ttk.Button(toolbar, text="日志目录", command=self.open_log_dir)
         self.btn_logdir.pack(side="right", padx=(0, 6))
 
         self.status_var = tk.StringVar()
@@ -589,6 +596,13 @@ class App:
                    command=self.show_recovery).pack(side="left", padx=(6, 0))
         ttk.Button(bar, text="刷新活动日志",
                    command=self.refresh_activity).pack(side="left", padx=(6, 0))
+        # 选中一条子任务 → 只重跑那一部剧；整轮要停就点「取消这轮」（和运行监控的停止是同一动作）
+        self.btn_task_retry = ttk.Button(bar, text="重试选中",
+                                         command=self.retry_selected_task)
+        self.btn_task_retry.pack(side="left", padx=(6, 0))
+        self.btn_task_cancel = ttk.Button(bar, text="取消这轮",
+                                         command=self.cancel_current_run)
+        self.btn_task_cancel.pack(side="left", padx=(6, 0))
         # P5：备份入口放在这里——它和"需要人工处理的文件"是同一类事（数据安全）
         ttk.Button(bar, text="备份索引与清单",
                    command=self.backup_index).pack(side="right")
@@ -753,6 +767,44 @@ class App:
             self.task_tree.selection_set(first)
             self._task_sel = str(first)
         self._show_task_detail()
+
+    def retry_selected_task(self) -> None:
+        """只重跑当前选中的那一条（子任务行按它的 item_id 定位）。
+
+        不重跑整轮：一轮 134 部，为了补一部的失败再排一遍没有意义。
+        重跑走的是和主界面「开始追更」同一条链路（`--item <id>`），不是另一套逻辑。
+        """
+        sel = self.task_tree.selection()
+        if not sel:
+            messagebox.showinfo(APP_TITLE, "先在列表里选中一条条目任务。")
+            return
+        row = self._task_rows.get(str(sel[0])) or {}
+        if str(row.get("task_type")) != "item":
+            messagebox.showinfo(APP_TITLE, "「一轮」是整轮汇总，不能单条重试。\n"
+                                          "请选中标着「条目」的那一行。")
+            return
+        item_id = str(row.get("item_id") or "")
+        if not item_id:
+            messagebox.showinfo(APP_TITLE, "这一条没有关联的剧（可能是旧记录），没法重试。")
+            return
+        item = next((i for i in self.cfg["items"] if str(i.get("id")) == item_id), None)
+        if item is None:
+            messagebox.showinfo(APP_TITLE, "这部剧已经不在追更清单里了，重试没有目标。")
+            return
+        name = item.get("name") or item.get("title") or item_id
+        if core.running_pid():
+            messagebox.showinfo(APP_TITLE, "已经有任务在跑，等它结束再重试。")
+            return
+        if not messagebox.askyesno(APP_TITLE,
+                                   f"只重跑这一部：《{name}》\n\n"
+                                   "会先检查、有新集就下载并合并到原成片；"
+                                   "没有新集就只更新状态。继续？"):
+            return
+        self.start_task(check_only=False, only_id=item_id)
+
+    def cancel_current_run(self) -> None:
+        """任务页的「取消这轮」：和运行监控里的「停止」是同一个动作，只是入口不同。"""
+        self.stop_task()
 
     def _show_task_detail(self) -> None:
         """把选中任务的阶段事件铺出来。"""
@@ -1867,6 +1919,12 @@ class App:
         core.LOG_DIR.mkdir(parents=True, exist_ok=True)
         os.startfile(str(core.LOG_DIR))
 
+    def show_about(self) -> None:
+        AboutDialog(self)
+
+    def show_settings(self) -> None:
+        SettingsDialog(self)
+
     # ------------------------------------------------------------ 自动垃圾回收
     def _silent_gc(self) -> None:
         """启动即自动清一次：上一轮残留的中间件、过期日志，有权时再清回收站。
@@ -2823,6 +2881,250 @@ class SmartAddDialog:
         self.win.destroy()
 
 
+class AboutDialog:
+    """关于页：说清这是什么、什么版本、数据在哪、出问题该带上哪三个文件。
+
+    刻意只读：不提供"一键上传日志"这类会把本地数据送出去的东西。
+    """
+
+    def __init__(self, app: "App") -> None:
+        self.app = app
+        self.win = tk.Toplevel(app.root)
+        self.win.title(f"关于 · {brand.APP_NAME}")
+        self.win.transient(app.root)
+        center_window(self.win, 620, 460, app.root)
+        self.win.grab_set()
+        frame = ttk.Frame(self.win, padding=20)
+        frame.pack(fill="both", expand=True)
+
+        ttk.Label(frame, text=brand.APP_NAME, style="Title.TLabel").pack(anchor="w")
+        ttk.Label(frame, text=f"{brand.SLOGAN}  {brand.SLOGAN_EN}",
+                  style="Sub.TLabel").pack(anchor="w", pady=(2, 0))
+        ttk.Label(frame, text=f"版本 {brand.VERSION}",
+                  style="Hint.TLabel").pack(anchor="w", pady=(6, 14))
+
+        ttk.Label(frame, text="本地优先的追更客户端：每天看各路片源有没有新集，"
+                              "下载后并回原来那个成片——位置、命名、集数顺序都不变。",
+                  wraplength=560).pack(anchor="w")
+
+        info = ttk.Frame(frame)
+        info.pack(fill="x", pady=(14, 0))
+        rows = [
+            ("数据目录", str(core.TOOL_DIR)),
+            ("日志目录", str(core.LOG_DIR)),
+            ("清单条目", f"{len(self.app.cfg.get('items') or [])} 条"),
+        ]
+        for i, (k, v) in enumerate(rows):
+            ttk.Label(info, text=k, style="Hint.TLabel", width=10).grid(row=i, column=0, sticky="w")
+            ttk.Label(info, text=v, wraplength=470).grid(row=i, column=1, sticky="w")
+
+        ttk.Label(frame, text="出问题请带上这三样，基本不用猜：",
+                  style="Hint.TLabel").pack(anchor="w", pady=(14, 2))
+        ttk.Label(frame, text="① OMIYRA.exe --diag → diag.txt　"
+                              "② OMIYRA.exe --preflight → preflight.txt　"
+                              "③ logs\\ 里当次运行的日志",
+                  wraplength=560).pack(anchor="w")
+        ttk.Label(frame, text="本软件为个人自用作品，保留所有权利；随包组件与外部工具许可见 "
+                              "THIRD_PARTY_LICENSES.md。不收集、不上传任何清单、日志或媒体文件。",
+                  style="Hint.TLabel", wraplength=560).pack(anchor="w", pady=(12, 0))
+
+        row = ttk.Frame(frame)
+        row.pack(fill="x", side="bottom", pady=(14, 0))
+        ttk.Button(row, text="打开数据目录",
+                   command=self._open_dir).pack(side="left")
+        ttk.Button(row, text="关闭", command=self.win.destroy).pack(side="right")
+
+    def _open_dir(self) -> None:
+        try:
+            os.startfile(str(core.TOOL_DIR))  # noqa: S606 —— 本地目录，不是外部输入
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showwarning(brand.APP_NAME, f"打不开目录：{exc}", parent=self.win)
+
+
+class SettingsDialog:
+    """设置页：把过去只写在配置文件里的开关摆到界面上。
+
+    约束（来自 `docs/03` 配置口径）：
+    - 只改 `settings` 这一段，不碰 items；
+    - 保存前逐项校验，任何一项不合法就整体不落盘，界面保持打开并给出原因；
+    - 目录必须是已存在的目录——写一个不存在的路径，下一轮追更扫目录会静默变成 0 条。
+
+    这里不放"每日定时"：那个值要和 Windows 计划任务同步（`setup_daily` 才做这件事），
+    放两处会出现"界面看着改了、实际任务没改"的状态。
+    """
+
+    QUALITY_CHOICES = [("最高（不设上限）", ""), ("1080p", "1080"), ("720p", "720")]
+    TRASH_CHOICES = [("直接删除（不进回收站）", "delete"), ("丢进回收站", "recycle")]
+
+    # key: (标签, 下限, 上限, 说明)
+    NUM_SPECS = {
+        "check_workers": ("同时检查几部", 1, 8,
+                          "「只检查」时并行处理几部。同一片源会排队，不压同一个站。"),
+        "detail_workers": ("剧集页并发", 1, 32, "解析剧集列表的并发请求数。"),
+        "episode_jobs": ("单剧下载并发", 1, 16, "一部剧内同时下载几集。"),
+        "telegram_max_per_run": ("每轮最多补几集", 0, 99,
+                                 "频道一次放出几十集时别拉满带宽；0 = 不限。"),
+        "item_retries": ("条目失败重试", 0, 5,
+                         "单条失败后自动重试次数，退避 30/60/120 秒。0 = 不重试。"),
+        "min_output_bytes": ("最小成片字节数", 1024, 52428800,
+                             "低于它视为坏片，不替换旧片。默认 1024（约 1 KB）。"),
+    }
+
+    def __init__(self, app: "App") -> None:
+        self.app = app
+        self.cfg = app.cfg
+        s = self.cfg.setdefault("settings", {})
+        self.win = tk.Toplevel(app.root)
+        self.win.title(f"设置 · {brand.APP_NAME}")
+        self.win.transient(app.root)
+        center_window(self.win, 860, 620, app.root)
+        self.win.grab_set()
+
+        body = ttk.Frame(self.win, padding=16)
+        body.pack(fill="both", expand=True)
+        left = ttk.LabelFrame(body, text="目录与清理", padding=12)
+        left.pack(side="left", fill="both", expand=True, padx=(0, 8))
+        right = ttk.LabelFrame(body, text="性能与可靠性", padding=12)
+        right.pack(side="left", fill="both", expand=True)
+
+        # ---- 左栏：目录、画质、清理
+        self.lib_var = tk.StringVar(value=s.get("library_dir") or "")
+        self.mat_var = tk.StringVar(value=s.get("material_dir") or "")
+        for i, (label, var, picker) in enumerate((
+                ("成片目录", self.lib_var, app.pick_library),
+                ("素材目录", self.mat_var, app.pick_material))):
+            ttk.Label(left, text=label).grid(row=i, column=0, sticky="w", pady=(0 if i else 0, 4))
+            row = ttk.Frame(left)
+            row.grid(row=i, column=1, sticky="we", pady=(0, 4))
+            ttk.Entry(row, textvariable=var, width=34).pack(side="left", fill="x", expand=True)
+            ttk.Button(row, text="浏览…", width=7,
+                       command=lambda v=var, p=picker: self._pick(v, p)).pack(side="left", padx=(4, 0))
+        left.columnconfigure(1, weight=1)
+
+        ttk.Label(left, text="画质上限").grid(row=2, column=0, sticky="w", pady=(6, 4))
+        q_now = str(s.get("quality") or "")
+        self.quality_var = tk.StringVar(
+            value=next((lab for lab, val in self.QUALITY_CHOICES if val == q_now),
+                       self.QUALITY_CHOICES[0][0]))
+        ttk.Combobox(left, textvariable=self.quality_var, state="readonly", width=32,
+                     values=[lab for lab, _ in self.QUALITY_CHOICES]).grid(
+            row=2, column=1, sticky="we", pady=(6, 4))
+
+        ttk.Label(left, text="旧文件处理").grid(row=3, column=0, sticky="w", pady=(6, 4))
+        t_now = str(s.get("trash_mode") or "delete")
+        self.trash_var = tk.StringVar(
+            value=next((lab for lab, val in self.TRASH_CHOICES if val == t_now),
+                       self.TRASH_CHOICES[0][0]))
+        ttk.Combobox(left, textvariable=self.trash_var, state="readonly", width=32,
+                     values=[lab for lab, _ in self.TRASH_CHOICES]).grid(
+            row=3, column=1, sticky="we", pady=(6, 4))
+
+        self.purge_bin_var = tk.BooleanVar(value=bool(s.get("purge_recycle_bin")))
+        ttk.Checkbutton(left, text="每小时清回收站（视频留着，其余删除）",
+                        variable=self.purge_bin_var).grid(row=4, column=0, columnspan=2,
+                                                          sticky="w", pady=(10, 2))
+        self.purge_own_var = tk.BooleanVar(value=bool(s.get("purge_own_videos")))
+        ttk.Checkbutton(left, text="同时清掉本工具丢进回收站的旧成片",
+                        variable=self.purge_own_var).grid(row=5, column=0, columnspan=2, sticky="w")
+        ttk.Label(left, text="别人放进回收站的视频永远不会被删。",
+                  style="Hint.TLabel").grid(row=6, column=0, columnspan=2, sticky="w", pady=(2, 10))
+
+        ttk.Separator(left, orient="horizontal").grid(row=7, column=0, columnspan=2,
+                                                     sticky="we", pady=(6, 8))
+        ttk.Label(left, text="成片目录：追更后的视频放在这里；程序也在这里找已有的成片，"
+                             "按集数把新集并回原文件。\n"
+                             "素材目录：下载回来的新集先落在这里，合并完成后即清空。\n"
+                             "改了目录只写配置，不会搬动任何已有文件。",
+                  style="Hint.TLabel", wraplength=360).grid(row=8, column=0, columnspan=2,
+                                                             sticky="w")
+
+        self.num_vars: dict[str, tk.StringVar] = {}
+        r = 0
+        for key, (label, lo, hi, desc) in self.NUM_SPECS.items():
+            ttk.Label(right, text=label).grid(row=r, column=0, sticky="w", pady=(0, 2))
+            # 老配置里根本没有这些键（引擎靠 `or 默认` 兜底），所以缺省就显示生效值，不显示 0
+            raw = s.get(key)
+            if raw is None or raw == "":
+                raw = lo
+            var = tk.StringVar(value=str(raw))
+            self.num_vars[key] = var
+            ttk.Spinbox(right, textvariable=var, from_=lo, to=hi, width=8).grid(
+                row=r, column=1, sticky="w", padx=(8, 0), pady=(0, 2))
+            ttk.Label(right, text=desc, style="Hint.TLabel", wraplength=300).grid(
+                row=r + 1, column=0, columnspan=2, sticky="w", pady=(0, 8))
+            r += 2
+        self.checksum_var = tk.BooleanVar(value=bool(s.get("checksum_output")))
+        ttk.Checkbutton(right, text="计算新成片的 SHA256（更稳，但每集要多读一遍）",
+                        variable=self.checksum_var).grid(row=r, column=0, columnspan=2, sticky="w")
+
+        # ---- 底部
+        foot = ttk.Frame(self.win, padding=(16, 0, 16, 14))
+        foot.pack(fill="x")
+        self.err_var = tk.StringVar(value="")
+        ttk.Label(foot, textvariable=self.err_var, foreground="#b91c1c",
+                  wraplength=560).pack(side="left")
+        ttk.Button(foot, text="保存", command=self.save).pack(side="right")
+        ttk.Button(foot, text="取消", command=self.win.destroy).pack(side="right", padx=(0, 6))
+        ttk.Button(foot, text="关于", command=lambda: AboutDialog(self.app)).pack(side="right", padx=(0, 12))
+
+    def _pick(self, var: tk.StringVar, picker) -> None:
+        """借用主界面的目录选择：它选完就写进主界面的变量，这里再取回来。"""
+        picker()
+        source = self.app.library_var if picker == self.app.pick_library else self.app.material_var
+        var.set(source.get())
+
+    def _collect(self) -> tuple[list[str], dict]:
+        errs: list[str] = []
+        for label, var in (("成片目录", self.lib_var), ("素材目录", self.mat_var)):
+            val = var.get().strip()
+            if not val:
+                errs.append(f"{label}不能为空")
+            elif not Path(val).is_dir():
+                errs.append(f"{label}不存在：{val}")
+        nums: dict[str, int] = {}
+        for key, (label, lo, hi, _desc) in self.NUM_SPECS.items():
+            raw = self.num_vars[key].get().strip()
+            if not raw:
+                errs.append(f"{label}不能为空")
+                continue
+            try:
+                val = int(raw)
+            except ValueError:
+                errs.append(f"{label}要填整数")
+                continue
+            if not lo <= val <= hi:
+                errs.append(f"{label}要在 {lo}–{hi} 之间")
+                continue
+            nums[key] = val
+        return errs, nums
+
+    def save(self) -> None:
+        errs, nums = self._collect()
+        if errs:
+            shown = "；".join(errs[:3]) + ("…" if len(errs) > 3 else "")
+            self.err_var.set(shown)
+            return
+        s = self.cfg["settings"]
+        s["library_dir"] = self.lib_var.get().strip()
+        s["material_dir"] = self.mat_var.get().strip()
+        s["quality"] = dict((lab, val) for lab, val in self.QUALITY_CHOICES)[self.quality_var.get()]
+        s["trash_mode"] = dict((lab, val) for lab, val in self.TRASH_CHOICES)[self.trash_var.get()]
+        s["purge_recycle_bin"] = bool(self.purge_bin_var.get())
+        s["purge_own_videos"] = bool(self.purge_own_var.get())
+        s["checksum_output"] = bool(self.checksum_var.get())
+        s.update(nums)
+        try:
+            repo.save_config(self.cfg)
+        except Exception as exc:  # noqa: BLE001
+            self.err_var.set(f"写配置失败：{type(exc).__name__}: {exc}")
+            return
+        # 主界面顶部那两个目录框也要跟着变：否则下次 _sync_settings 会把旧值写回去
+        self.app.library_var.set(s["library_dir"])
+        self.app.material_var.set(s["material_dir"])
+        self.win.destroy()
+        self.app.status_var.set("设置已保存")
+
+
 class WelcomeWizard:
     """首次启动的环境向导。
 
@@ -3425,6 +3727,10 @@ def main() -> None:
                         help="只打印任务栏身份和路径就退出，用于排查图标/分组问题")
     parser.add_argument("--wizard", action="store_true",
                         help="强制打开首次启动向导（不看是否已经看过）")
+    parser.add_argument("--settings", action="store_true",
+                        help="打开时直接弹出设置窗口")
+    parser.add_argument("--about", action="store_true",
+                        help="打开时直接弹出关于窗口")
     args, _unknown = parser.parse_known_args()
 
     enable_aumid()
@@ -3446,6 +3752,10 @@ def main() -> None:
     app = App(root, initial_tab=args.tab)
     if args.wizard:
         root.after(200, lambda: WelcomeWizard(app))
+    if args.settings:
+        root.after(250, lambda: SettingsDialog(app))
+    if args.about:
+        root.after(250, lambda: AboutDialog(app))
     root.mainloop()
 
 

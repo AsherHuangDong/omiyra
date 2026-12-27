@@ -4426,8 +4426,21 @@ def run_all(cfg: dict, state: dict, log: Callable,
             log("")
             log(f"并发检查：{len(items)} 部 / {check_workers} 路")
             order: dict[str, int] = {i["id"]: pos for pos, i in enumerate(items, 1)}
+            # 同源排队：清单里绝大多数条目都在同一个站，直接开 4 路全压上去等于自己打自己，
+            # 按 source_id 分闸——同源串行、跨源并行（实测 134 部仍比 1 路快数倍）。
+            gate = None
+            sched_mod = _sched_mod()
+            if sched_mod is not None and hasattr(sched_mod, "SourceGate"):
+                gate = sched_mod.SourceGate()
+
+            def _one_gated(it, pos):
+                if gate is None:
+                    return _one(it, pos, False)
+                with gate.hold(str(it.get("source_id") or "unknown")):
+                    return _one(it, pos, False)
+
             with concurrent.futures.ThreadPoolExecutor(max_workers=check_workers) as pool:
-                futures = [pool.submit(_one, it, pos, False)
+                futures = [pool.submit(_one_gated, it, pos)
                            for pos, it in enumerate(items, 1)]
                 for fut in concurrent.futures.as_completed(futures):
                     res = fut.result()

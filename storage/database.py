@@ -25,12 +25,32 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import sys
 import time
 from pathlib import Path
 from typing import Iterable, Optional
 
 DB_NAME = "library.db"
-DB_PATH = Path(__file__).resolve().parent.parent / DB_NAME
+
+
+def default_db_path() -> Path:
+    """索引库的默认位置：**数据目录**里的 library.db。
+
+    不能用 `Path(__file__).parent.parent`：打包成 onedir 后这个文件在
+    `_internal\\storage\\database.py`，那样算出来的是 `_internal\\library.db`，
+    于是界面读一个库、引擎（按 TOOL_DIR）写另一个库，任务页永远是空的。
+    数据目录以 `updater_core.TOOL_DIR` 为准（源码=项目根，exe=程序目录）。
+    """
+    try:
+        from updater_core import TOOL_DIR as _tool_dir   # 延迟导入：避免 storage ←→ core 循环
+        return Path(_tool_dir) / DB_NAME
+    except Exception:  # noqa: BLE001 —— 单独用 storage 做脚本/测试时退化成源码布局
+        if getattr(sys, "frozen", False):               # 万一 core 还没加载就先按 exe 目录算
+            return Path(sys.executable).resolve().parent / DB_NAME
+        return Path(__file__).resolve().parent.parent / DB_NAME
+
+
+DB_PATH = default_db_path()
 
 SCHEMA_VERSION = 4
 

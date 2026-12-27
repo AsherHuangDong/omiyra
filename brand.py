@@ -16,6 +16,11 @@ APP_NAME_SHORT = "OMIYRA"          # exe 名、计划任务名、目录名
 SLOGAN = "让数字，拥有自己的位置。"
 SLOGAN_EN = "A SPACE OF YOUR OWN."
 
+# 版本号：这里是唯一来源（关于页、日志头都读它）。
+# 发布时还要同步改 `packaging/version_info.txt` 里的 FileVersion/ProductVersion——
+# 那是 PyInstaller 写进 exe 资源的东西，运行时读不到，所以只能两处一起改。
+VERSION = "1.1.0"
+
 # 计划任务名：每日追更 / 每小时回收站清理
 TASK_NAME = "OMIYRA"
 PURGE_TASK_NAME = "OMIYRA-回收站自动清理"
