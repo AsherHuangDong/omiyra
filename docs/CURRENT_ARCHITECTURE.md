@@ -38,6 +38,8 @@
 视频追更管家/
 ├── app.py                30 行   统一入口；--engine 转发；修 stdout=None
 ├── gui.py             3,309 行   Tk 界面（7 标签页 + 6 个对话框/输入框类）
+├── ui/              3 文件       界面样式层（T1 起）：theme.py（令牌 + apply() + brand_mark()）、
+│                            widgets.py（section/empty_state/paint_tree_tags…）、__init__.py
 ├── updater_core.py    5,146 行   全部业务逻辑（151 个顶层函数/类；P4 插任务打点、P5 改为调用纯模块）
 ├── video_updater.py     204 行   CLI（--check/--status/--init/--match/--purge-bin/--backup/--restore/--managed…）
 ├── set_shortcut_aumid.py 145 行  设置快捷方式 AUMID（保持任务栏固定项）
@@ -58,10 +60,10 @@
 │                            fileops.py（文件操作判定与启动对账）、scheduler.py（重试/闸门）、
 │                            verify.py（通用校验）、naming.py（命名模板）、paths.py（唯一名 + 安全移动）、
 │                            backup.py（索引库备份恢复）、managed.py（受管文件清单）、__init__.py
-├── tests/           8 文件 287 项：test_phase01(27) / test_seg_cache(15) /
+├── tests/           9 文件 294 项：test_phase01(27) / test_seg_cache(15) /
 │                            test_repository(31) / test_p2_migration(25) /
 │                            test_p3_sources_rules(53) / test_p4_tasks(51) /
-│                            test_p4_engine_wiring(4) / test_p5_files(81)
+│                            test_p4_engine_wiring(4) / test_p5_files(81) / test_p7_gate(7)
 ├── .work/           验证脚本与截图（不入库）
 ├── library.db       SQLite 索引（gitignore，删了只丢索引与任务历史）
 ├── backups/         索引库与清单的备份（gitignore，最多 10 份）
