@@ -1,8 +1,8 @@
 # 己间 OMIYRA · 当前真实架构（CURRENT ARCHITECTURE）
 
 - 审查对象：`C:\Users\黄东\Doubao\chats\2026-12-26\new-chat-1\视频追更管家`
-- 审查日期：2026-12-27
-- 代码基线：`83e2a27`（工作副本另有未提交改动，见 §9）
+- 审查日期：2026-12-27（P3 收口时复核目录与测试，§2/§9 已按当前真实更新）
+- 代码基线：Phase 0 时为 `83e2a27`；此后 P1/P2/P3 逐阶段提交（提交链见 `git log --oneline`）
 - 证据原则：本文所有结论来自实际读代码、实际跑命令；未验证项标 **待验证**
 - 说明：本文描述**现在是什么**，不描述应该是什么。目标架构见 `docs/05-技术架构与工程规范.md`，差距见 `docs/GAP_ANALYSIS.md`
 
@@ -32,27 +32,41 @@
 
 ---
 
-## 2. 目录结构（真实）
+## 2. 目录结构（真实，2026-12-27 核对，P3 收口）
 
 ```text
 视频追更管家/
 ├── app.py                40 行   统一入口；--engine 转发；修 stdout=None
-├── gui.py             1,802 行   Tk 界面（3 标签页 + 4 个对话框类）
-├── updater_core.py    4,665 行   全部业务逻辑（151 个顶层函数/类）
+├── gui.py             2,839 行   Tk 界面（6 标签页 + 7 个对话框类）
+├── updater_core.py    4,673 行   全部业务逻辑（151 个顶层函数/类，P3 未改动其抓取逻辑）
 ├── video_updater.py     143 行   CLI（--check/--status/--init/--match/--purge-bin…）
 ├── set_shortcut_aumid.py 145 行  设置快捷方式 AUMID（保持任务栏固定项）
-├── build_exe.ps1        1,194 B  PyInstaller 打包
-├── install_daily_task.ps1 2,491 B 每日任务安装（备用）
-├── icon.ico         1,261,542 B  应用图标（工作副本已变更，未提交）
-├── README.md / ARCHITECTURE.md / SKILL.md   三份旧文档
-├── docs/            00-09 十份产品与规范文档 + PRD.md（长版）
-├── tests/           test_phase01.py（13,683 B）、test_seg_cache.py（6,922 B）
-├── dist/视频追更管家.exe  21,427,599 B（已跟踪进 Git，未忽略）
+├── build_exe.ps1          30 行  PyInstaller 打包
+├── install_daily_task.ps1 49 行  每日任务安装（备用）
+├── icon.ico          1,261,542 B 应用图标
+├── requirements.txt        403 B 依赖清单（P1 加入，仅第三方包声明）
+├── README.md / ARCHITECTURE.md / SKILL.md  三份文档（SKILL.md 供 Agent 速查）
+├── docs/            00-09 十份规范 + PRD.md（长版）+ 审查/架构/差距/计划/术语/依赖
+├── storage/         5 文件：database.py（SQLite 索引，schema v2，6 表）、migrate_json.py、
+│                            library.py、repository.py（JSON 主存）、__init__.py
+├── shared/          3 文件：errors.py（8 错误码）、schema.py（进度契约 v1）、__init__.py
+├── adapters/        2 文件：ids.py（内容派生行 id）、__init__.py
+│   └── sources/     4 文件：base.py（DiscoveredItem + SourceAdapter + 能力自检）、
+│                            youzi.py（柚子/野果）、telegram.py、__init__.py（注册表）
+├── engine/          2 文件：rule_engine.py（六条件 + AND/OR + 三动作）、__init__.py
+├── tests/           5 文件 147 项：test_phase01(23) / test_seg_cache(15) /
+│                            test_repository(31) / test_p2_migration(25) / test_p3_sources_rules(53)
+├── .work/           验证脚本与截图（不入库）
+├── library.db       SQLite 索引（gitignore，删了只丢索引）
+├── dist/视频追更管家.exe  历史产物（P1 起移出版本库，仅本地保留）
 └── 运行时数据：watchlist.json 130,787 B / state.json 21,804 B /
-    runs.json 1,026,473 B / check_cache.json 474,900 B / progress.json 658 B
+    runs.json 1,026,520 B / check_cache.json 474,902 B / progress.json 711 B
 ```
 
-**关键事实**：没有 `desktop/ application/ domain/ engine/ adapters/ storage/ shared/` 任何一层；没有 `main.py`；没有 `requirements.txt` / `pyproject.toml`；没有 `CHANGELOG`。
+**关键事实**：`storage/ shared/ adapters/ engine/` 四层已经存在于磁盘（P1–P3 陆续开出），
+但仍**按"不搬目录、不重写"的方式挂在原平铺结构旁边**——`updater_core.py` 仍是业务主体，
+GUI 仍读 JSON 清单。`.work/` 与 `library.db`、`dist/` 之外没有任何新目录。
+没有 `desktop/ application/ domain/` 层，没有 `main.py`，没有 `pyproject.toml`，没有 `CHANGELOG`。
 
 ---
 
@@ -200,51 +214,50 @@ last_check, last_result, created_at, updated_at …
 
 ## 9. 版本控制与工作副本状态（实测）
 
-```
-git log: 83e2a27 → 1d83ac6 → 802d272 → efdc1f8 → e5c285c → de92143
-git status:
-  M dist/视频追更管家.exe     ← exe 被跟踪，且 .gitignore 未忽略 dist/*.exe
-  M icon.ico                  ← 图标已换（1,261,542 B），未提交
-  M docs/PRD.md               ← 长版 PRD（1,109 行），未提交
-  D docs/PHASE_0_1_PLAN.md    ← 旧执行文档已从工作副本删除
-  D docs/PRODUCTIZATION_AUDIT.md
-  D docs/PRODUCT_ARCHITECTURE.md
-  ?? docs/00-…09-…（十份新文档，未纳入版本库）
-```
+Phase 0 时的原始状态（保留作对照）：`83e2a27 → 1d83ac6 → 802d272 → efdc1f8 → e5c285c → de92143`，
+当时工作副本里有 `M dist/视频追更管家.exe`、`M icon.ico`、`M docs/PRD.md`、
+`D docs/PHASE_0_1_PLAN.md` 等一批未提交改动，且 exe 被 Git 跟踪。
 
-**风险**：删掉的三份文档里包含 Phase 0.1 的执行证据与 To-Be 架构；十份新文档尚未提交。若此时重置工作副本，会同时丢失文档与图标改动。
+当前状态：
+
+- `dist/*.exe` 已在 **P1 移出版本库**（`.gitignore` 覆盖），本地文件仍保留但不入库；`icon.ico`、`docs/PRD.md`、十份规范文档均已提交。
+- 提交链从 `1696e6f`（Phase 0 四份审查）起，依次 `9756d8a`（P1 文档）→ `735662d`（P1 代码）→ `5b57cd8`（改名同步）→ `681a940`（P2 媒体库）→ `4ca700a`（P2 状态回写），其后是 P3 的提交与 `v0.3.0-sources-rules` 标签（最新以 `git log --oneline -n 8` / `git tag` 为准）。
+- 运行时数据与索引不入库：`watchlist.json` / `state.json` / `runs.json` / `check_cache.json` / `progress.json` / `library.db` / `.work/`。
 
 ---
 
 ## 10. 已知边界（容易误以为"已经有"的东西）
 
+> 下表是 **Phase 0 的原始快照**，保留以记录起点；右侧"实际"列加 ❗ 的是被后续阶段改过的，
+> 以当前代码为准（P1 已加 Repository/错误码/进度契约、P2 已加媒体库索引与页面、P3 已加来源与规则）。
+
 | 容易被误认为已有 | 实际 |
 | --- | --- |
-| 媒体库列表 / 搜索 / 筛选 | 无。只有"追更清单"列表（按剧名），无文件级检索 |
-| 资产状态（正常/缺失/重复） | 无状态字段。缺失靠 `refresh_item_from_file` 反查，不落状态 |
-| 规则引擎 | 无。匹配算法（`name_similarity` / `score_title`）不可配置 |
-| 任务队列 / 暂停 / 恢复 / 取消单个任务 | 无。只有"停止整个进程" |
-| 结构化事件日志 | 无。只有文本日志 + 运行摘要 |
-| 数据库 / Repository | 无。直接读写 JSON |
-| 备份 / 恢复数据库 | 无。有 GC 与回收站清理，方向相反 |
-| 命名模板 | 无。命名规则固定（`build_series_name` 等） |
-| 来源独立管理（增删改启停） | 无独立实体。来源写在每部剧的 `sources[]` 里 |
-| 首次启动向导 | 无。默认配置硬编码个人路径 |
+| 媒体库列表 / 搜索 / 筛选 | ❗P2 已实现（第 4 标签「媒体库」，搜索 + 全部/缺失/疑似重复三视图） |
+| 资产状态（正常/缺失/重复） | ❗P2 已实现（`asset.status`、`file_record.file_status`，重扫更新） |
+| 规则引擎 | ❗P3 已实现条件/动作与测试模式；**未接入执行链**，动作 `naming` 不生效 |
+| 任务队列 / 暂停 / 恢复 / 取消单个任务 | 无。只有"停止整个进程"（P4 才做任务化） |
+| 结构化事件日志 | 无。只有文本日志 + 运行摘要（P4/P5） |
+| 数据库 / Repository | ❗P1 已加 `storage/repository.py`（JSON 后端）；❗P2 已加 SQLite `library.db`（影子索引，GUI 不读） |
+| 备份 / 恢复数据库 | 无。只有 `watchlist.json` 迁移前的字节级备份 + GC / 回收站清理 |
+| 命名模板 | ❗P3 规则里能填命名动作，但**只保存不生效**；实际命名仍固定（`build_series_name` 等） |
+| 来源独立管理（增删改启停） | ❗P3 已实现（`source` 表 + 第 5 标签「来源」），同时保留旧 `item.sources[]` 语义 |
+| 首次启动向导 | 无。默认配置仍硬编码个人路径（P6 处理） |
 
 ---
 
 ## 11. 与目标架构的目录映射建议（仅建议，未实施）
 
-| 目标目录（05 文档） | 现状可复用来源 |
-| --- | --- |
-| `desktop/views` | `gui.py` 的 `App` 三标签页 + 4 个对话框类 |
-| `application/services` | `run_all` / `run_item` / `match_items` / `check_item` 编排部分 |
-| `domain/entities` | `new_item` 的字段集 → 可提炼 Asset / Source；`EpisodeRef` / `CheckResult` → DiscoveredItem |
-| `engine/` | 检查、调度、下载、合并、GC（`check_*` / `download_*` / `merge_incremental` / `gc_*`） |
-| `adapters/sources` | `check_catalog`（youzi）、`check_telegram`（telegram） |
-| `adapters/downloaders` | `hls_download_to` + `run_tdl` |
-| `storage/` | `load_config` / `save_config` / `load_state` / `append_run_record` + 5 个 JSON |
-| `shared/logging` | `Logger` |
+| 目标目录（05 文档） | 现状可复用来源 | 状态 |
+| --- | --- | --- |
+| `desktop/views` | `gui.py` 的 `App` 六标签页 + 7 个对话框类 | 未搬（P1–P3 只加边界，不动结构） |
+| `application/services` | `run_all` / `run_item` / `match_items` / `check_item` 编排部分 | 未拆 |
+| `domain/entities` | `new_item` 的字段集 → Asset / Source；`EpisodeRef` / `CheckResult` → DiscoveredItem | 未拆；❗P3 已有 `DiscoveredItem` 实体类 |
+| `engine/` | 检查、调度、下载、合并、GC | ❗P3 只落了 `engine/rule_engine.py`；其余仍在 `updater_core.py` |
+| `adapters/sources` | `check_catalog`（youzi）、`check_telegram`（telegram） | ❗P3 已落包壳（`adapters/sources/`），原函数未搬 |
+| `adapters/downloaders` | `hls_download_to` + `run_tdl` | 未做（P4） |
+| `storage/` | `load_config` / `save_config` / `load_state` / `append_run_record` + 5 个 JSON | ❗P1/P2 已落 `repository.py` / `database.py` / `library.py`；JSON 仍是主存 |
+| `shared/logging` | `Logger` | 未拆；❗P1 已落 `shared/errors.py` / `schema.py` |
 
 此映射是 Phase 1 的输入，不代表已经执行。
 

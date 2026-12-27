@@ -21,19 +21,22 @@
 | 入口 | `video_updater.py` / `app.py` | 命令行入口（`--status` / `--check` / `--run`）与启动引导 | 已实现 |
 | 仓库 | Repository → `storage/repository.py` | 数据读写的唯一出口。GUI 不得直接摸 `watchlist.json` | 已实现（P1 引入） |
 | 共享契约 | Shared → `shared/` | 错误码（`errors.py`）与进度结构（`schema.py`），GUI 与引擎共用 | 已实现（P1 引入） |
-| 适配器 | Adapter | 隔离每个内容来源差异的模块 | **待实现**。现状是引擎内按 `kind` 分支，尚无独立适配器抽象，目标形态见 `07-来源适配器与下载执行器规范.md` |
+| 适配器 | Adapter → `adapters/sources/*.py` | 隔离每个内容来源差异的模块：声明能力、校验配置、取内容、归一化成 `DiscoveredItem` | 已实现（P3）。三个内置：`youzi` / `yeguo` / `telegram`；**均为包壳**，抓取逻辑仍在 `updater_core` |
+| 能力声明 | `capabilities()` | 适配器如实自报"能不能"：分页/增量/稳定条目 ID/详情/直链/需要登录/加密流 | 已实现（P3）；`check_capabilities()` 校验缺项，加密流一律 `False` |
+| 规则引擎 | Rule Engine → `engine/rule_engine.py` | 纯函数 `evaluate(rule, ctx)`：六种条件 + AND/OR + 三种动作，每条给中文原因 | 已实现（P3）；**尚未接进执行链**，目前只服务"规则测试" |
+| 内置规则 | `builtin-smart-search` | 无条件→全匹配→建任务，等价于"只输剧名自动找源" | 已实现（P3）；不可删、可停用 |
 | 进度板 | ProgressBoard → `updater_core.ProgressBoard` | 把一次运行写进 `progress.json` 的对象，带 `schema_version` | 已实现 |
 
 ## 3. 数据实体
 
 | 中文 | 英文 / 代码 | 含义 | 现状 |
 |---|---|---|---|
-| 媒体资产 | Asset | 用户管理的内容实体 | **部分实现**。现以 `watchlist.json` 的 `items[]` 一条近似一个 Asset；无独立资产表 |
+| 媒体资产 | Asset | 用户管理的内容实体 | **双轨**：业务主存仍是 `watchlist.json` 的 `items[]`；索引层 `library.db::asset` 已按"一部剧一条"建好（P2） |
 | 条目 | Item | 追更清单里的一行：`id` / `name` / `kind` / `sources` / `have_upto` / `enabled` | 已实现 |
-| 内容来源 | Source | 能检查出新内容的外部来源 | 部分实现：`item.sources[]`（聚合影库的站点）与 `item.chat`（Telegram 频道） |
-| 来源类型 | `kind` | 只有两个取值：`youzi`（走聚合影库，含各短剧站点）、`telegram`（走 tdl/tgsearch） | 已实现 |
-| 已发现内容 | DiscoveredItem | 来源返回的单集候选 | 部分实现：落在 `check_cache.json` 与运行结果里，无独立实体 |
-| 自动规则 | Rule | 用户定义的匹配与执行条件 | **未实现**。现状是"条目 + 启用开关 + 源优先级"，无独立规则引擎 |
+| 内容来源 | Source → `library.db::source` | 能检查出新内容的外部来源，独立实体：`adapter_id` / `config_json` / `enabled` / `status` / `last_check_at` | 已实现（P3）：内置三条（柚子/野果/Telegram），可停用不可删，也可新增 |
+| 来源类型 | `kind` / `adapter_id` | `youzi`（聚合影库，含各短剧站点）、`telegram`（tdl/tgsearch） | 已实现；P3 起 `adapter_id` 就是内置来源的 `id` |
+| 已发现内容 | DiscoveredItem → `library.db::discovered_item` | 来源返回的单条候选：`title` / `item_uri` / `fingerprint` / `first_seen_at` | 已实现（P3）：唯一索引 `(source_id, source_item_id)`，主键内容派生，重复入库不翻倍 |
+| 自动规则 | Rule | 用户定义的匹配与执行条件 | 已实现（P3）：存 `app_setting` 的 `rules` 键，六条件 + AND/OR + 三动作；`naming` 动作待 P4 生效 |
 | 任务 | Task | 一次具体获取/处理 | 部分实现：一次运行对应 `runs.json` 的一条 + `progress.json` 的实时快照 |
 | 任务事件 | TaskEvent | 任务状态变化的时间线 | 部分实现：运行日志与逐部结果 |
 | 文件记录 | FileRecord | 磁盘文件的路径、大小、校验 | 部分实现：素材与成片路径散在条目与状态里 |

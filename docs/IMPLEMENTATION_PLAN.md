@@ -153,6 +153,33 @@ P2–P4 的界面增补按阶段增量做（每阶段只加该阶段对应的一
 
 **目标**：来源成为独立实体，规则可配置且可测试。
 
+### P3 执行状态（2026-12-27）
+
+| 任务 | 状态 | 证据 |
+|---|---|---|
+| T3.1 适配器契约 | 已实现 | `adapters/sources/base.py`：`DiscoveredItem`（规范 §3 字段 + `stable_key()`）、`SourceAdapter`（`capabilities/validate_config/check_source/fetch_items/to_discovered/describe_capabilities`）、`check_capabilities`（6 个布尔项 + `rate_limit_notes` 必填，缺项报"能力声明不完整"） |
+| T3.2 柚子适配器 | 已实现 | `adapters/sources/youzi.py`：`_CatalogAdapter` 基类 → `YouziAdapter`(youzidj.com) / `YeguoAdapter`(yeguodj.com)。`check_source` 直接调 `core.check_catalog`，`fetch_items` 调 `core.smart_search(mode="juhe")` 再按 `cand["source"]` 过滤，**原抓取逻辑一行未改** |
+| T3.3 Telegram 适配器 | 已实现 | `adapters/sources/telegram.py`：包壳 `core.check_telegram` 与 `smart_search(mode="telegram")`；`rate_limit_notes` 写明"会话库 bbolt 独占、不能多进程并发；一次翻 1200 条以上会被限速" |
+| T3.4 能力如实 | 已实现 | youzi：分页✓ 增量✗ 稳定条目ID✗ 详情✓ 直链✓ 登录✗；telegram：分页✓ 增量✗ 稳定条目ID✗ 详情✓ 直链✓ 登录✓；两者 `supports_encrypted_stream=False`（HLS AES-128 未端到端验证，不作宣称） |
+| T3.5 来源页 | 已实现 | `gui.py` 第 5 标签「来源」+ `source` 表：新增/编辑/删除/启用停用/立即检查/刷新；能力列用短符号（`分页✓ 增量✗ …`），完整声明在编辑对话框；内置来源可停用但**不可删**；「立即检查」在后台线程跑 `fetch_items`，回主线程 `upsert_discovered_many` + `record_source_check` |
+| T3.6 条目表与幂等 | 已实现 | `discovered_item` 表 + 唯一索引 `(source_id, source_item_id)`；`adapters/ids.py` 的 `source_row_id`/`item_row_id` 都是内容派生 → 重复入库不翻倍（真机连跑两次仍 1 条） |
+| T3.7 规则引擎 | 已实现 | `engine/rule_engine.py`：六种条件（标题包含/不包含、扩展名、大小下限/上限、来源）+ AND/OR + 三种动作（建任务/目标目录/命名）；`evaluate` 是纯函数、每条条件给中文原因；规则存 `app_setting` 的 `rules` 键 |
+| T3.8 规则页与测试模式 | 已实现 | `gui.py` 第 6 标签「规则」+ `RuleDialog`（固定字段，不用表达式语言）+ `RuleTestDialog`（输入标题/文件名/大小/来源 → 逐条规则、逐条件原因，**不建任务、不写库**） |
+
+**出口条件达成**：五套测试 23 / 15 / 31 / 25 / 53 共 147 项全过（`tests/test_p3_sources_rules.py` 为新增，53 项）。真机联网：`.work/p3_live_check2.py` 用真实清单首条剧名「金鳞岂是池中物」跑「立即检查」，youzidj.com 返回 `金麟岂是池中物` 与剧集页 URL，写入 1 条并在来源页显示"可用 · 取到 1 条（真实剧名：…）"；再跑一次不新增。
+
+**P3 期间的四个实现决定**（前两条已与用户确认）：
+1. `smart_search`（只输剧名自动找源）**保留为内置默认规则** `builtin-smart-search`（无条件 → 全匹配 → 建任务），不做成用户必配项——用户已明确"可以，继续"。
+2. 野果与柚子共用 `_CatalogAdapter`，因为 `core.check_catalog` 本身就同时支持两站；不为此新写抓取逻辑。
+3. 条目指纹锚在 **URI 而非标题**：实测清单写「金鳞岂是池中物」、站内标题是「金麟岂是池中物」，标题进指纹会把同一部剧算成两条。
+4. 规则里未知条件类型**保留并判不通过**，不静默丢弃——丢弃会让规则变成"无条件"，是最坏的静默放行。
+
+**本阶段修掉的两个真问题**（写进代码注释/测试）：
+- `normalize_rule` 早期版本会丢掉未知条件类型 → 规则退化成无条件 → 全部匹配。已改为保留 + 判不通过，并由 `C11` 固化。
+- `SCHEMA_VERSION` 常量漏随 v2 迁移更新，导致 `tests/test_p2_migration.py` 报 `2 vs 1`。已改为 `SCHEMA_VERSION = 2`，并把 A1/A2/A3 断言改成跟 `SCHEMA_VERSION` / `len(MIGRATIONS)` 走，避免下次加迁移再断。
+
+**本阶段未做的（明确留给后续）**：规则动作里的 `naming` 模板只保存不生效（等 P4 任务化）；AT-006"同一条目重复发现不产生第二个活动任务"只到"条目不重复入库"这一层，task 层幂等随 P4；来源检查暂无定时化。
+
 | 任务 | 内容 |
 | --- | --- |
 | T3.1 | `adapters/sources/base.py`：`capabilities / validate_config / check_source / fetch_items`，返回统一 `DiscoveredItem` |
@@ -170,7 +197,7 @@ P2–P4 的界面增补按阶段增量做（每阶段只加该阶段对应的一
 - 同一条目重复发现不产生第二个活动任务；
 - 现有 134 条剧的检查结论与 P1 基线一致（规则默认值等价于现行为）。
 
-**关键决策（需确认）**：现有"只输剧名自动找源"的算法（`smart_search`）保留为**默认内置规则**，不做成用户必配项，否则会破坏现有手感。
+**关键决策（已确认 2026-12-27）**：现有"只输剧名自动找源"的算法（`smart_search`）保留为**默认内置规则**，不做成用户必配项，否则会破坏现有手感。
 
 ---
 
