@@ -1,0 +1,247 @@
+# 己间 Desktop · 分阶段开发计划（IMPLEMENTATION PLAN）
+
+- 日期：2026-12-27
+- 依据：`docs/00`–`09` 十份规范 + `docs/PROJECT_AUDIT.md` + `docs/GAP_ANALYSIS.md`
+- 前置条件：Phase 0 审查已交付，**待用户确认后**才进入 Phase 1
+- 原则：小步、可验证、行为不变优先；每阶段独立提交与打标签；任何破坏性数据操作前必须有备份与回滚
+
+---
+
+## 0. 贯穿全程的 6 条铁律
+
+1. **不动入口**：`app.py` / `gui.py` / 桌面与任务栏快捷方式 / AUMID / 计划任务名与时间，未经确认不改。
+2. **不动数据位置**：`watchlist.json` 等运行数据仍在 exe（工程根）旁边；迁移到 `%LOCALAPPDATA%` 需单独确认。
+3. **不动已验证的算法**：合并、下载、分片缓存、匹配打分、GC、回收站隔离，改造只允许"包壳"，不允许改内部行为。
+4. **每阶段必须能一键回退**：独立 commit + tag；数据库阶段保留 `storage=json` 回退开关。
+5. **每阶段结束必须给 9 项汇报**（目标/已完成/文件/决策/测试命令/测试结果/未解决/下一步 + 回滚点）。
+6. **不猜 API**：第三方与外部工具的每个参数都要有实测或文档依据；做不到就标"待验证"并写进报告。
+
+---
+
+## 1. 阶段总览
+
+| 阶段 | 名称 | 目标一句话 | 用户可见变化 | 风险等级 |
+| --- | --- | --- | --- | --- |
+| P0 | 审查（已完成） | 摸清现状 | 无 | — |
+| P1 | 地基与一致性 | 让"改代码"这件事本身安全 | 无（界面不变） | 低 |
+| P2 | 媒体库 | 让"资产"成为一等公民 | 新增媒体库页 | 中 |
+| P3 | 来源与规则 | 让"来源"和"规则"可配置 | 新增来源页、规则页 | 中高 |
+| P4 | 任务与恢复 | 让每次获取都成为可追踪任务 | 任务页改造、重启对账 | 高 |
+| P5 | 文件安全与校验 | 让崩溃不再等于丢文件 | 无（后台加固） | 高 |
+| P6 | 发布 | 形成可安装可交付的产品 | 安装包、品牌、关于页 | 中 |
+
+P2–P4 的界面增补按阶段增量做（每阶段只加该阶段对应的一页），**不单独安排一次性 UI 重构**，避免"界面先行、数据空壳"。
+
+---
+
+## 2. P1 地基与一致性（Phase 1）
+
+**目标**：在不改变任何用户可见行为的前提下，建立后续所有阶段依赖的四个边界与一个清单。
+
+### T1.1 文档与仓库一致性（0 代码风险）
+
+| 项 | 动作 |
+| --- | --- |
+| 两版 PRD | 以长版 `docs/PRD.md` 为准，`02-产品需求文档-PRD.md` 降为摘要并在文首标注"摘要，详情见 PRD.md"（待用户确认后执行） |
+| 被删的三份旧文档 | 从 `efdc1f8` 取回放入 `docs/archive/`，或明确标注废弃 |
+| 仓库体积 | `dist/*.exe` 加入 `.gitignore` 并 `git rm --cached`；`icon.ico` 是否入库由用户决定 |
+| 术语 | 新增 `docs/GLOSSARY.md`：Asset↔条目、Source↔片源、Merge↔合并回原位、Managed File↔受管文件 |
+| 提交 | `docs:` 与 `chore:` 两个独立提交 |
+
+**验收**：`git status` 干净；`git ls-files` 中无 > 5 MB 文件；两份 PRD 关系有明确声明。
+
+### T1.2 依赖清单（可执行，无行为变化）
+
+- 新增 `requirements.txt`：`requests==2.32.4`、`pycryptodome==3.23.0`（版本取自实测）。
+- 新增 `docs/DEPENDENCIES.md`：Python 版本、4 个外部工具、许可证、`juhe.*` 的耦合说明。
+- **验收**：在干净虚拟环境 `pip install -r requirements.txt` 后 `python video_updater.py --status` 可运行（`--status` 不触发网络）。
+
+### T1.3 Repository 抽象（第一个边界，行为不变）
+
+- 新增 `storage/repository.py`（JSON 后端）：`load_items/get_item/add_item/patch_item/delete_item`、`load_settings/save_settings`、`load_state/save_state`、`append_run/load_runs`。
+- 内部仍调用现有 `load_config/save_config/load_state/append_run_record`，**加锁与 rev 逻辑一行不改**。
+- `gui.py` 与 `updater_core.py` 的读写点逐步改为经 Repository（首批只改 5 个最高频点：清单列表、增、改、删、状态）。
+- **验收**：
+  - `python tests\test_phase01.py` 23 项仍全过；
+  - 134 条清单 `python video_updater.py --status` 输出与改造前逐行一致（先存基线文本再 diff）；
+  - GUI 增删改各一次，`watchlist.json` 的 `rev` 连续递增且 `items` 数正确。
+
+### T1.4 GUI↔Engine 契约化（最小）
+
+- `progress.json` 增加 `schema_version: 1` 与必填字段校验；GUI 读到未知版本时显示"引擎版本不一致"而不是静默空白。
+- 新增 `shared/schema.py`：`PROGRESS_SCHEMA_VERSION`、字段必填表。
+- **验收**：手工把 `progress.json` 的 `schema_version` 改为 `99`，GUI 出现明确提示且不崩；正常引擎写入后 GUI 显示与改造前一致。
+
+### T1.5 错误码最小集
+
+- 新增 `shared/errors.py`：`ErrorCode` 枚举 + 中文文案表，先覆盖 8 类：`SOURCE_UNAVAILABLE`、`SOURCE_PARSE_FAILED`、`NO_UPDATE`、`MATCH_UNRESOLVED`、`DOWNLOAD_FAILED`、`MERGE_REJECTED`、`DISK_OR_PERMISSION`、`UNKNOWN`。
+- 引擎在写 `runs.json`/`progress.json` 每部结果时**追加** `code` 字段（不删原 `message`）。
+- **验收**：跑 `--check --item <真实 id>`，`progress.json` 中出现 `code`；旧字段 `message` 保持不变；GUI 仍能正常显示（此时尚未展示 code）。
+
+### T1.6 影子回归基线
+
+- 新增 `tests/baseline/`：记录改造前 3 部真实剧的 `--check` 结论文本、`watchlist.json` 关键字段快照。
+- 新增 `tests/test_repository.py`：Repository 五个动作 + 并发写 + 越界 id。
+- **验收**：`python tests\test_repository.py` 全过；影子对比 3 部结论与基线一致。
+
+**P1 出口条件**：两套旧测试 + 一套新测试全过；`--status` 输出与基线 diff 为空；界面行为零变化（截图对比）；`git tag v0.1.0-foundation`。
+
+**风险与回滚**：Repository 若引入读写不一致，回退方式是把 5 个调用点改回直接调 `load_config/save_config`（单 commit 可 revert）。
+
+---
+
+## 3. P2 媒体库（Phase 2）
+
+**目标**：从"剧名清单"升级为"资产 + 文件记录"，新增媒体库页。
+
+| 任务 | 内容 | 关键约束 |
+| --- | --- | --- |
+| T2.1 | 建 `storage/database.py` + `schema_migrations`（SQLite 3.49.1，WAL） | 只建 `asset`、`file_record`、`app_setting` 三表，不一次性十表 |
+| T2.2 | JSON → SQLite 迁移脚本 `storage/migrate_json.py` | 迁移前自动备份 `watchlist.json`；迁移后比对条目数与 id 集合；不一致即回滚 |
+| T2.3 | 扫描入库：复用 `scan_library`/`parse_merged_file`，写入 asset + file_record | 重复扫描幂等（唯一键：规范化绝对路径） |
+| T2.4 | MISSING 检测：重扫时文件不存在 → `file_record.file_status = MISSING`，资产记录不删 | 不删除任何记录，只改状态 |
+| T2.5 | 媒体库页（新导航项）：列表 + 名称搜索 + 扩展名筛选 + 排序 + 打开文件/打开目录 + 缺失/重复视图 | 复用 `ttk.Treeview`；不得阻塞 UI（扫描在后台线程 + `after` 刷新） |
+| T2.6 | 时长/分辨率入库（ffprobe，复用 `ffprobe` 路径探测） | 失败不阻断入库，字段留空 |
+
+**验收（对应 AT-002/003）**：
+- 指定目录扫描后资产数与文件数一致；二次扫描新增 0 条；
+- 移走一个文件重扫 → 该 file_record `MISSING`，asset 仍在，媒体库"缺失"视图可见；
+- `assets` 表条目数 = 迁移前 `items` 数（134）；
+- GUI 在扫描 1 万文件期间仍可切换页面（`after` 刷新，无卡顿）。
+
+**风险**：SQLite 与磁盘真实状态不一致 → 以磁盘为准（扫描为唯一真相源），DB 只做索引。
+
+---
+
+## 4. P3 来源与规则（Phase 3）
+
+**目标**：来源成为独立实体，规则可配置且可测试。
+
+| 任务 | 内容 |
+| --- | --- |
+| T3.1 | `adapters/sources/base.py`：`capabilities / validate_config / check_source / fetch_items`，返回统一 `DiscoveredItem` |
+| T3.2 | `adapters/sources/youzi.py`：包壳现有 `check_catalog`（内部逻辑不动） |
+| T3.3 | `adapters/sources/telegram.py`：包壳现有 `check_telegram`，并把 bbolt 独占写成 `rate_limit_notes` |
+| T3.4 | 能力声明如实填写：youzi `supports_pagination=True / supports_stable_item_id=False`；telegram `supports_incremental=False`；**加密源能力标 False 直至验证** |
+| T3.5 | `source` 表 + 来源页（列表/详情/启停/手动检查/检查历史） |
+| T3.6 | `discovered_item` 表 + 唯一约束 `(source_id, source_item_id)`，无稳定 id 时用指纹 |
+| T3.7 | `engine/rule_engine.py`：条件 = 标题包含/不包含、扩展名、大小区间、来源；AND/OR；动作 = 创建任务、目标目录、命名（默认沿用现命名） |
+| T3.8 | 规则页 + 规则测试模式（只返回匹配结果与原因，不建任务） |
+
+**验收（对应 AT-004/005/006）**：
+- 同一输入在"规则测试"与"实际执行"下匹配结果一致；测试模式不产生 task 行；
+- 来源不可用时记录明确错误码，不产生"空成功"；
+- 同一条目重复发现不产生第二个活动任务；
+- 现有 134 条剧的检查结论与 P1 基线一致（规则默认值等价于现行为）。
+
+**关键决策（需确认）**：现有"只输剧名自动找源"的算法（`smart_search`）保留为**默认内置规则**，不做成用户必配项，否则会破坏现有手感。
+
+---
+
+## 5. P4 任务与恢复（Phase 4）
+
+**目标**：把"一次 run_all"升级为"每部/每集都是任务"，并能在重启后对账。
+
+| 任务 | 内容 |
+| --- | --- |
+| T4.1 | `domain/task.py` + `task`/`task_event` 表；状态机按 03 §9 的 12 态，但**只允许执行器声明支持的状态转换** |
+| T4.2 | `engine/scheduler.py`：周期检查（默认沿用每日 09:00 + 可配置）、同源不并发、重试上限（默认 3） |
+| T4.3 | 任务页：列表/筛选/详情（事件时间线）/重试/取消；**不显示未支持的暂停按钮** |
+| T4.4 | `file_operation` 表 + 启动对账：`PLANNED→IN_PROGRESS→TARGET_VERIFIED→COMPLETED/FAILED/NEEDS_RECOVERY` |
+| T4.5 | 合并流程接入操作记录：`building` → 自检 → **记录 BACKUP** → `os.replace` → 记录 COMMITTED → 清理 |
+| T4.6 | `activity_log` 表：检查/发现/匹配/任务/校验/整理/错误全量双写（文本日志保留） |
+
+**验收（对应 AT-006/008/012/013）**：
+- 任务执行中强杀进程 → 重启后出现"上次任务未完成"，按记录回滚或续跑，**旧片完整可播**；
+- 同一条目重复触发不产生并行任务；
+- 手写 `file_operation` 记录为 `NEEDS_RECOVERY` 后启动，程序能识别并给出人工处理入口；
+- 任一 task_id 可查出完整事件链。
+
+**风险（最高）**：状态机与现有 `run_all` 双轨并存。做法：先在 `run_all` 外套一层"虚拟任务"（一次运行 = 一个 task，每部 = 一个子事件），不改变内层逻辑；稳定一轮后再拆。
+
+---
+
+## 6. P5 文件安全与校验（Phase 5）
+
+| 任务 | 内容 |
+| --- | --- |
+| T5.1 | 校验升级：存在/非零/可读/时长/可选 SHA-256；结果写 `file_record` |
+| T5.2 | 命名模板（`{source}{title}{filename}{date}`），未知变量报错、缺失字段安全回退、防路径穿越（`..`、绝对路径、保留名 CON/PRN 等） |
+| T5.3 | 冲突处理统一：目标存在且非同一文件 → 自动唯一名，**永不覆盖非受管文件** |
+| T5.4 | 跨盘移动：复制 → 校验 → 再处理源文件（同盘用 `os.replace`） |
+| T5.5 | 备份恢复：SQLite Backup API；界面明确区分"数据库备份"与"媒体文件备份" |
+| T5.6 | 受管文件清单与清理策略（承接 GAP D-2 的裁决） |
+
+**验收（对应 AT-009/010/011/014）**：
+- 目标同名文件存在 → 生成 `_1` 后缀，原文件字节不变；
+- 零字节 / 不可读 / 时长异常 → 不标记 COMPLETED；
+- 权限拒绝时源文件保留，操作记录 `FAILED`；
+- 备份后恢复到干净环境，完整性检查通过，134 条清单一致。
+
+---
+
+## 7. P6 发布（Phase 6）
+
+| 任务 | 内容 |
+| --- | --- |
+| T6.1 | 品牌替换：窗口标题、图标（ICO 多尺寸核验）、关于页；仓库名与包名是否改 `omiyra`（待确认） |
+| T6.2 | 安装包：Inno Setup 或 MSIX（先做最小实验再定），安装后数据目录策略需确认（当前便携） |
+| T6.3 | 首次启动向导：成片目录 + 素材目录 + 外部工具自检 |
+| T6.4 | 文档：用户手册、开发说明、CHANGELOG、许可证清单 |
+| T6.5 | 发布检查：08 §4 八条门槛逐条取证据 |
+
+**验收**：干净 Windows 虚拟机安装→向导→第一条追更成功→卸载不留残留（数据目录按策略保留或提示）。
+
+---
+
+## 8. 每阶段汇报模板（固定）
+
+```text
+1 本阶段目标
+2 已完成工作
+3 修改的文件（逐个说明为什么改）
+4 关键技术决策（含被否决的方案与理由）
+5 实际测试命令
+6 测试结果（原始输出）
+7 尚未解决的问题（含"待验证"项）
+8 下一阶段计划
+9 回滚点（commit / tag / 恢复命令）
+```
+
+---
+
+## 9. 与验收用例的映射
+
+| AT | P1 | P2 | P3 | P4 | P5 |
+| --- | --- | --- | --- | --- | --- |
+| AT-001 启动 | ✅基线 | | | | |
+| AT-002 媒体扫描 | | ✅ | | | |
+| AT-003 缺失检测 | | ✅ | | | |
+| AT-004 规则测试 | | | ✅ | | |
+| AT-005 来源检查 | ✅基线 | | ✅ | | |
+| AT-006 任务幂等 | | | ✅ | ✅ | |
+| AT-007 下载成功 | ✅基线 | | | | |
+| AT-008 下载失败 | | | | ✅ | |
+| AT-009 文件冲突 | | | | | ✅ |
+| AT-010 文件校验 | | | | | ✅ |
+| AT-011 移动失败 | | | | ✅ | ✅ |
+| AT-012 重启恢复 | | | | ✅ | ✅ |
+| AT-013 日志 | | | ✅ | ✅ | |
+| AT-014 备份恢复 | | | | | ✅ |
+
+---
+
+## 10. 需要用户先拍板的 4 件事
+
+| # | 问题 | 不回复时的默认 |
+| --- | --- | --- |
+| 1 | 以长版 `docs/PRD.md` 为准，短版降为摘要？ | 按"长版为准"执行 |
+| 2 | 接受「受管文件」方案（不覆盖/不删除只作用于非受管文件）？ | 按此方案执行，并在文档中写明 |
+| 3 | 恢复被删三份旧文档到 `docs/archive/`，还是废弃？ | 恢复归档（不占运行路径，仅存档） |
+| 4 | `dist/*.exe` 移出版本库；仓库是否改名？ | 移出 exe，**不改仓库名** |
+
+其余按本计划执行，不额外询问。
+
+---
+
+**当前状态**：Phase 0 审查完成，等待确认进入 P1。确认前不修改任何代码。
