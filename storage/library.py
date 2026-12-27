@@ -220,6 +220,8 @@ def probe_metadata(conn, ffprobe: str = "", limit: int = 200, log: Optional[Call
                 [ffprobe, "-v", "error", "-print_format", "json",
                  "-show_entries", "format=duration:stream=width,height", str(row["file_path"])],
                 capture_output=True, timeout=PROBE_TIMEOUT,
+                # 同样要藏窗口：补元数据是一个文件一次，露出来就是一串黑框闪
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if out.returncode != 0:
                 fail += 1

@@ -1,5 +1,22 @@
 # 更新记录
 
+## v1.8.8（2026-12-28 · 追更途中不再每完成一集闪一下黑框）
+
+### 修复
+- **跑追更时「完成一个就闪一下，像要弹窗」**：`engine/verify.py` 的时长校验和
+  `storage/library.py` 的补元数据，都会起 `ffprobe` 掐时长。ffprobe 是控制台程序，
+  从没有控制台的界面进程里启动、又没带 `CREATE_NO_WINDOW`，Windows 就会临时给它
+  建一个控制台窗口——完成一集校验一次，于是屏幕上闪一下。之前别的 ffmpeg/ffprobe
+  调用都补过这个 flag，这两处漏了，看起来像"老问题又回来了"。
+- 这两处都改成隐藏窗口启动；顺手把「不许出现会弹控制台窗口的子进程调用」做成门禁
+  测试，以后谁再加 ffmpeg/ffprobe/schtasks/taskkill 调用忘了带 flag，测试直接红。
+
+### 自测
+- 新增 `tests/test_no_console_windows.py`：用 AST 扫全项目，凡是以 ffmpeg / ffprobe /
+  schtasks / taskkill / pwsh 等控制台程序为目标、又没带 `creationflags` 的
+  subprocess 调用一律报错；并点名断言 `engine/verify.py`、`storage/library.py` 两处带 flag。
+- 全量 43 套通过。
+
 ## v1.8.7（2026-12-28 · 第二季条目不再被第 1 季的成片顶成「已最新」）
 
 ### 修复

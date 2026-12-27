@@ -90,6 +90,8 @@ def probe_duration(path: Path, ffprobe: str, timeout: float = PROBE_TIMEOUT) -> 
             [ffprobe, "-v", "error", "-print_format", "json",
              "-show_entries", "format=duration", str(path)],
             capture_output=True, timeout=timeout,
+            # 无控制台：界面里每校验一集都会调它，不藏窗口就会闪一下黑框
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return None, f"ffprobe 调用失败：{type(exc).__name__}"
