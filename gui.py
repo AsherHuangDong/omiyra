@@ -265,26 +265,26 @@ class App:
         T = ui_theme
         surf = T.SURFACE
 
-        # ── 一、品牌条：通栏白底 + 底部 1px 暖灰线。左 Logo/名称/口号，右 关于·设置
-        head = tk.Frame(self.root, background=surf, borderwidth=0, highlightthickness=0)
+        # ── 一、品牌条：深蓝通栏 + 下沿压深一档。左 Logo/名称/口号，右 关于·设置
+        # 底色由浅改深是这一版的主视觉：整屏只有这一条大深色块，别处一律留白。
+        # 条上的字与按钮必须都跟着条走（style 里已按 DEEP 配好，不传 background，
+        # 否则 ttk.Label 会在深条上盖一块浅灰板）。
+        head = tk.Frame(self.root, background=T.DEEP, borderwidth=0, highlightthickness=0)
         head.pack(side="top", fill="x")
-        tk.Frame(head, height=1, background=T.LINE, borderwidth=0).pack(side="bottom", fill="x")
-        headbox = tk.Frame(head, background=surf)
+        tk.Frame(head, height=1, background=T.DEEP_2, borderwidth=0).pack(side="bottom", fill="x")
+        headbox = tk.Frame(head, background=T.DEEP)
         headbox.pack(fill="both", expand=True, padx=m.page_pad,
                      pady=(m.gap_inline, m.gap_inline))
 
-        mark = ui_w.brand_label(headbox, 32)
+        mark = ui_w.brand_label(headbox, 32, bg=T.DEEP)
         if mark is not None:
             mark.pack(side="left", padx=(0, m.gap_inline - 2))
-        ttk.Label(headbox, text=APP_TITLE, style="Title.TLabel",
-                  background=surf).pack(side="left")
-        ttk.Label(headbox, text=brand.SLOGAN, style="Sub.TLabel",
-                  background=surf).pack(side="left", padx=(m.gap, 0), pady=(5, 0))
-        ttk.Label(headbox, text=brand.SLOGAN_EN, style="Sub.TLabel",
-                  background=surf, foreground=T.INK_DIM).pack(side="left", padx=(8, 0),
-                                                               pady=(5, 0))
-        self.badge = ttk.Label(headbox, text="○ 空闲", style="Badge.TLabel",
-                               background=surf, foreground=T.INK_DIM)
+        ttk.Label(headbox, text=APP_TITLE, style="HeadTitle.TLabel").pack(side="left")
+        ttk.Label(headbox, text=brand.SLOGAN, style="HeadSub.TLabel").pack(
+            side="left", padx=(m.gap, 0), pady=(5, 0))
+        ttk.Label(headbox, text=brand.SLOGAN_EN, style="HeadSub.TLabel",
+                  foreground="#8FA2BE").pack(side="left", padx=(8, 0), pady=(5, 0))
+        self.badge = ttk.Label(headbox, text="○ 空闲", style="HeadBadge.TLabel")
         self.badge.pack(side="right", pady=(3, 0))
         # 关于/设置是低频操作：无边框按钮，不与主操作抢视线
         # （底色必须是白：它们坐在白底品牌条上）
@@ -321,37 +321,29 @@ class App:
         outer = ttk.Frame(self.root, padding=(m.page_pad, m.gap))
         outer.pack(fill="both", expand=True)
 
-        # 目录条：两张"标签 + 路径 + 选择"排成两列等宽，
-        # 用 grid 的 uniform 保证窗口变窄时两个输入框一起缩、不会把「选择」挤没。
-        paths = ttk.Frame(outer)
-        paths.pack(fill="x", pady=(0, m.gap_inline))
-        paths.columnconfigure(1, weight=1, uniform="path")
-        paths.columnconfigure(4, weight=1, uniform="path")
-        ttk.Label(paths, text="成片目录", style="Meta.TLabel").grid(row=0, column=0, sticky="w")
+        # 目录变量：屏幕上看不到，但扫描/追更/设置都在用，保留在数据层
         self.library_var = tk.StringVar(value=self.cfg["settings"]["library_dir"])
-        ttk.Entry(paths, textvariable=self.library_var, width=18).grid(
-            row=0, column=1, sticky="ew", padx=(m.gap_inline - 2, 6))
-        ttk.Button(paths, text="选择", width=5,
-                   command=self.pick_library).grid(row=0, column=2, sticky="w")
-        ttk.Label(paths, text="素材目录", style="Meta.TLabel").grid(
-            row=0, column=3, sticky="w", padx=(m.gap, 0))
         self.material_var = tk.StringVar(value=self.cfg["settings"]["material_dir"])
-        ttk.Entry(paths, textvariable=self.material_var, width=18).grid(
-            row=0, column=4, sticky="ew", padx=(m.gap_inline - 2, 6))
-        ttk.Button(paths, text="选择", width=5,
-                   command=self.pick_material).grid(row=0, column=5, sticky="w")
 
-        # 工具栏：三组功能用竖线分开（媒体库 / 清单 / 追更），右侧两个低频系统工具。
+        # 目录条（成片目录 / 素材目录 + 选择）已撤掉：这两个地址是"设一次就不用再管"
+        # 的东西，改到「设置」里（SettingsDialog 里同一对字段，保存时写同一份配置）。
+        # 变量本身保留 —— 扫描、追更、设置都还在用 library_var / material_var。
+        # 主界面只回答"今天要做什么"，不为一次性配置占一整行。
+
+        # 工具栏：三组功能用竖线分开（媒体库 / 添加 / 追更），右侧只留系统级动作。
         # 组标题文字不做——1000px 最小宽下会挤。
         # 注意 pack 顺序：**先 pack 右侧固定宽度的按钮，再 pack 左侧弹性组**。
         # Tk 的 pack 按调用顺序分配空间，先放 expand 的左侧会把右侧挤成 1px
         # （第一版就是这样把「日志目录」压成了一条竖线）。
         toolbar = ttk.Frame(outer)
         toolbar.pack(fill="x", pady=(0, m.gap_inline))
-        self.btn_task = ttk.Button(toolbar, text="每日定时", command=self.setup_daily)
-        self.btn_task.pack(side="right")
+        # 编辑/删除已从工具栏移走：改成选中一行后右键（见 _bind_row_menu）。
+        # 删除比原来常亮的按钮多三步，天然防误触——这是用户要的。
         self.btn_logdir = ttk.Button(toolbar, text="日志目录", command=self.open_log_dir)
-        self.btn_logdir.pack(side="right", padx=(0, 6))
+        self.btn_logdir.pack(side="right")
+        self.row_hint = ttk.Label(toolbar, text="选中一行后 右键 可编辑 / 移除",
+                                  style="Hint.TLabel")
+        self.row_hint.pack(side="right", padx=(0, m.gap))
         self.btn_scan = ttk.Button(toolbar, text="扫描成片库", command=self.scan_library)
         self.btn_scan.pack(side="left")
         self.btn_match = ttk.Button(toolbar, text="自动匹配片源", command=self.match_sources)
@@ -359,10 +351,6 @@ class App:
         ui_w.group_sep(toolbar)
         self.btn_add = ttk.Button(toolbar, text="添加", command=self.add_item)
         self.btn_add.pack(side="left")
-        self.btn_edit = ttk.Button(toolbar, text="编辑", command=self.edit_item)
-        self.btn_edit.pack(side="left", padx=(6, 0))
-        self.btn_del = ttk.Button(toolbar, text="删除", command=self.delete_item)
-        self.btn_del.pack(side="left", padx=(6, 0))
         ui_w.group_sep(toolbar)
         self.btn_run = ttk.Button(toolbar, text="开始追更", style="Accent.TButton",
                                   command=lambda: self.start_task(check_only=False))
@@ -639,6 +627,10 @@ class App:
         self.tree.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
         self.tree.bind("<Double-1>", lambda e: self.edit_item())
+        # 编辑/移除的正规入口：选中行 → 右键（顶部工具栏不再有这两个按钮）
+        self._bind_row_menu(self.tree, "item")
+        self.tree.bind("<Return>", lambda e: self.edit_item())
+        self.tree.bind("<Delete>", lambda e: self.delete_item())
         # 行色收进 theme 令牌：这两处原来各写一遍裸十六进制，改主题时要满文件找
         self.tree.tag_configure("off", foreground=ui_theme.INK_DIM)
         self.tree.tag_configure("behind", foreground=ui_theme.WARN)
@@ -848,6 +840,7 @@ class App:
         self.lib_tree.tag_configure("missing", foreground=ui_theme.DANGER)
         self.lib_tree.tag_configure("dup", foreground=ui_theme.WARN)
         self.lib_tree.bind("<Double-1>", lambda e: self.open_lib_file())
+        self._bind_row_menu(self.lib_tree, "lib")
         self.lib_empty = ui_w.empty_state(
             frame, "媒体库里还没有内容",
             "点「扫描成片库」建立索引（只读磁盘，不改动任何文件）",
@@ -2400,6 +2393,118 @@ class App:
         repo.delete_item(item["id"], self.cfg)
         self.refresh_table()
 
+    # ------------------------------------------------------------ 行右键菜单
+    def _bind_row_menu(self, tree: ttk.Treeview, kind: str) -> None:
+        """右键出菜单：编辑 / 移除不再放在顶部工具栏，改成先选中、再在行上右键。
+
+        `kind` 只区分是「追更清单」还是「媒体库」，两边菜单项不同——
+        媒体库是只读索引，菜单里不出现删除（删索引不等于删文件，容易误解）。
+        """
+        tree.bind("<Button-3>", lambda e, t=tree, k=kind: self._row_menu(e, t, k))
+
+    def _row_path(self, tree: ttk.Treeview, iid: str, kind: str) -> str:
+        """这一行对应的成片路径（清单看 merged_file，媒体库看最后一列的样例路径）。"""
+        if kind == "lib":
+            values = tree.item(iid, "values")
+            return str(values[-1]) if values else ""
+        item = self.selected_item()
+        return str((item or {}).get("merged_file") or "")
+
+    def _row_menu(self, event, tree: ttk.Treeview, kind: str) -> None:
+        iid = tree.identify_row(event.y)
+        if not iid:
+            return                      # 点在空白处：不弹菜单，避免"删错行"
+        tree.selection_set(iid)
+        tree.focus(iid)
+        path = self._row_path(tree, iid, kind)
+        locked = bool(core.running_pid())
+        menu = tk.Menu(self.root, tearoff=0,
+                       font=(ui_theme.FONT_UI, ui_theme.SIZE_BODY),
+                       background=ui_theme.SURFACE, foreground=ui_theme.INK,
+                       activebackground=ui_theme.BRAND_SOFT,
+                       activeforeground=ui_theme.INK,
+                       bd=0, relief="flat", activeborderwidth=0)
+        if kind == "item":
+            item = self.selected_item() or {}
+            menu.add_command(label=str(item.get("name") or "—"), state="disabled")
+            menu.add_separator()
+            menu.add_command(label="编辑…", state="disabled" if locked else "normal",
+                             command=self.edit_item)
+            menu.add_command(label="在资源管理器中显示",
+                             command=lambda p=path: self._reveal_path(p))
+            menu.add_command(label="复制路径", command=lambda p=path: self._copy_path(p))
+            menu.add_separator()
+            menu.add_command(label="从清单移除…", foreground=ui_theme.DANGER,
+                             state="disabled" if locked else "normal",
+                             command=self.delete_item)
+        else:
+            menu.add_command(label="打开文件", command=self.open_lib_file)
+            menu.add_command(label="在资源管理器中显示", command=self.open_lib_dir)
+            menu.add_command(label="复制路径", command=lambda p=path: self._copy_path(p))
+            menu.add_separator()
+            menu.add_command(label="加入追更清单", command=self.add_lib_to_list)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            # 菜单关闭期间窗口可能已经被销毁（截图脚本就是），这里不该抛
+            with contextlib.suppress(tk.TclError):
+                menu.grab_release()
+
+    def _reveal_path(self, path: str) -> None:
+        """在资源管理器里定位到这个文件（选中它，而不是只打开目录）。"""
+        if not path:
+            self.status_var.set("这一条还没有成片路径（源里还没查到文件）")
+            return
+        if not Path(path).exists():
+            self.status_var.set(f"文件已经不在了：{path}")
+            return
+        with contextlib.suppress(OSError):
+            subprocess.Popen(["explorer", "/select,", str(path)])
+
+    def _copy_path(self, path: str) -> None:
+        if not path:
+            self.status_var.set("这一条没有可复制的路径")
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(str(path))
+        self.status_var.set(f"已复制路径：{path}")
+
+    def add_lib_to_list(self) -> None:
+        """把媒体库里选中的那一行加成追更条目（只写清单，不动磁盘上的任何文件）。"""
+        sel = self.lib_tree.selection()
+        if not sel:
+            return
+        values = self.lib_tree.item(sel[0], "values")
+        if not values:
+            return
+        title = str(values[0]).strip()
+        if not title:
+            return
+        if self._guard_running():
+            return
+        try:
+            season = int(values[1] or 1)
+        except (TypeError, ValueError):
+            season = 1
+        path = str(values[-1])
+        dup, _score = core.find_same_item(self.cfg, title, season)
+        if dup:
+            self.refresh_table()
+            self._focus_item(dup["id"])
+            self.status_var.set(f"「{title}」已经在追更清单里了，没有重复添加")
+            return
+        try:
+            have = int(values[3] or 0)
+        except (TypeError, ValueError):
+            have = 0
+        item = core.new_item(title, merged_file=path, have_upto=have,
+                             output_dir=str(Path(path).parent) if path else "",
+                             season=season, note="从媒体库添加到追更清单")
+        self.cfg["items"].append(item)
+        repo.save_config(self.cfg)
+        self.refresh_table()
+        self.status_var.set(f"已把「{title}」加入追更清单")
+
     # ------------------------------------------------------------ 启动/停止
     def start_task(self, check_only: bool, only_id: str = "") -> None:
         pid = core.running_pid()
@@ -2875,12 +2980,18 @@ class App:
 
     def _sync_buttons(self, running: bool) -> None:
         edit_state = "disabled" if running else "normal"
-        for btn in (self.btn_scan, self.btn_match, self.btn_add,
-                    self.btn_edit, self.btn_del, self.btn_task):
+        # 编辑/删除已不在工具栏，这两个按钮对象也随之取消（改走行右键菜单）
+        for btn in (self.btn_scan, self.btn_match, self.btn_add):
             btn.configure(state=edit_state)
         self.btn_run.configure(state=edit_state)
         self.btn_check.configure(state=edit_state)
         self.btn_stop.configure(state="normal" if running else "disabled")
+        # 运行中清单不能改：右键菜单弹出时会按 running_pid 再判一次，
+        # 这里把右侧提示改成对应文案，让人知道为什么菜单里是灰的。
+        with contextlib.suppress(Exception):
+            self.row_hint.configure(
+                text="任务正在运行，清单暂时不能改" if running
+                else "选中一行后 右键 可编辑 / 移除")
 
     # ------------------------------------------------------------------ 日志
     def _tail_log(self, first: bool = False) -> None:
@@ -3858,8 +3969,9 @@ class SettingsDialog:
     - 保存前逐项校验，任何一项不合法就整体不落盘，界面保持打开并给出原因；
     - 目录必须是已存在的目录——写一个不存在的路径，下一轮追更扫目录会静默变成 0 条。
 
-    这里不放"每日定时"：那个值要和 Windows 计划任务同步（`setup_daily` 才做这件事），
-    放两处会出现"界面看着改了、实际任务没改"的状态。
+    「每日定时」在这里只做入口、不另存值：点「更改」直接走 `setup_daily`
+    （注册 Windows 计划任务 + 回读校验），所以不会出现"界面看着改了、任务没改"。
+    主界面上不再显示目录与定时——它们都是设一次就不用再管的东西。
     """
 
     QUALITY_CHOICES = [("最高（不设上限）", ""), ("1080p", "1080"), ("720p", "720")]
@@ -3949,6 +4061,20 @@ class SettingsDialog:
                   style="Hint.TLabel", wraplength=360).grid(row=8, column=0, columnspan=2,
                                                              sticky="w")
 
+        # 每日定时：值必须和 Windows 计划任务一致，所以这里不放输入框，
+        # 只显示"任务实际跑的时间"+ 一个「更改」，点了走 setup_daily
+        # （注册任务 + 回读校验），不会出现"界面看着改了、任务没改"。
+        ttk.Separator(left, orient="horizontal").grid(row=9, column=0, columnspan=2,
+                                                     sticky="we", pady=(12, 8))
+        ttk.Label(left, text="每日检查").grid(row=10, column=0, sticky="w")
+        self.daily_var = tk.StringVar(value=self._daily_text())
+        daily_row = ttk.Frame(left)
+        daily_row.grid(row=10, column=1, sticky="we")
+        ttk.Label(daily_row, textvariable=self.daily_var,
+                  style="Meta.TLabel").pack(side="left")
+        ttk.Button(daily_row, text="更改", width=7,
+                   command=self._change_daily).pack(side="left", padx=(6, 0))
+
         self.num_vars: dict[str, tk.StringVar] = {}
         r = 0
         for key, (label, lo, hi, desc) in self.NUM_SPECS.items():
@@ -3995,6 +4121,28 @@ class SettingsDialog:
         source = self.app.library_var if picker == self.app.pick_library else self.app.material_var
         var.set(source.get())
 
+    def _daily_text(self) -> str:
+        """计划任务实际跑的时间才是真相（设置被旧进程盖回去过，这里以任务为准）。"""
+        real = query_task_time()
+        cfg_time = str((self.app.cfg.get("settings") or {}).get("daily_time") or "09:00")
+        if real and real != cfg_time:
+            return f"每天 {real}（配置写的是 {cfg_time}）"
+        return f"每天 {real or cfg_time}"
+
+    def _change_daily(self) -> None:
+        """改每日定时：交给 `setup_daily`（注册任务 + 回读校验），本窗口不另存一份。"""
+        with contextlib.suppress(tk.TclError):
+            self.win.grab_release()
+        try:
+            self.app.setup_daily()
+        finally:
+            with contextlib.suppress(tk.TclError):
+                self.win.grab_set()
+        # setup_daily 会 repo.load_config() 换掉 app.cfg：
+        # 这里必须跟着换成最新引用，否则本窗口保存时会把旧的 daily_time 写回去。
+        self.cfg = self.app.cfg
+        self.daily_var.set(self._daily_text())
+
     def _collect(self) -> tuple[list[str], dict]:
         errs: list[str] = []
         for label, var in (("成片目录", self.lib_var), ("素材目录", self.mat_var)):
@@ -4021,6 +4169,9 @@ class SettingsDialog:
         return errs, nums
 
     def save(self) -> None:
+        # 期间可能被「每日检查」的 setup_daily 换过 app.cfg，
+        # 整份写回必须基于磁盘上最新那一份，否则会把刚设的定时盖回去。
+        self.cfg = self.app.cfg
         errs, nums = self._collect()
         if errs:
             shown = "；".join(errs[:3]) + ("…" if len(errs) > 3 else "")

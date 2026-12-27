@@ -105,12 +105,16 @@ def empty_state(parent: tk.Misc, title: str, subtitle: str = "",
     return box
 
 
-def brand_label(parent: tk.Misc, size: int = 32) -> tk.Label | None:
-    """标题行左侧的品牌标记；素材缺失时返回 None（调用方跳过即可，不报错）。"""
+def brand_label(parent: tk.Misc, size: int = 32, bg: str | None = None) -> tk.Label | None:
+    """标题行左侧的品牌标记；素材缺失时返回 None（调用方跳过即可，不报错）。
+
+    `bg` 必须跟着所在容器走：品牌条是深蓝的，默认用画布色会在深条上留一块
+    浅灰方板（换深蓝配色时就是这么露出来的）。
+    """
     img = T.brand_mark(parent, size)
     if img is None:
         return None
-    label = tk.Label(parent, image=img, background=T.CANVAS, borderwidth=0,
+    label = tk.Label(parent, image=img, background=bg or T.CANVAS, borderwidth=0,
                      highlightthickness=0)
     label.image = img            # 必须保引用，否则被 GC 成空白
     return label
@@ -120,7 +124,7 @@ def paint_tree_tags(tree: ttk.Treeview) -> None:
     """统一表格的状态着色：浅底 + 深字（不再整行改字色）。"""
     for key, bg in T.STATUS_BG.items():
         tree.tag_configure(f"{key}_row", background=bg, foreground=T.STATUS_FG[key])
-    tree.tag_configure("off", foreground="#9AA09A")
+    tree.tag_configure("off", foreground=T.INK_DIM)
     tree.tag_configure("behind", foreground=T.WARN)
 
 

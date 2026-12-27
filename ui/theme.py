@@ -10,7 +10,7 @@
 - 仍然只用标准库 tkinter；图标用 `tk.PhotoImage`（Tk 8.6 原生支持 PNG）。
   `packaging/build_icon.py` 里的 PIL 是**构建期**依赖，运行时不引入。
 - 为什么从 `vista` 换成 `clam`：vista 是系统原生绘制，`configure(background=…)`
-  对按钮/进度条/表头完全无效——深绿主色根本画不出来；clam 是 ttk 自带的
+  对按钮/进度条/表头完全无效——品牌主色根本画不出来；clam 是 ttk 自带的
   可配置主题，能着色且不依赖任何第三方包。代价是滚动条外观需要手工收敛。
 
 硬约束（踩过的坑，别回退）：
@@ -27,37 +27,42 @@ from pathlib import Path
 from tkinter import ttk
 
 # ---------------------------------------------------------------- 颜色令牌
-# 深绿主色 + 暖米白底。所有前景/背景配对按 WCAG AA（≥4.5:1）选值，
-# 状态色沿用 `04-UX与界面设计规范` §4「只用三档」的原则，不按状态刷七种颜色。
-BRAND = "#1F3A32"          # 主色：主按钮底、选中强调、品牌字
-BRAND_HOVER = "#2A4E42"
-BRAND_PRESS = "#17302A"
-BRAND_SOFT = "#E7EDE8"     # 浅绿底：选中行、徽标
+# 深蓝主色 + 冷灰白底（用户明确否决了深绿）。所有前景/背景配对按 WCAG AA
+# （≥4.5:1）选值，状态色沿用 `04-UX与界面设计规范` §4「只用三档」的原则。
+#
+# 语义约定：**蓝 = 正常**。换色时最容易漏的就是"正常状态还留着绿底"，
+# 整屏看着仍是绿的——所以 OK / STATUS_BG["ok"] 一起改蓝，不是只改品牌色。
+DEEP = "#17233B"           # 品牌条底：整屏唯一的大深色块
+DEEP_2 = "#0C1524"         # 品牌条下沿压深一档（分隔线）
+BRAND = "#2A4C86"          # 强调：主按钮底、选中强调、标签选中字
+BRAND_HOVER = "#33599A"
+BRAND_PRESS = "#1F3A6B"
+BRAND_SOFT = "#E6ECF7"     # 浅蓝底：选中行、徽标
 
-CANVAS = "#F7F6F2"         # 窗口背景（暖米白）
-SURFACE = "#FFFFFF"        # 内容面：表格、日志、输入框
-SURFACE_ALT = "#F4F2EC"    # 表头、次级面
-STATUS_BAR = "#F1EFE9"     # 底部状态栏、标签栏未选中
-LINE = "#E3E1DA"           # 1px 分割线
-LINE_STRONG = "#CFCCC3"    # 滚动条拇指
+CANVAS = "#EEF1F6"         # 窗口背景（冷灰白）
+SURFACE = "#FAFBFD"        # 内容面：表格、日志、输入框
+SURFACE_ALT = "#F3F5F9"    # 表头、次级面
+STATUS_BAR = "#EAEDF3"     # 底部状态栏、标签栏未选中
+LINE = "#E1E5EC"           # 1px 分割线
+LINE_STRONG = "#CBD2DE"    # 滚动条拇指
 
-INK = "#1B1D1B"            # 正文
-INK_MID = "#5A605A"        # 次级文字、表头
-INK_DIM = "#767B74"        # 提示、占位（9pt 下仍达到 4.5:1）
+INK = "#16203A"            # 正文
+INK_MID = "#3A4459"        # 次级文字、表头
+INK_DIM = "#6B7484"        # 提示、占位（9pt 下仍达到 4.5:1）
 
-OK = "#2F6B4F"
-WARN = "#B26B14"
-DANGER = "#A33A32"
+OK = "#3C6188"             # 正常 = 蓝
+WARN = "#B7761C"
+DANGER = "#A63F35"
 
 # 状态 → (行底色, 文字色)。
-# 底色负责表达状态，正常行文字保持 INK —— 整行染成绿/黄会让人读不清剧名；
+# 底色负责表达状态，正常行文字保持 INK —— 整行染成蓝/黄会让人读不清剧名；
 # 只有"失败"才把字也染红（那一行本来就该被一眼抓住）。
-# 另外 `ok`（已最新）不给底色：一趟 134 部里绝大多数都是它，整屏浅绿反而盖住重点。
+# 另外 `ok`（已最新）不给底色：一趟 134 部里绝大多数都是它，整屏浅蓝反而盖住重点。
 STATUS_BG = {
-    "ok": "#F1F6F2",
-    "warn": "#FDF6EC",
-    "bad": "#FBF1F0",
-    "skip": "#FBF8EC",
+    "ok": "#E7EDF5",
+    "warn": "#F7EBD8",
+    "bad": "#F6E3DF",
+    "skip": "#F2F3F7",
 }
 STATUS_FG = {"ok": INK, "warn": INK, "bad": DANGER, "skip": INK_MID}
 
@@ -254,19 +259,19 @@ def apply(root: tk.Misc) -> Metrics:
     style.map("TButton",
               background=[("disabled", CANVAS), ("pressed", BRAND_SOFT), ("active", SURFACE_ALT)],
               foreground=[("disabled", INK_DIM)],
-              bordercolor=[("disabled", LINE), ("active", "#B9C6BE")])
+              bordercolor=[("disabled", LINE), ("active", "#B9C6DE")])
 
     style.configure("Accent.TButton", font=bold, background=BRAND, foreground="#FFFFFF",
                     bordercolor=BRAND, padding=(px(root, 14), px(root, 6)),
                     relief="solid", borderwidth=1, focusthickness=0,
                     lightcolor=BRAND, darkcolor=BRAND)
     style.map("Accent.TButton",
-              background=[("disabled", "#CBD3CB"), ("pressed", BRAND_PRESS), ("active", BRAND_HOVER)],
-              foreground=[("disabled", "#F2F4F2")],
-              bordercolor=[("disabled", "#CBD3CB")])
+              background=[("disabled", "#C9D2E2"), ("pressed", BRAND_PRESS), ("active", BRAND_HOVER)],
+              foreground=[("disabled", "#F1F5FC")],
+              bordercolor=[("disabled", "#C9D2E2")])
 
     style.configure("Stop.TButton", font=body, background=SURFACE, foreground=DANGER,
-                    bordercolor="#DCC3BF", padding=(px(root, 12), px(root, 5)),
+                    bordercolor="#E0C6C2", padding=(px(root, 12), px(root, 5)),
                     relief="solid", borderwidth=1, focusthickness=0,
                     lightcolor=SURFACE, darkcolor=SURFACE)
     style.map("Stop.TButton",
@@ -279,20 +284,27 @@ def apply(root: tk.Misc) -> Metrics:
                     relief="flat", borderwidth=0, focusthickness=0,
                     lightcolor=CANVAS, darkcolor=CANVAS)
     style.map("Ghost.TButton",
-              background=[("active", BRAND_SOFT), ("pressed", "#DCE7DF")],
+              background=[("active", BRAND_SOFT), ("pressed", "#D6E1F2")],
               foreground=[("active", BRAND)],
               bordercolor=[("active", BRAND_SOFT)])
 
-    # 品牌条上的「关于 / 设置」：底色必须是白的（父容器是白条），
-    # 用 Ghost 的暖灰底会露出一块灰斑。
-    style.configure("HeadG.TButton", font=small, background=SURFACE, foreground=INK_MID,
-                    bordercolor=SURFACE, padding=(px(root, 9), px(root, 4)),
+    # 品牌条上的标题与口号：条本身是深蓝，字必须是浅色，且底色要跟着条走
+    # （ttk.Label 的背景来自 style，不传 background 就会在深条上留一块浅灰板）
+    style.configure("HeadTitle.TLabel", font=(FONT_UI, SIZE_H1, "bold"),
+                    background=DEEP, foreground="#F1F5FC")
+    style.configure("HeadSub.TLabel", font=small, background=DEEP, foreground="#A7B7CE")
+    style.configure("HeadBadge.TLabel", font=(FONT_UI, SIZE_SMALL, "bold"),
+                    background=DEEP, foreground="#A7B7CE")
+
+    # 品牌条上的「关于 / 设置」：底色必须与深蓝条同色，用 Ghost 的浅底会露白斑。
+    style.configure("HeadG.TButton", font=small, background=DEEP, foreground="#C6D3E4",
+                    bordercolor=DEEP, padding=(px(root, 9), px(root, 4)),
                     relief="flat", borderwidth=0, focusthickness=0,
-                    lightcolor=SURFACE, darkcolor=SURFACE)
+                    lightcolor=DEEP, darkcolor=DEEP)
     style.map("HeadG.TButton",
-              background=[("active", BRAND_SOFT), ("pressed", "#DCE7DF")],
-              foreground=[("active", BRAND)],
-              bordercolor=[("active", BRAND_SOFT)])
+              background=[("active", "#22304E"), ("pressed", "#101A2C")],
+              foreground=[("active", "#FFFFFF")],
+              bordercolor=[("active", "#22304E")])
 
     # 输入
     style.configure("TEntry", fieldbackground=SURFACE, foreground=INK,
@@ -300,6 +312,15 @@ def apply(root: tk.Misc) -> Metrics:
                     relief="solid", borderwidth=1,
                     lightcolor=SURFACE, darkcolor=SURFACE)
     style.map("TEntry", bordercolor=[("focus", BRAND)])
+
+    # 勾选框：clam 的 indicator 由 `Checkbutton.indicator` 元素自绘，
+    # 实测不认 `indicatorcolor`（设了也不变色），所以这里只调内边距与焦点色，
+    # 不硬造"蓝方块"——做不到的事不写在注释里当已完成。
+    style.configure("TCheckbutton", background=CANVAS, foreground=INK,
+                    focuscolor=CANVAS, padding=(px(root, 2), px(root, 3)))
+    style.map("TCheckbutton",
+              foreground=[("active", INK)],
+              background=[("active", CANVAS)])
     style.configure("TCombobox", fieldbackground=SURFACE, background=SURFACE,
                     foreground=INK, bordercolor=LINE, arrowcolor=INK_MID,
                     padding=(px(root, 6), px(root, 3)), relief="solid", borderwidth=1,
@@ -312,7 +333,10 @@ def apply(root: tk.Misc) -> Metrics:
     root.option_add("*TCombobox*Listbox.foreground", INK)
     root.option_add("*TCombobox*Listbox.selectBackground", BRAND_SOFT)
     root.option_add("*TCombobox*Listbox.selectForeground", INK)
-    root.option_add("*TCombobox*Listbox.font", FONT_UI + " " + str(SIZE_BODY))
+    # 字体名带空格必须用花括号包住，否则 Tcl 会把 "Microsoft" 当字体族、
+    # "YaHei" 当字号，popdown 的 Listbox 一创建就抛
+    # `expected integer but got "YaHei"` —— 表现就是"所有下拉都点不开"。
+    root.option_add("*TCombobox*Listbox.font", "{%s} %d" % (FONT_UI, SIZE_BODY))
 
     # 滚动条：clam 的默认方块太重，收成细杆 + 低对比拇指
     for orient in ("Vertical", "Horizontal"):
@@ -320,7 +344,7 @@ def apply(root: tk.Misc) -> Metrics:
                         bordercolor=CANVAS, arrowcolor=INK_MID, relief="flat",
                         borderwidth=0, arrowsize=px(root, 13), width=px(root, 11))
         style.map(f"{orient}.TScrollbar",
-                  background=[("active", "#B9B6AC"), ("pressed", "#A9A69C")])
+                  background=[("active", "#AFB9CB"), ("pressed", "#9EA9BE")])
 
     # 表格
     style.configure("Treeview", background=SURFACE, fieldbackground=SURFACE,
@@ -332,12 +356,12 @@ def apply(root: tk.Misc) -> Metrics:
     style.configure("Treeview.Heading", background=SURFACE_ALT, foreground=INK_MID,
                     relief="flat", borderwidth=0,
                     padding=(px(root, 8), px(root, 6)), font=(FONT_UI, SIZE_SMALL, "bold"))
-    style.map("Treeview.Heading", background=[("active", "#EDEAE2")], relief=[("active", "flat")])
+    style.map("Treeview.Heading", background=[("active", "#E7EBF2")], relief=[("active", "flat")])
 
     # 标签栏：未选中"沉下去"，选中与内容区同色 → 视觉上与页面连成一片
     style.configure("TNotebook", background=CANVAS, borderwidth=0,
                     tabmargins=(px(root, 2), px(root, 4), px(root, 2), 0))
-    style.configure("TNotebook.Tab", background="#EAE7DE", foreground=INK_MID,
+    style.configure("TNotebook.Tab", background="#E4E9F1", foreground=INK_MID,
                     padding=(px(root, 14), px(root, 6)), borderwidth=0,
                     focusthickness=0, font=body)
     style.map("TNotebook.Tab",
@@ -348,10 +372,10 @@ def apply(root: tk.Misc) -> Metrics:
 
     # 进度条：vista 下没法着色，clam 下可以给品牌色。
     # thickness 必须 ≥8：clam 的 bar 元素在 6 及以下会被压成 0 高，只剩一条灰槽
-    # （T1 实测：Thin 6 在"已完成"状态下完全看不到绿色填充）。
+    # （T1 实测：Thin 6 在"已完成"状态下完全看不到品牌色填充）。
     for name, thick in (("Brand.Horizontal.TProgressbar", 10), ("Thin.Horizontal.TProgressbar", 8)):
-        style.configure(name, background=BRAND, troughcolor="#E7E4DB",
-                        bordercolor="#E7E4DB", lightcolor=BRAND, darkcolor=BRAND,
+        style.configure(name, background=BRAND, troughcolor="#E3E8F1",
+                        bordercolor="#E3E8F1", lightcolor=BRAND, darkcolor=BRAND,
                         relief="flat", borderwidth=0, thickness=px(root, thick))
     return m
 
@@ -379,7 +403,7 @@ def style_dialog(win: tk.Toplevel) -> tk.Toplevel:
     """给 Toplevel 套统一底色。
 
     ttk 控件（Frame/Label/Entry/Button）在 `apply()` 之后已经自动跟随主题，
-    所以这里只需要处理 tk 这一层：默认 Toplevel 是系统灰白，放在米白界面
+    所以这里只需要处理 tk 这一层：默认 Toplevel 是系统灰白，放在冷灰白界面
     旁边会显得像另一个软件。图标交给 `transient()` 继承父窗口，不单独设。
     """
     try:
