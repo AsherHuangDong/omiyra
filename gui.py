@@ -3990,11 +3990,14 @@ class SmartAddDialog:
                 text=f"⚠ 清单里已经有「{dup.get('name')}」（本地第 {have} 集），"
                      f"添加会直接追更这一条，不会重复建")
         else:
-            near, near_score = core.find_similar_item(self.cfg, self.name_var.get().strip())
+            typed = self.name_var.get().strip()
+            near, near_score = core.find_similar_item(self.cfg, typed)
             if near:
+                # 走到这里的只剩「同一季、版本写法不同或一方没写版本」那种（不同版、
+                # 不同季在 find_similar_item 里就已经出局），所以说「相近」而不是「同一部」。
                 self.status.configure(
                     text=f"清单里有相近的「{near.get('name')}」（相似度 {near_score:.2f}）。"
-                         f"是同一部就直接去清单里编辑它，确认是另一部再添加")
+                         f"要接着它追就在清单里编辑那一条；确认是另一部再添加")
 
     # ------------------------------------------------------------------ 添加
     def _add(self) -> None:
@@ -4020,7 +4023,12 @@ class SmartAddDialog:
             item["merged_file"] = self.local["path"]
             item["have_upto"] = int(self.local.get("end") or 0)
             item["output_dir"] = str(Path(self.local["path"]).parent)
-            item["season"] = int(self.local.get("season") or 1)
+            # 名字里写了「第2季」就以名字为准：勾的是「接着往后续集」，续的是那一季，
+            # 不能因为旧成片文件名里没有季号就把整条按第 1 季去追。
+            item["season"] = (core.season_from_name(title)
+                              or int(self.local.get("season") or 1))
+        else:
+            item["season"] = core.season_from_name(title) or 1
         self.result = item
         self._close()
 

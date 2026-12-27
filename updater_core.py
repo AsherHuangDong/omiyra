@@ -1160,27 +1160,57 @@ CARRY_FIELDS = ("url", "source_id", "source_title", "sources", "sources_at", "ma
                 "telegram_chat", "last_message_id", "season", "note", "last_result")
 
 
-def find_same_item(cfg: dict, name: str, season: int = 1,
+def same_edition(a: str, b: str, a_season: int = 0, b_season: int = 0) -> bool:
+    """两条名字说的是不是「同一版」——只看版本标记和季号，不看到底像不像。
+
+    「韵母攻略2018版」和「韵母攻略2048版」字面像 0.89，但基名相同、版本标记不同，
+    是两部片子；「第二季」和没写季的也不是同一季。这类情况相似度再高也不能当成
+    同一部，否则第二季会被当成第一季的重复条目直接拦在门外。
+
+    a_season / b_season 留给调用方：条目的季号存在 season 字段里、名字里可能没写，
+    有权威值时按它算，比从名字里猜更准。
+    """
+    a_base, a_tag = split_title_tag(a or "")
+    b_base, b_tag = split_title_tag(b or "")
+    a_key, b_key = normalize_title(a_base), normalize_title(b_base)
+    a_tag, b_tag = normalize_title(a_tag), normalize_title(b_tag)
+    if a_key and a_key == b_key:
+        if a_tag and b_tag and a_tag != b_tag:
+            return False
+        # 没写季号就是第 1 季：「X第二季」和「X」不是同一季
+        a_sea = int(a_season or 0) or season_from_name(a or "") or 1
+        b_sea = int(b_season or 0) or season_from_name(b or "") or 1
+        if a_sea != b_sea:
+            return False
+    return True
+
+
+def find_same_item(cfg: dict, name: str, season: int = 0,
                    exclude_id: str = "") -> tuple[Optional[dict], float]:
     """清单里是不是已经有同一部剧（写法不同也算）。返回 (条目, 相似度)。
 
     添加条目之前过一道：同一部剧同一季不该重复加，否则会变成两条各追一半。
     归一化后同名直接算 1.0；其余按 name_similarity 判，≥0.92 认为同一部。
-    季号不同视为两部作品，各追各的。
+    季号不同视为两部作品，各追各的。season 传 0 表示调用方不知道季号，
+    这时按名字里的「第2季」算——漏传也不会把第二季认成第一季。
     """
     want = normalize_title(strip_season(name or "")) or normalize_title(name or "")
+    want_season = int(season or 0) or season_from_name(name or "") or 1
     best: Optional[dict] = None
     best_score = 0.0
     for item in cfg.get("items") or []:
         if exclude_id and item.get("id") == exclude_id:
             continue
-        if int(item.get("season") or 1) != int(season or 1):
+        item_season = int(item.get("season") or 1)
+        if item_season != want_season:
             continue
-        other = strip_season(item.get("name") or "")
-        got = normalize_title(other)
-        if want and got and (want == got or want == normalize_title(item.get("name") or "")):
+        other = item.get("name") or ""
+        if not same_edition(name or "", other, want_season, item_season):
+            continue
+        got = normalize_title(strip_season(other))
+        if want and got and (want == got or want == normalize_title(other)):
             return item, 1.0
-        score = name_similarity(name or "", item.get("name") or "")
+        score = name_similarity(name or "", other)
         if score > best_score:
             best, best_score = item, score
     if best is not None and best_score >= 0.92:
@@ -1188,20 +1218,32 @@ def find_same_item(cfg: dict, name: str, season: int = 1,
     return None, 0.0
 
 
-def find_similar_item(cfg: dict, name: str, season: int = 1,
+def find_similar_item(cfg: dict, name: str, season: int = 0,
                       floor: float = 0.5, ceil: float = 0.92) -> tuple[Optional[dict], float]:
     """清单里有没有名字相近、但又不完全同的条目——只用来提示核对，不做拦截。
 
     「黄果版 / 51版」这类版本标记按设计算另一版，不并条目；但用户很可能就是想追同一部，
     所以添加前把相近的那条摆出来，让他自己决定是新建还是去编辑已有的。
+
+    两种名字不算「相近」，直接不提示：季号不同（第二季 vs 第一季）、版本标记不同
+    （2018版 vs 2048版）。它们是两部片子，提示了只会让人以为系统认错。
+    所以这里以 score_title 为准——它认得出版本/分卷差异，返回 0.3 表示另一版；
+    不再拿字面相似度把它抬回 0.76。
     """
+    want_season = int(season or 0) or season_from_name(name or "") or 1
     best: Optional[dict] = None
     best_score = 0.0
     for item in cfg.get("items") or []:
-        if int(item.get("season") or 1) != int(season or 1):
+        item_season = int(item.get("season") or 1)
+        if item_season != want_season:
             continue
         other = item.get("name") or ""
-        score = max(score_title(name or "", other), name_similarity(name or "", other))
+        if not same_edition(name or "", other, want_season, item_season):
+            continue
+        score = score_title(name or "", other)
+        if score <= 0.35:            # 另一版 / 另一季，别当相近提示
+            continue
+        score = max(score, name_similarity(name or "", other))
         if best_score < score < ceil:
             best, best_score = item, score
     if best is not None and best_score >= floor:
@@ -4559,7 +4601,7 @@ def split_title_tag(text: str) -> tuple[str, str]:
         base = text[:m.start()].strip(" -_·：:")
         if base and not re.search(r"上|下|中|番外|特别|特辑|篇|剧场|合集", tag):
             return base, tag
-    m = re.search(r"([0-9一二三四五六七八九十]{1,3}版)\s*$", text)
+    m = re.search(r"([0-9一二三四五六七八九十]{1,4}版)\s*$", text)
     if m:
         base = text[:m.start()].strip(" -_·：:")
         if base:
