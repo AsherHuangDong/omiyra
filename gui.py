@@ -17,6 +17,7 @@ import queue
 import re
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -26,6 +27,9 @@ from tkinter import filedialog, messagebox, ttk
 
 import updater_core as core
 import storage.repository as repo
+import storage.database as db_lib
+import storage.library as lib_media
+import storage.migrate_json as mig_json
 import shared.schema as schema
 
 APP_TITLE = "视频追更管家"
@@ -275,16 +279,21 @@ class App:
         self.tab_list = ttk.Frame(self.nb, padding=(0, 8))
         self.tab_monitor = ttk.Frame(self.nb, padding=(0, 8))
         self.tab_history = ttk.Frame(self.nb, padding=(0, 8))
+        self.tab_library = ttk.Frame(self.nb, padding=(0, 8))
         self.nb.add(self.tab_list, text="追更清单")
         self.nb.add(self.tab_monitor, text="运行监控")
         self.nb.add(self.tab_history, text="运行历史")
+        self.nb.add(self.tab_library, text="媒体库")
 
         self._build_list_tab()
         self._build_monitor_tab()
         self._build_history_tab()
+        self._build_library_tab()
         self._sync_buttons(False)
-        tabs = {"list": self.tab_list, "monitor": self.tab_monitor, "history": self.tab_history}
+        tabs = {"list": self.tab_list, "monitor": self.tab_monitor,
+                "history": self.tab_history, "library": self.tab_library}
         self.nb.select(tabs.get(self.initial_tab, self.tab_monitor))
+        self.nb.bind("<<NotebookTabChanged>>", self._on_tab_changed)
         self.root.after(1200, self._startup_reconcile)
         self.root.after(2600, self._silent_gc)
 
@@ -437,6 +446,235 @@ class App:
         paned.add(left, weight=2)
         paned.add(right, weight=3)
         self.runs_cache: list[dict] = []
+
+    # ---------------------------------------------------------------- 媒体库
+    def _build_library_tab(self) -> None:
+        """媒体库页：只读索引 + 手动扫描。任何操作都不改磁盘上的文件。"""
+        page = self.tab_library
+        self._lib_conn_obj = None
+        self._lib_scanning = False
+        self._lib_refresh_job = None
+        self._lib_loaded_once = False
+
+        bar = ttk.Frame(page)
+        bar.pack(fill="x")
+        self.btn_lib_scan = ttk.Button(bar, text="扫描成片库", style="Accent.TButton",
+                                       command=self.scan_library_async)
+        self.btn_lib_scan.pack(side="left")
+        self.btn_lib_probe = ttk.Button(bar, text="补齐时长", command=self.probe_library_async)
+        self.btn_lib_probe.pack(side="left", padx=(6, 0))
+
+        ttk.Label(bar, text="搜索", style="Hint.TLabel").pack(side="left", padx=(14, 4))
+        self.lib_search = tk.StringVar()
+        ttk.Entry(bar, textvariable=self.lib_search, width=22).pack(side="left")
+        self.lib_search.trace_add("write", lambda *_: self._schedule_lib_refresh())
+
+        ttk.Label(bar, text="视图", style="Hint.TLabel").pack(side="left", padx=(12, 4))
+        self.lib_view = tk.StringVar(value="全部资产")
+        view = ttk.Combobox(bar, textvariable=self.lib_view, width=10, state="readonly",
+                            values=("全部资产", "缺失文件", "疑似重复"))
+        view.pack(side="left")
+        view.bind("<<ComboboxSelected>>", lambda e: self.refresh_library())
+
+        self.btn_lib_open = ttk.Button(bar, text="打开文件", command=self.open_lib_file)
+        self.btn_lib_open.pack(side="right")
+        self.btn_lib_dir = ttk.Button(bar, text="打开所在目录", command=self.open_lib_dir)
+        self.btn_lib_dir.pack(side="right", padx=(0, 6))
+
+        frame = ttk.Frame(page)
+        frame.pack(fill="both", expand=True, pady=(8, 0))
+        columns = ("title", "season", "files", "have", "duration", "res", "state", "path")
+        self.lib_tree = ttk.Treeview(frame, columns=columns, show="headings", selectmode="browse")
+        for key, (text, width, anchor) in {
+            "title": ("标题", 260, "w"),
+            "season": ("季", 40, "center"),
+            "files": ("文件", 50, "center"),
+            "have": ("已收录", 60, "center"),
+            "duration": ("时长", 80, "center"),
+            "res": ("分辨率", 90, "center"),
+            "state": ("状态", 80, "center"),
+            "path": ("路径", 380, "w"),
+        }.items():
+            self.lib_tree.heading(key, text=text)
+            self.lib_tree.column(key, width=width, anchor=anchor,
+                                 stretch=(key in ("title", "path")))
+        lib_scroll = ttk.Scrollbar(frame, orient="vertical", command=self.lib_tree.yview)
+        self.lib_tree.configure(yscrollcommand=lib_scroll.set)
+        self.lib_tree.pack(side="left", fill="both", expand=True)
+        lib_scroll.pack(side="right", fill="y")
+        self.lib_tree.tag_configure("missing", foreground="#b91c1c")
+        self.lib_tree.tag_configure("dup", foreground="#b45309")
+        self.lib_tree.bind("<Double-1>", lambda e: self.open_lib_file())
+
+        self.lib_hint_var = tk.StringVar(
+            value="还没扫描过：点「扫描成片库」建立索引（只读磁盘，不改动任何文件）")
+        ttk.Label(page, textvariable=self.lib_hint_var, style="Hint.TLabel").pack(
+            anchor="w", pady=(6, 0))
+
+    def _lib_conn(self):
+        if self._lib_conn_obj is None:
+            self._lib_conn_obj = db_lib.open_db()
+        return self._lib_conn_obj
+
+    def _on_tab_changed(self, _event=None) -> None:
+        with contextlib.suppress(Exception):
+            if self.nb.select() == str(self.tab_library) and not self._lib_loaded_once:
+                self._lib_loaded_once = True
+                self.refresh_library()
+
+    def _schedule_lib_refresh(self) -> None:
+        """搜索框每敲一个字都重排列表太浪费，等 250ms 再刷。"""
+        if self._lib_refresh_job:
+            with contextlib.suppress(Exception):
+                self.root.after_cancel(self._lib_refresh_job)
+        self._lib_refresh_job = self.root.after(250, self.refresh_library)
+
+    def refresh_library(self) -> None:
+        self._lib_refresh_job = None
+        tree = self.lib_tree
+        if not tree.winfo_exists():
+            return
+        tree.delete(*tree.get_children())
+        try:
+            conn = self._lib_conn()
+        except Exception as exc:  # noqa: BLE001
+            self.lib_hint_var.set(f"索引库打不开：{exc}")
+            return
+
+        view = self.lib_view.get()
+        if view == "疑似重复":
+            groups = lib_media.duplicate_groups(conn)
+            for g in groups:
+                paths = str(g.get("paths") or "").split("|")
+                tree.insert("", "end", values=(
+                    g.get("filename") or "", "", g.get("n") or 0, "", "", "",
+                    "疑似重复", paths[0] if paths else ""), tags=("dup",))
+            self.lib_hint_var.set(
+                f"疑似重复 {len(groups)} 组（同名同大小，仅供核对，不会自动删任何文件）")
+            return
+
+        query = self.lib_search.get().strip()
+        rows = lib_media.list_assets(conn, query=query,
+                                     status="missing" if view == "缺失文件" else "")
+        for r in rows:
+            duration = r.get("duration")
+            res = f'{r.get("width")}×{r.get("height")}' if r.get("width") and r.get("height") else ""
+            state = "缺失" if (r.get("missing") or 0) > 0 else "正常"
+            tree.insert("", "end", values=(
+                r.get("title") or "", r.get("season") or 1, r.get("files") or 0,
+                r.get("have_upto") or 0,
+                f"{float(duration) / 60:.1f} 分" if duration else "",
+                res, state, r.get("sample_path") or ""),
+                tags=("missing",) if state == "缺失" else ())
+        counts = db_lib.table_counts(conn)
+        missing = len(lib_media.missing_files(conn))
+        self.lib_hint_var.set(
+            f"资产 {counts.get('asset', 0)} · 文件 {counts.get('file_record', 0)} · 缺失 {missing}"
+            f" · 当前列出 {len(rows)} 条")
+
+    def scan_library_async(self) -> None:
+        """扫描放后台线程：界面照常能切页、能操作，完成后回到主线程刷新。"""
+        if self._lib_scanning:
+            return
+        self._lib_scanning = True
+        self.btn_lib_scan.configure(state="disabled")
+        self.lib_hint_var.set("正在扫描成片库…（不影响其它操作）")
+        root_dir = Path(str((self.cfg.get("settings") or {}).get("library_dir") or ""))
+        items = list(self.cfg.get("items") or [])
+        settings = dict(self.cfg.get("settings") or {})
+
+        def work() -> None:
+            rep = None
+            err = ""
+            try:
+                conn = db_lib.open_db()
+                try:
+                    if db_lib.table_counts(conn).get("asset", 0) == 0 and items:
+                        # 第一次扫描顺手把清单迁进索引库，省得再单独跑迁移
+                        mig_json.migrate({"items": items, "settings": settings}, conn)
+                    rep = lib_media.scan_and_ingest(conn, root_dir)
+                finally:
+                    conn.close()
+            except Exception as exc:  # noqa: BLE001
+                err = f"{type(exc).__name__}: {exc}"
+            self.root.after(0, lambda: self._on_scan_done(rep, err))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_scan_done(self, rep, err: str) -> None:
+        self._lib_scanning = False
+        self.btn_lib_scan.configure(state="normal")
+        if err:
+            self.lib_hint_var.set(f"扫描失败：{err}")
+            return
+        self.refresh_library()
+        self.lib_hint_var.set(
+            f"扫描完成：磁盘 {rep['files_on_disk']} 个文件，新增 {rep['files_new']}，"
+            f"标缺失 {rep['marked_missing']}，用时 {rep['seconds']}s")
+
+    def probe_library_async(self) -> None:
+        if self._lib_scanning:
+            return
+        self._lib_scanning = True
+        self.btn_lib_probe.configure(state="disabled")
+        self.lib_hint_var.set("正在补齐时长与分辨率…")
+
+        def work() -> None:
+            res = None
+            err = ""
+            try:
+                conn = db_lib.open_db()
+                try:
+                    res = lib_media.probe_metadata(conn, limit=200)
+                finally:
+                    conn.close()
+            except Exception as exc:  # noqa: BLE001
+                err = f"{type(exc).__name__}: {exc}"
+            self.root.after(0, lambda: self._on_probe_done(res, err))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_probe_done(self, res, err: str) -> None:
+        self._lib_scanning = False
+        self.btn_lib_probe.configure(state="normal")
+        if err:
+            self.lib_hint_var.set(f"补齐失败：{err}")
+            return
+        self.refresh_library()
+        if res.get("skipped_reason"):
+            self.lib_hint_var.set(f"没补齐：{res['skipped_reason']}")
+        else:
+            self.lib_hint_var.set(
+                f"补齐完成：成功 {res['probed']} 条，失败 {res['failed']} 条（失败不影响索引）")
+
+    def _lib_selected_path(self) -> str:
+        sel = self.lib_tree.selection()
+        if not sel:
+            self.lib_hint_var.set("先在列表里选一条")
+            return ""
+        values = self.lib_tree.item(sel[0], "values")
+        return str(values[-1]) if values else ""
+
+    def open_lib_file(self) -> None:
+        path = self._lib_selected_path()
+        if not path:
+            return
+        target = Path(path)
+        if not target.exists():
+            self.lib_hint_var.set(f"文件已经不在了：{path}（重新扫描会标成缺失）")
+            return
+        with contextlib.suppress(OSError):
+            os.startfile(str(target))
+
+    def open_lib_dir(self) -> None:
+        path = self._lib_selected_path()
+        if not path:
+            return
+        if not Path(path).parent.exists():
+            self.lib_hint_var.set(f"目录已经不在了：{Path(path).parent}")
+            return
+        with contextlib.suppress(OSError):
+            subprocess.Popen(["explorer", "/select,", path])
 
     # ------------------------------------------------------------------ 清单
     @staticmethod
@@ -1798,7 +2036,7 @@ def main() -> None:
     import argparse
 
     parser = argparse.ArgumentParser(description="视频追更管家 · 客户端")
-    parser.add_argument("--tab", default="monitor", choices=("list", "monitor", "history"),
+    parser.add_argument("--tab", default="monitor", choices=("list", "monitor", "history", "library"),
                         help="打开时显示哪个标签页，默认运行监控")
     parser.add_argument("--diag", action="store_true",
                         help="只打印任务栏身份和路径就退出，用于排查图标/分组问题")

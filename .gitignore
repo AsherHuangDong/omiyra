@@ -24,3 +24,6 @@ venv/
 watchlist*.bak
 *.backup
 dist/*.exe
+library.db
+library.db-wal
+library.db-shm

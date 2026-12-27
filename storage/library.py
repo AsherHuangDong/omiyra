@@ -1,0 +1,321 @@
+# -*- coding: utf-8 -*-
+"""媒体库索引：扫磁盘 → 写 asset / file_record（P2.3 ~ P2.6）。
+
+三条硬规则：
+1. **磁盘是唯一真相**：扫描结果覆盖库里的状态，库不反过来改磁盘；
+2. **只标状态不删记录**：文件不见了就标 `MISSING`，asset 与 file_record 都保留；
+3. **扫描幂等**：同一批文件扫两次，第二次新增必须是 0。
+
+复用而不是重写：视频扩展名用 `updater_core.VIDEO_EXTS`，剧名/集数解析用
+`updater_core.parse_merged_file`（它背后是 VideoMerger 的 `parse_episode_number`）。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+import time
+from pathlib import Path
+from typing import Callable, Iterable, Optional
+
+from storage import database as db
+
+DEFAULT_MAX_DEPTH = 2
+PROBE_TIMEOUT = 15.0
+
+
+def _core():
+    """延迟导入，避免 storage 与引擎在导入期互相牵扯。"""
+    import updater_core as core
+    return core
+
+
+def asset_id_for(title: str, season: int) -> str:
+    raw = f"{title}|{int(season)}".encode("utf-8")
+    return "lib-" + hashlib.sha1(raw).hexdigest()[:12]
+
+
+def loose_asset_id(path_key: str) -> str:
+    return "file-" + hashlib.sha1(path_key.encode("utf-8")).hexdigest()[:12]
+
+
+def iter_video_files(root: Path, max_depth: int = DEFAULT_MAX_DEPTH) -> list[Path]:
+    """按深度遍历视频文件。深度语义与 updater_core.scan_library 一致（0 = 只看本层）。"""
+    core = _core()
+    exts = set(getattr(core, "VIDEO_EXTS", {".mp4", ".mkv", ".mov", ".m4v", ".ts", ".webm", ".avi"}))
+    out: list[Path] = []
+    root = Path(root)
+    if not root.exists():
+        return out
+    stack: list[tuple[Path, int]] = [(root, 0)]
+    while stack:
+        folder, depth = stack.pop()
+        try:
+            entries = list(folder.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                if entry.is_dir():
+                    if depth < max_depth:
+                        stack.append((entry, depth + 1))
+                elif entry.is_file() and entry.suffix.lower() in exts:
+                    out.append(entry)
+            except OSError:
+                continue
+    out.sort(key=lambda p: str(p).lower())
+    return out
+
+
+def _parse(path: Path) -> Optional[dict]:
+    try:
+        return _core().parse_merged_file(path)
+    except Exception:            # 解析失败不影响入库，只是归到"散文件"
+        return None
+
+
+def existing_asset_ids(conn) -> dict[tuple[str, int], str]:
+    return {(r["title"], int(r["season"])): r["id"] for r in conn.execute("SELECT id, title, season FROM asset")}
+
+
+def scan_and_ingest(conn, root: Optional[Path] = None, log: Optional[Callable] = None,
+                    max_depth: int = DEFAULT_MAX_DEPTH) -> dict:
+    """扫描 root 并把结果写进库。返回统计报告。"""
+    log = log or (lambda *a, **k: None)
+    core = _core()
+    if root is None:
+        root = Path(core.load_config()["settings"].get("library_dir") or "")
+    root = Path(root)
+    started = time.time()
+    files = iter_video_files(root, max_depth=max_depth)
+    log(f"[媒体库] 目录 {root} 扫到 {len(files)} 个视频文件")
+
+    known = existing_asset_ids(conn)
+    asset_rows: dict[str, dict] = {}
+    file_rows: list[dict] = []
+    on_disk: set[str] = set()
+    # 命中已有业务条目（迁移来的追更清单）时只提集数，绝不改写它的 kind / meta / 启停状态
+    bump: dict[str, int] = {}
+
+    for path in files:
+        key = db.norm_key(path)
+        on_disk.add(key)
+        try:
+            size = path.stat().st_size
+        except OSError:
+            size = 0
+        parsed = _parse(path)
+        if parsed:
+            title = str(parsed["name"])
+            season = int(parsed["season"] or 1)
+            known_aid = known.get((title, season))
+            if known_aid:
+                aid = known_aid
+                bump[aid] = max(bump.get(aid, 0), int(parsed["end"]))
+            else:
+                aid = asset_id_for(title, season)
+                row = asset_rows.get(aid)
+                if row is None:
+                    asset_rows[aid] = {
+                        "id": aid, "title": title, "season": season, "media_type": "video",
+                        "kind": "local", "have_upto": int(parsed["end"]),
+                        "enabled": True, "status": "active",
+                        "meta_json": json.dumps({"from": "library-scan",
+                                                 "episodes": [parsed["start"], parsed["end"]]},
+                                                ensure_ascii=False),
+                    }
+                else:
+                    row["have_upto"] = max(row["have_upto"], int(parsed["end"]))
+        else:
+            title = path.stem
+            # 文件名里没有集数区间：先看有没有同名同季的资产（同一部剧的"精华/合集"之类），
+            # 有就挂上去；确实没有才单独建一条，标题取文件名。
+            aid = known.get((title, 1))
+            if not aid:
+                for k, v in asset_rows.items():
+                    if v["title"] == title and int(v["season"]) == 1:
+                        aid = k
+                        break
+            if not aid:
+                aid = loose_asset_id(key)
+            if aid not in asset_rows and aid not in known.values():
+                asset_rows[aid] = {
+                    "id": aid, "title": title, "season": 1, "media_type": "video",
+                    "kind": "local", "have_upto": 0, "enabled": True, "status": "active",
+                    "meta_json": json.dumps({"from": "library-scan", "unparsed": True}, ensure_ascii=False),
+                }
+        file_rows.append({
+            "id": "f-" + hashlib.sha1(key.encode("utf-8")).hexdigest()[:16],
+            "asset_id": aid,
+            "file_path": str(path),
+            "path_key": key,
+            "filename": path.name,
+            "extension": path.suffix.lower(),
+            "size_bytes": size,
+            "file_status": "OK",
+        })
+
+    before = {r["path_key"]: r["file_status"] for r in conn.execute("SELECT path_key, file_status FROM file_record")}
+
+    db.upsert_assets_many(conn, asset_rows.values())
+    if bump:
+        ts = db.now_text()
+        with conn:
+            for aid, end in bump.items():
+                conn.execute(
+                    "UPDATE asset SET have_upto=MAX(have_upto, ?), updated_at=? WHERE id=?",
+                    (int(end), ts, aid))
+    # 写文件记录时已把磁盘上存在的文件状态复位成 OK（ON CONFLICT 分支），所以"复活"按快照统计
+    db.upsert_files_many(conn, file_rows)
+    revived = sum(1 for k in before if k in on_disk and before[k] == "MISSING")
+    gone = [k for k in before if k not in on_disk]
+    marked = db.mark_missing(conn, gone)
+    pruned = prune_orphan_assets(conn)
+
+    new_files = sum(1 for row in file_rows if row["path_key"] not in before)
+    report = {
+        "root": str(root),
+        "files_on_disk": len(files),
+        "files_new": new_files,
+        "assets_written": len(asset_rows),
+        "revived": revived,
+        "marked_missing": marked,
+        "pruned": pruned,
+        "seconds": round(time.time() - started, 2),
+    }
+    log(f"[媒体库] 新增文件 {report['files_new']}，资产 {report['assets_written']}，"
+        f"复活 {revived}，标缺失 {marked}，清理空壳 {pruned}，用时 {report['seconds']}s")
+    return report
+
+
+def prune_orphan_assets(conn) -> int:
+    """清掉扫描产生、但已经没有任何文件挂着的空壳资产（只动索引，不碰磁盘）。
+
+    只删 `kind='local'` 且 id 以 `file-`/`lib-` 开头的空壳；迁移来的业务条目
+    （youzi / telegram）即使没文件也不动——那是用户的追更清单。
+    """
+    with conn:
+        cur = conn.execute(
+            "DELETE FROM asset WHERE kind='local' AND (id LIKE 'file-%' OR id LIKE 'lib-%') "
+            "AND NOT EXISTS (SELECT 1 FROM file_record f WHERE f.asset_id = asset.id)")
+    return cur.rowcount
+
+
+def probe_metadata(conn, ffprobe: str = "", limit: int = 200, log: Optional[Callable] = None) -> dict:
+    """给还没元数据的文件补时长/分辨率（P2.6）。失败留空，绝不阻断入库。"""
+    log = log or (lambda *a, **k: None)
+    if not ffprobe:
+        ffs = _core().ffmpeg_paths(_core().load_config())
+        ffprobe = ffs[1] or ""
+    if not ffprobe or not Path(ffprobe).exists():
+        return {"probed": 0, "failed": 0, "skipped_reason": "ffprobe 不可用"}
+
+    rows = list(conn.execute(
+        "SELECT id, file_path FROM file_record WHERE file_status='OK' AND duration IS NULL "
+        "ORDER BY updated_at ASC LIMIT ?", (int(limit),)))
+    ok = fail = 0
+    for row in rows:
+        try:
+            out = subprocess.run(
+                [ffprobe, "-v", "error", "-print_format", "json",
+                 "-show_entries", "format=duration:stream=width,height", str(row["file_path"])],
+                capture_output=True, timeout=PROBE_TIMEOUT,
+            )
+            if out.returncode != 0:
+                fail += 1
+                continue
+            data = json.loads(out.stdout.decode("utf-8", "replace") or "{}")
+            duration = float((data.get("format") or {}).get("duration") or 0) or None
+            width = height = None
+            for st in data.get("streams") or []:
+                if st.get("width") and st.get("height"):
+                    width, height = int(st["width"]), int(st["height"])
+                    break
+            with conn:
+                conn.execute(
+                    "UPDATE file_record SET duration=?, width=?, height=?, updated_at=? WHERE id=?",
+                    (duration, width, height, db.now_text(), row["id"]),
+                )
+            ok += 1
+        except (OSError, subprocess.SubprocessError, ValueError, json.JSONDecodeError):
+            fail += 1
+    log(f"[媒体库] 元数据 {ok} 条成功，{fail} 条失败（失败不影响索引）")
+    return {"probed": ok, "failed": fail}
+
+
+# ---------------------------------------------------------------- 查询（界面用）
+
+def list_assets(conn, query: str = "", ext: str = "", status: str = "", limit: int = 0) -> list[dict]:
+    """资产列表 + 关联文件数量。query 匹配标题，ext 过滤扩展名，status 过滤 file_status。"""
+    sql = """
+        SELECT a.id, a.title, a.season, a.kind, a.have_upto, a.enabled, a.status,
+               COUNT(f.id) AS files,
+               GROUP_CONCAT(f.file_path, '|') AS all_paths,
+               SUM(CASE WHEN f.file_status='MISSING' THEN 1 ELSE 0 END) AS missing,
+               MAX(f.duration) AS duration,
+               MAX(f.width) AS width, MAX(f.height) AS height
+        FROM asset a LEFT JOIN file_record f ON f.asset_id = a.id
+        GROUP BY a.id
+    """
+    rows = [dict(r) for r in conn.execute(sql)]
+    for r in rows:
+        r["sample_path"] = _display_path(r.pop("all_paths") or "")
+    q = query.strip().lower()
+    if q:
+        rows = [r for r in rows if q in (r["title"] or "").lower()]
+    if ext:
+        want = ext.lower().lstrip(".")
+        keep = {r["id"] for r in conn.execute(
+            "SELECT DISTINCT asset_id FROM file_record WHERE extension=?", (want,))}
+        rows = [r for r in rows if r["id"] in keep or (r["files"] == 0)]
+    if status == "missing":
+        rows = [r for r in rows if (r["missing"] or 0) > 0]
+    rows.sort(key=lambda r: ((r["title"] or "").lower(), r["season"] or 1))
+    return rows[:limit] if limit else rows
+
+
+def _display_path(paths: str) -> str:
+    """同一条资产挂了多个文件时，列表里优先展示"带集数、集数最大"的那一个。
+
+    否则像 `精华/<剧名>.mp4` 这种散片会因为排序靠前，把真正的 1-N 成片顶掉。
+    """
+    items = [p for p in paths.split("|") if p]
+    if not items:
+        return ""
+    best, best_end = "", -1
+    for p in items:
+        try:
+            parsed = _parse(Path(p))
+        except Exception:
+            parsed = None
+        if parsed and int(parsed["end"]) > best_end:
+            best, best_end = p, int(parsed["end"])
+    return best or items[0]
+
+
+def files_of(conn, asset_id: str) -> list[dict]:
+    return [dict(r) for r in conn.execute(
+        "SELECT * FROM file_record WHERE asset_id=? ORDER BY file_path", (asset_id,))]
+
+
+def missing_files(conn) -> list[dict]:
+    return [dict(r) for r in conn.execute(
+        "SELECT * FROM file_record WHERE file_status='MISSING' ORDER BY file_path")]
+
+
+def duplicate_groups(conn, min_count: int = 2) -> list[dict]:
+    """疑似重复：同名文件出现在多处（只用文件名+大小判定，不当成结论）。"""
+    rows = [dict(r) for r in conn.execute(
+        "SELECT filename, size_bytes, COUNT(*) AS n, GROUP_CONCAT(file_path, '|') AS paths "
+        "FROM file_record GROUP BY filename, size_bytes HAVING n >= ? ORDER BY n DESC",
+        (int(min_count),))]
+    return rows
+
+
+def link_file_to_asset(conn, path_key: str, asset_id: Optional[str]) -> int:
+    ts = db.now_text()
+    with conn:
+        cur = conn.execute(
+            "UPDATE file_record SET asset_id=?, updated_at=? WHERE path_key=?",
+            (asset_id, ts, path_key))
+    return cur.rowcount
