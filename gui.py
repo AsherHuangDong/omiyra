@@ -249,8 +249,13 @@ class App:
         self.cfg = repo.load_config()
         # 历史脏数据：早期「接着往后续集」不校验季号，第 2 季条目被绑到第 1 季的成片，
         # 集数虚高后永远「已最新」。启动时断开这种错绑（只改这一项，别的不动）。
-        if core.detach_wrong_season_items(self.cfg):
-            repo.save_config(self.cfg, keep_disk_settings=True)
+        fixed_items = core.detach_wrong_season_items(self.cfg)
+        # 每日时间以计划任务为准：设置里那个值曾被安装器/后台写回冲回 09:00，
+        # 任务还是 18:00，顶栏于是长期挂着两个时间。
+        synced_time = sync_daily_time_from_task(self.cfg)
+        if fixed_items or synced_time:
+            # 对齐过时间就必须让内存 settings 生效；只改了条目则仍以磁盘 settings 为准
+            repo.save_config(self.cfg, keep_disk_settings=not synced_time)
         self.state = repo.load_state()
         self.log_path: Path | None = None
         self.log_offset = 0
@@ -2841,7 +2846,7 @@ class App:
 
     def setup_daily(self) -> None:
         # 计划任务实际在跑的时间才是真相：设置被旧进程盖回去过，这里也自愈回真实时间
-        current = query_task_time() or self.cfg["settings"].get("daily_time") or "09:00"
+        current = query_task_time(force=True) or self.cfg["settings"].get("daily_time") or "09:00"
         # `SimpleAsk` 的构造返回的是对话框对象本身（值在 `.value` 上），
         # 原来这里直接拿对象去 `.strip()`，抛 AttributeError 被 Tk 吞掉 —— 点「更改」等于没反应
         value = SimpleAsk(self.root, "每日定时",
@@ -2860,7 +2865,7 @@ class App:
         self.cfg["settings"]["daily_time"] = value
         repo.save_config(self.cfg)
         self.cfg = repo.load_config()
-        real = query_task_time()
+        real = query_task_time(force=True)
         if real and real != value:
             messagebox.showwarning(
                 APP_TITLE,
@@ -4765,24 +4770,59 @@ def re_time(text: str) -> bool:
 
 
 # ---------------------------------------------------------------------- 计划任务
-def query_task_time() -> str:
-    """计划任务「OMIYRA」实际每天几点跑（读不到返回空串）。"""
+_TASK_TIME_CACHE: dict = {"at": 0.0, "value": ""}
+
+
+def query_task_time(force: bool = False, ttl: float = 60.0) -> str:
+    """计划任务「OMIYRA」实际每天几点跑（读不到返回空串）。
+
+    状态栏每次刷新都会问一次，而刷新是 800ms 一轮——每次都起一个 schtasks 进程
+    太浪费，所以缓存 60 秒；`force=True` 用于刚注册/改完任务之后立刻回读。
+    查不到（没建任务）也缓存，免得没装任务的人每 800ms 都去起进程。
+    """
     if os.name != "nt":
         return ""
+    now = time.monotonic()
+    if not force and _TASK_TIME_CACHE["at"] and now - _TASK_TIME_CACHE["at"] < ttl:
+        return _TASK_TIME_CACHE["value"]
     try:
         proc = subprocess.run(["schtasks", "/Query", "/TN", TASK_NAME, "/FO", "LIST", "/V"],
                               capture_output=True, text=True, encoding="mbcs",
                               errors="replace",
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except Exception:      # noqa: BLE001
-        return ""
-    text = proc.stdout or ""
+        text = ""
+    else:
+        text = proc.stdout or ""
+    value = ""
     for pat in (r"开始时间:\s*(\d{1,2}:\d{2})", r"Start Time:\s*(\d{1,2}:\d{2})"):
         found = re.search(pat, text)
         if found:
             hh, mm = found.group(1).split(":")
-            return f"{int(hh):02d}:{mm}"
-    return ""
+            value = f"{int(hh):02d}:{mm}"
+            break
+    _TASK_TIME_CACHE["at"] = now
+    _TASK_TIME_CACHE["value"] = value
+    return value
+
+
+def sync_daily_time_from_task(cfg: dict, getter=None) -> bool:
+    """把设置里的每日时间对齐到计划任务实际跑的时间。
+
+    计划任务的时间是用户真设的那个（可能在外部改过）；设置里那个值是历史遗留，
+    老版本安装器/后台写回曾把它冲回 09:00，顶栏就长期挂着「每日 09:00 · 实际 18:00」。
+    以任务为准对齐，顶栏只显示一个时间。返回是否真的改了。
+    """
+    if getter is None:
+        def getter() -> str:              # noqa: F811 - 默认读任务，绕过缓存
+            return query_task_time(force=True)
+    real = str(getter() or "")
+    settings = cfg.setdefault("settings", {})
+    daily = str(settings.get("daily_time") or "")
+    if not real or real == daily:
+        return False
+    settings["daily_time"] = real
+    return True
 
 
 def _register_task_elevated(daily_time: str) -> tuple[bool, str]:
