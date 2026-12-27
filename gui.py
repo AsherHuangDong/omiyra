@@ -510,7 +510,7 @@ class App:
             return
         if not changes and not merged:
             return
-        repo.save_config(self.cfg)
+        repo.save_config(self.cfg, keep_disk_settings=True)
         self.refresh_table()
         bits = []
         if changes:
@@ -2551,7 +2551,7 @@ class App:
             self.start_task(check_only=False, only_id=dup["id"])
             return
         self.cfg["items"].append(new)
-        repo.save_config(self.cfg)
+        repo.save_config(self.cfg, keep_disk_settings=True)
         self.refresh_table()
         self._focus_item(new["id"])
         self.status_var.set(f"已添加「{name}」，正在检查并追更…")
@@ -2566,7 +2566,7 @@ class App:
             return
         dlg = ItemDialog(self.root, item, self.cfg)
         if dlg.result:
-            repo.save_config(self.cfg)
+            repo.save_config(self.cfg, keep_disk_settings=True)
             self.refresh_table()
 
     def delete_item(self) -> None:
@@ -2718,7 +2718,7 @@ class App:
                              output_dir=str(Path(path).parent) if path else "",
                              season=season, note="从媒体库添加到追更清单")
         self.cfg["items"].append(item)
-        repo.save_config(self.cfg)
+        repo.save_config(self.cfg, keep_disk_settings=True)
         self.refresh_table()
         self.status_var.set(f"已把「{title}」加入追更清单")
 
@@ -2742,7 +2742,7 @@ class App:
             merged = core.dedupe_items(self.cfg)
             changed = core.reconcile_items(self.cfg)
             if merged or changed:
-                repo.save_config(self.cfg)
+                repo.save_config(self.cfg, keep_disk_settings=True)
                 self.refresh_table()
         except Exception:  # noqa: BLE001
             pass
@@ -2987,7 +2987,7 @@ class App:
         changes = core.reconcile_items(self.cfg)
         if not changes and not merged:
             return
-        repo.save_config(self.cfg)
+        repo.save_config(self.cfg, keep_disk_settings=True)
         self.refresh_table()
         bits = []
         if changes:
