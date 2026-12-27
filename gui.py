@@ -3162,7 +3162,19 @@ class App:
             self.stats_var.set("")
             self._paint_stats([])
 
+        self._set_results_empty(running)
         self._refresh_results(items)
+
+    def _set_results_empty(self, running: bool) -> None:
+        """空态文案随状态换：正在跑时不该叫用户去点「开始追更」。"""
+        box = getattr(self, "res_empty", None)
+        if box is None or not hasattr(box, "set_text"):
+            return
+        if running:
+            box.set_text("正在逐个检查", "每查完一部，结果就会出现在这里")
+        else:
+            box.set_text("这一轮还没有结果",
+                         "点「开始追更」或「只检查」，这里会逐部列出结果")
 
     def _paint_stats(self, items: list[tuple[str, str]]) -> None:
         """把这一趟的计数按"数字着色"排开：改了几部是暖色，新增几集是品牌蓝，其余退灰。"""
@@ -3232,13 +3244,28 @@ class App:
         except tk.TclError:
             return
         if show and not shown:
-            widget.place(relx=0.5, rely=0.42, anchor="center")
+            # 铺满内容区，而不是在中间叠一小块：只盖住表体、把表头晾在外面，
+            # 会读成"半张坏掉的表"。空态整块盖住，才像"这里暂时没有内容"。
+            widget.place(x=0, y=0, relwidth=1, relheight=1)
         elif not show and shown:
             widget.place_forget()
 
     def _refresh_results(self, items: list[dict]) -> None:
         # 空态显隐放在去重判断之前：它跟数据签名无关，只看"有没有行"
-        self._toggle_overlay(getattr(self, "res_empty", None), not items)
+        has_rows = bool(items)
+        self._toggle_overlay(getattr(self, "res_empty", None), not has_rows)
+        # 没有行时连表头一起收起来：留着表头、底下再盖一块空态，像界面坏了一半
+        tree = getattr(self, "res_tree", None)
+        if tree is not None:
+            try:
+                # ttk 的 cget("show") 回的是 tuple（(<index object: 'headings'>,)），
+                # 直接比字符串永远不等；也正因为不等，"是否显表头"要按布尔比
+                wants_head = bool(has_rows)
+                has_head = "headings" in str(tree.cget("show"))
+                if has_head != wants_head:
+                    tree.configure(show="headings" if wants_head else "")
+            except tk.TclError:
+                pass
         sig = f"{len(items)}|" + "|".join(
             f"{i.get('status')}{i.get('new')}{i.get('have')}{i.get('latest')}" for i in items)
         if sig == self.last_items_sig:

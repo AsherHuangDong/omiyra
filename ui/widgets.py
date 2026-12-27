@@ -68,37 +68,62 @@ def group_sep(parent: tk.Misc, padx: int = 12) -> ttk.Separator:
     return sep
 
 
+def _empty_rule(parent: tk.Misc, color: str) -> tk.Frame:
+    """空态上方那道短横：只做视觉落点，不做插画。
+
+    换掉应用图标的原因：`omiyra-256.png` 是深墨底图标，缩到 30px 摆在白表里
+    就是一块黑补丁；而人手画的"列表符号"在 30px 上又会糊成噪音。
+    空态要比数据更安静，所以这里只留一道 1px 短线（LINE_STRONG 的深一号色），
+    让视线有个落点，其余交给文字。
+    """
+    return tk.Frame(parent, width=T.px(parent, 40), height=1,
+                    background=T.EMPTY_INK, borderwidth=0, highlightthickness=0)
+
+
 def empty_state(parent: tk.Misc, title: str, subtitle: str = "",
                 icon: int = 44, height: int = 0, bg: str | None = None) -> tk.Frame:
-    """空状态：品牌角线图标 + 一句主文案 + 一句次文案。
+    """空状态：一道短线 + 一句主文案 + 一句次文案。
 
     调用方负责 `pack`/`place`/`pack_forget`；本函数不接管父容器布局，
     也不碰任何业务变量（安全地叠在表格或卡片上）。
 
     `bg` 用来贴合所在容器底色：叠在白色表格上就传 SURFACE，
     否则会出现一块突兀的米色补丁。
+
+    `icon` 是旧接口（原先按它缩放品牌图标），现在不画图标、只按容器缩放进距；
+    保留形参是为了不动 15 个调用点。
+
+    返回的 frame 带 `set_text(title, subtitle)`：同一块空态可以随状态换文案
+    （例如"从没跑过"与"这一趟正在跑"要说不同的话）。
     """
     color = bg or T.CANVAS
     box = tk.Frame(parent, background=color, borderwidth=0, highlightthickness=0)
-    # 图标优先用品牌 PNG 缩放（线条清晰）；没有素材时才退回 Canvas 现画。
-    # 40px 上下现画的角线会糊成一个实心块，所以这里不直接用 draw_mark。
-    img = T.brand_mark(parent, icon)
-    if img is not None:
-        marks = tk.Label(box, image=img, background=color, borderwidth=0,
-                         highlightthickness=0)
-        marks.image = img
-        marks.pack(pady=(0, T.px(parent, 10)))
-    else:
-        cv = T.canvas(box, icon, icon)
-        cv.configure(background=color)
-        T.draw_mark(cv, icon, T.BRAND)
-        cv.pack(pady=(0, T.px(parent, 10)))
-    tk.Label(box, text=title, background=color, foreground=T.INK,
-             font=(T.FONT_UI, 12, "bold")).pack()
+    inner = tk.Frame(box, background=color)
+    inner.place(relx=0.5, rely=0.5, anchor="center")
+
+    _empty_rule(inner, color).pack(pady=(0, T.px(parent, 12)))
+    title_lbl = tk.Label(inner, text=title, background=color, foreground=T.INK_MID,
+                         font=(T.FONT_UI, 11, "bold"))
+    title_lbl.pack()
+    sub_lbl = tk.Label(inner, text=subtitle, background=color,
+                       foreground=T.INK_DIM, font=(T.FONT_UI, T.SIZE_SMALL),
+                       justify="center", wraplength=T.px(parent, 300))
     if subtitle:
-        tk.Label(box, text=subtitle, background=color, foreground=T.INK_DIM,
-                 font=(T.FONT_UI, T.SIZE_SMALL), justify="center").pack(
-            pady=(T.px(parent, 4), 0))
+        sub_lbl.pack(pady=(T.px(parent, 4), 0))
+
+    def set_text(new_title: str | None = None, new_sub: str | None = None) -> None:
+        if new_title is not None:
+            title_lbl.configure(text=new_title)
+        if new_sub is not None:
+            sub_lbl.configure(text=new_sub)
+            if new_sub and not sub_lbl.winfo_manager():
+                sub_lbl.pack(pady=(T.px(parent, 4), 0))
+            elif not new_sub:
+                sub_lbl.pack_forget()
+
+    box.set_text = set_text  # type: ignore[attr-defined]
+    box.title_label = title_lbl  # type: ignore[attr-defined]  契约要读回文案
+    box.sub_label = sub_lbl      # type: ignore[attr-defined]
     if height:
         box.configure(height=T.px(parent, height))
         box.pack_propagate(False)

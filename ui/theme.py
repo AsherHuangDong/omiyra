@@ -48,6 +48,7 @@ SURFACE_ALT = "#F3F5F9"    # 表头、次级面
 STATUS_BAR = "#EAEDF3"     # 底部状态栏、标签栏未选中
 LINE = "#E1E5EC"           # 1px 分割线
 LINE_STRONG = "#CBD2DE"    # 滚动条拇指
+EMPTY_INK = "#B4BFD2"      # 空态小线描：比分割线深一点、比正文浅很多，30px 上才立得住
 
 INK = "#16203A"            # 正文
 INK_MID = "#3A4459"        # 次级文字、表头
