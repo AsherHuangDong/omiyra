@@ -57,6 +57,14 @@ OK = "#3C6188"             # 正常 = 蓝
 WARN = "#B7761C"
 DANGER = "#A63F35"
 
+# 进度条三档蓝（v1.8.2 自绘圆角条用）。
+# 不用 ttk.Progressbar：clam 下它只能是方头方块，10px 粗的一条深蓝横杠压在浅卡上
+# 像"没做完的控件"。自绘一条 6px 圆头线，同色系分三段表达"已完成 / 正在做 / 收尾"。
+BAR_BRAND = BRAND          # 本次运行已完成的部分
+BAR_CURRENT = "#4E77BF"    # 正在处理的那一部（比主色亮一档，表示"还在长"）
+BAR_DONE = "#8AA5C9"      # 跑完了：整条收敛成低饱和，不再抢注意力
+BAR_TRACK = "#E4E9F1"      # 空槽
+
 # 状态 → (行底色, 文字色)。
 # 底色负责表达状态，正常行文字保持 INK —— 整行染成蓝/黄会让人读不清剧名；
 # 只有"失败"才把字也染红（那一行本来就该被一眼抓住）。
@@ -256,6 +264,8 @@ def apply(root: tk.Misc) -> Metrics:
     style.configure("FooterHint.TLabel", font=small, foreground=INK_DIM,
                     background=CANVAS)
     style.configure("Meta.TLabel", font=small, foreground=INK_MID)
+    # 进度百分比：等宽数字，位宽固定，数字跳变时不会把进度条挤得左右晃
+    style.configure("Pct.TLabel", font=(FONT_MONO, SIZE_SMALL), foreground=INK_MID)
     style.configure("Badge.TLabel", font=(FONT_UI, SIZE_SMALL, "bold"), foreground=INK_MID)
 
     # 按钮：默认=次按钮（白底细边）；Accent=主按钮；Stop=危险；Ghost=纯文字

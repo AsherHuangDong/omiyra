@@ -18,7 +18,7 @@
 param(
     [string]$Source = "",
     [string]$InstallDir = "",
-    [string]$Time = "09:00",
+    [string]$Time = "",      # 空 = 沿用现有任务的时间（升级安装不能把用户改过的点冲回 09:00）
     [string]$ImportFrom = "",
     [switch]$SkipTasks,
     [switch]$SkipShortcuts,
@@ -227,6 +227,32 @@ if ($SkipTasks) {
     Step "按参数跳过"
 } else {
     $migrate = Join-Path $InstallDir 'packaging\brand_migrate.ps1'
+    # 时间优先级：显式 -Time > 现有计划任务的实际时刻 > 安装目录配置里的 daily_time > 09:00。
+    # 少了这一层，每次升级都会把用户在界面里改过的每日时间冲回 09:00。
+    if (-not $Time) {
+        $cur = & schtasks /Query /TN 'OMIYRA' /FO LIST /V 2>$null | Out-String
+        # 中英文系统字段名不同，都认；只取"下次运行时间"那一行里的时刻
+        foreach ($label in @('Next Run Time', '下次运行时间')) {
+            if ($cur -match "(?m)^\s*$label\s*:\s*\S+\s+(\d{1,2}:\d{2}:\d{2})") {
+                $Time = $Matches[1].Substring(0, 5)
+                break
+            }
+        }
+        if ($Time) { Step "沿用现有任务的时间 $Time（要改请在界面里改，或显式传 -Time）" }
+    }
+    if (-not $Time) {
+        $cfgPath = Join-Path $InstallDir 'watchlist.json'
+        if (Test-Path $cfgPath) {
+            try {
+                $daily = (Get-Content -LiteralPath $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json).settings.daily_time
+                if ($daily -match '^\d{1,2}:\d{2}$') {
+                    $Time = $daily
+                    Step "按安装目录配置的每日时间 $Time"
+                }
+            } catch { Step "读配置里的时间失败，退回默认 09:00" }
+        }
+    }
+    if (-not $Time) { $Time = '09:00' }
     if ($WhatIf) {
         Step "[WHATIF] & $migrate -Launcher $exe -Time $Time"
     } else {

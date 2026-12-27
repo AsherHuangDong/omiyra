@@ -103,9 +103,11 @@ STATUS_TEXT = {
     "pending": "有新集",
     "error": "失败",
     "skip": "跳过",
+    "skipped": "跳过",     # 引擎写的是 skipped（过去式），界面上不能漏出来当英文
     "done": "完成",
 }
-STATUS_TAG = {"updated": "ok_row", "pending": "warn_row", "error": "bad_row", "skip": "skip_row"}
+STATUS_TAG = {"updated": "ok_row", "pending": "warn_row", "error": "bad_row",
+              "skip": "skip_row", "skipped": "skip_row"}
 
 # 来源检查状态 → 界面文案（P3）。前置「●」让状态列和媒体库/清单读起来同一种语言，
 # 状态列的整行着色仍由 tag 负责（Treeview 单元格不能单独上底色）
@@ -751,31 +753,51 @@ class App:
         card, body = ui_w.section(page, "本次运行")
         card.pack(fill="x")
 
-        row1 = ttk.Frame(body)
-        row1.pack(fill="x")
-        self.cur_name = ttk.Label(row1, text="没有正在运行的任务", style="Name.TLabel")
+        # v1.8.2：这块原来有两条水平条（总进度 + 当前条目），都是方头深蓝块，
+        # 空着的时候还要占一条空槽，看着像没做完的控件。改成一个"状态头"：
+        # 一行状态标题 / 一行副信息 / 一条 6px 圆头进度（右端跟百分比）/ 一行当前动作 / 一排着色计数。
+        head = ttk.Frame(body)
+        head.pack(fill="x")
+        self.cur_dot = tk.Label(head, text="●", background=ui_theme.SURFACE,
+                                foreground=ui_theme.INK_DIM,
+                                font=(ui_theme.FONT_UI, ui_theme.SIZE_SMALL))
+        self.cur_dot.pack(side="left", padx=(0, ui_theme.px(self.root, 5)), pady=(3, 0))
+        self.cur_name = ttk.Label(head, text="没有正在运行的任务", style="Name.TLabel")
         self.cur_name.pack(side="left")
-        self.cur_pos = ttk.Label(row1, text="", style="Meta.TLabel")
-        self.cur_pos.pack(side="left", padx=(m.gap_inline, 0), pady=(4, 0))
-        self.cur_clock = ttk.Label(row1, text="", style="Meta.TLabel")
-        self.cur_clock.pack(side="right", pady=(4, 0))
+        self.cur_clock = ttk.Label(head, text="", style="Meta.TLabel")
+        self.cur_clock.pack(side="right", pady=(3, 0))
 
-        self.pb_total = ttk.Progressbar(body, maximum=1000, value=0,
-                                        style="Brand.Horizontal.TProgressbar")
-        self.pb_total.pack(fill="x", pady=(m.gap_inline, 6))
+        self.cur_pos = ttk.Label(body, text="", style="Meta.TLabel")
+        self.cur_pos.pack(anchor="w", pady=(2, 0))
 
-        row2 = ttk.Frame(body)
-        row2.pack(fill="x")
-        ttk.Label(row2, text="当前条目", style="Meta.TLabel").pack(side="left")
-        self.pb_item = ttk.Progressbar(row2, maximum=1000, value=0, length=240,
-                                       style="Thin.Horizontal.TProgressbar")
-        self.pb_item.pack(side="left", padx=(m.gap_inline - 2, m.gap))
+        bar_row = ttk.Frame(body)
+        bar_row.pack(fill="x", pady=(m.gap_inline, 0))
+        self.pb_total = ui_w.Progress(bar_row, height=6, background=ui_theme.SURFACE)
+        self.pb_total.pack(side="left", fill="x", expand=True, pady=(3, 0))
+        self.pct_var = tk.StringVar(value="")
+        ttk.Label(bar_row, textvariable=self.pct_var, style="Pct.TLabel",
+                  width=6, anchor="e").pack(side="right", padx=(m.gap_inline, 0))
+
+        act_row = ttk.Frame(body)
+        act_row.pack(fill="x", pady=(m.gap_inline - 2, 0))
+        self.act_dot = tk.Label(act_row, text="●", background=ui_theme.SURFACE,
+                                foreground=ui_theme.INK_DIM,
+                                font=(ui_theme.FONT_UI, ui_theme.SIZE_SMALL))
+        self.act_dot.pack(side="left", padx=(0, ui_theme.px(self.root, 5)), pady=(2, 0))
         self.action_var = tk.StringVar(value="空闲")
-        ttk.Label(row2, textvariable=self.action_var, style="Meta.TLabel").pack(side="left")
+        ttk.Label(act_row, textvariable=self.action_var, style="Meta.TLabel",
+                  anchor="w").pack(side="left", fill="x", expand=True)
 
+        # 计数用分段着色代替一整行灰字：更新多少部、新增多少集是这趟唯一要"报功"的数字
+        self.stats_row = ttk.Frame(body)
+        self.stats_row.pack(anchor="w", pady=(m.gap_inline - 2, 0))
+        self.stat_bits: list[tuple[ttk.Label, ttk.Label]] = []
+        for _i in range(6):
+            lbl = ttk.Label(self.stats_row, text="")
+            sep = ttk.Label(self.stats_row, text="·", style="Meta.TLabel")
+            self.stat_bits.append((lbl, sep))
+        # 纯文本兜底：契约与日志仍按整行读，界面上不再直接显示它
         self.stats_var = tk.StringVar(value="")
-        ttk.Label(body, textvariable=self.stats_var, style="Hint.TLabel").pack(
-            anchor="w", pady=(6, 0))
 
         paned = ttk.PanedWindow(page, orient="vertical")
         paned.pack(fill="both", expand=True, pady=(m.gap, 0))
@@ -2491,7 +2513,8 @@ class App:
         self._sync_settings()
         self.nb.select(self.tab_monitor)
         self.cur_name.configure(text="自动匹配片源")
-        self.pb_total.configure(value=0)
+        self.pb_total.set(0, sub=0, tone="brand")
+        self.pct_var.set("")
         self.action_var.set("准备中…")
 
         import threading
@@ -2771,9 +2794,10 @@ class App:
                     f"不再重新检查，只把有新集的下载合并")
         self.action_var.set("正在启动…")
         self.cur_name.configure(text="正在启动任务")
-        self.pb_total.configure(value=0)
-        self.pb_item.configure(value=0)
+        self.pb_total.set(0, sub=0, tone="brand")
+        self.pct_var.set("0%")
         self.stats_var.set("")
+        self._paint_stats([])
         self.last_items_sig = ""
         self.root.after(800, self.poll_once_soon)
 
@@ -3066,9 +3090,15 @@ class App:
             self.cur_name.configure(text=name)
             pos = f"第 {index}/{total} 部" if total else ""
             self.cur_pos.configure(text=pos)
-            self.pb_total.configure(value=int(global_pct * 1000))
-            self.pb_item.configure(value=int(float(current.get("pct") or 0) * 1000))
+            self.cur_dot.configure(foreground=ui_theme.BRAND)
+            cur_pct = float(current.get("pct") or 0)
+            # 主条画"整趟"的进度，后面接一小截更亮的"当前这部走到哪"，
+            # 所以页面上只有一条进度，但能同时看出两件事
+            step = (1.0 / total * 1000) if total else 0
+            self.pb_total.set(global_pct * 1000, sub=step * cur_pct, tone="brand")
+            self.pct_var.set(f"{global_pct * 100:.0f}%")
             self.action_var.set(current.get("text") or "运行中…")
+            self.act_dot.configure(foreground=ui_theme.BAR_CURRENT)
             if started:
                 used = (datetime.now() - started).total_seconds()
                 eta = ""
@@ -3081,41 +3111,74 @@ class App:
         else:
             if prog.get("finished"):
                 self.cur_name.configure(text=prog.get("summary") or "上次运行已完成")
-                self.cur_pos.configure(text=str(prog.get("finished_at") or ""))
-                self.pb_total.configure(value=1000)
-                self.pb_item.configure(value=1000)
+                self.cur_pos.configure(text=f"上次运行 {prog.get('finished_at') or ''}")
+                self.cur_dot.configure(foreground=ui_theme.OK)
+                self.pb_total.set(1000, tone="done")
+                self.pct_var.set("100%")
                 self.action_var.set("空闲：等待下一次运行")
+                self.act_dot.configure(foreground=ui_theme.INK_DIM)
                 self.cur_clock.configure(text=f"{mode} · 已完成")
             elif prog.get("started_at"):
+                g = float(prog.get("global_pct") or 0)
                 self.cur_name.configure(text="上次运行被中断")
-                self.cur_pos.configure(text=str(prog.get("started_at") or ""))
-                self.pb_total.configure(value=int(float(prog.get("global_pct") or 0) * 1000))
+                self.cur_pos.configure(text=f"开始于 {prog.get('started_at') or ''}")
+                self.cur_dot.configure(foreground=ui_theme.WARN)
+                self.pb_total.set(g * 1000, tone="warn")
+                self.pct_var.set(f"{g * 100:.0f}%")
                 self.action_var.set("任务没有正常结束，下次运行会从断点继续")
+                self.act_dot.configure(foreground=ui_theme.WARN)
                 self.cur_clock.configure(text="")
             else:
                 self.cur_name.configure(text="没有运行记录")
                 self.cur_pos.configure(text="")
-                self.pb_total.configure(value=0)
-                self.pb_item.configure(value=0)
+                self.cur_dot.configure(foreground=ui_theme.INK_DIM)
+                self.pb_total.set(0, sub=0, tone="idle")
+                self.pct_var.set("")
                 self.action_var.set("点「开始追更」或等每日定时")
+                self.act_dot.configure(foreground=ui_theme.INK_DIM)
                 self.cur_clock.configure(text="")
 
         # 统计
         if running or (stats and any(stats.values())):
-            parts = [f"已检查 {done}/{total or '?'}",
-                     f"更新 {stats.get('updated', 0)} 部"]
+            parts = [f"已检查 {done}/{total or '?'}"]
+            bits = [(f"已检查 {done}/{total or '?'}", ui_theme.INK_MID)]
+            bits.append((f"更新 {stats.get('updated', 0)} 部",
+                         ui_theme.WARN if stats.get("updated") else ui_theme.INK_DIM))
             if stats.get("new_episodes") is not None:
                 parts.append(f"新增 {stats['new_episodes']} 集")
+                bits.append((f"新增 {stats['new_episodes']} 集",
+                             ui_theme.BRAND if stats["new_episodes"] else ui_theme.INK_DIM))
             parts.append(f"已最新 {stats.get('ok', 0)} 部")
+            bits.append((f"已最新 {stats.get('ok', 0)} 部", ui_theme.INK_DIM))
             if stats.get("skipped"):
                 parts.append(f"跳过 {stats['skipped']} 部")
+                bits.append((f"跳过 {stats['skipped']} 部", ui_theme.INK_DIM))
             if stats.get("failed"):
                 parts.append(f"失败 {stats['failed']} 部")
+                bits.append((f"失败 {stats['failed']} 部", ui_theme.DANGER))
             self.stats_var.set("　·　".join(parts))
+            self._paint_stats([(t, c) for t, c in bits])
         else:
             self.stats_var.set("")
+            self._paint_stats([])
 
         self._refresh_results(items)
+
+    def _paint_stats(self, items: list[tuple[str, str]]) -> None:
+        """把这一趟的计数按"数字着色"排开：改了几部是暖色，新增几集是品牌蓝，其余退灰。"""
+        for idx, (lbl, sep) in enumerate(self.stat_bits):
+            if idx < len(items):
+                text, color = items[idx]
+                lbl.configure(text=text, foreground=color)
+                lbl.grid(row=0, column=idx * 2, sticky="w")
+                sep.grid(row=0, column=idx * 2 + 1, sticky="w",
+                         padx=ui_theme.px(self.root, 6))
+            else:
+                lbl.grid_remove()
+                sep.grid_remove()
+        # 末尾那个分隔点不该露出来
+        if items:
+            self.stat_bits[len(items) - 1][1].grid_remove()
 
     def _run_start_from_log(self, tail: str) -> str:
         """从日志里找本轮第一条的时间，用来算已用时长和筛本轮结果。"""

@@ -154,23 +154,27 @@ def search_box(parent: tk.Misc, var: tk.StringVar, placeholder: str = "",
 
     占位文字用 `place` 叠在 Entry 上（不塞进变量），所以搜索词永远是用户的输入，
     不会被 "搜索…" 这类占位词污染；Entry 一聚焦或一有内容，占位就消失。
+
+    v1.8.2 修：占位 Label 是"盖在 Entry 上面"的另一个控件，点它不会把光标送进 Entry，
+    所以"点搜索框前面点不动"（尤其空白时点放大镜或占位文字那一段，等于点在 Label 上）。
+    这里把放大镜、占位、外框都转成"点了就把焦点交给 Entry"，光标也统一成文本光标。
     """
     color = bg or T.SURFACE
     box = tk.Frame(parent, background=color, borderwidth=0,
                    highlightthickness=1, highlightbackground=T.LINE_STRONG,
-                   highlightcolor=T.BRAND)
+                   highlightcolor=T.BRAND, cursor="xterm")
     glass = _icon(parent, "search", "dim")
     if glass is not None:
-        lab = tk.Label(box, image=glass, background=color, borderwidth=0)
+        lab = tk.Label(box, image=glass, background=color, borderwidth=0, cursor="xterm")
         lab.image = glass
         lab.pack(side="left", padx=(T.px(parent, 7), T.px(parent, 4)))
     entry = tk.Entry(box, textvariable=var, relief="flat", borderwidth=0, background=color,
-                     foreground=T.INK, insertbackground=T.INK, width=width,
+                     foreground=T.INK, insertbackground=T.INK, width=width, cursor="xterm",
                      font=(T.FONT_UI, T.SIZE_BODY), highlightthickness=0)
     entry.pack(side="left", fill="x", expand=True, pady=T.px(parent, 5))
 
     ghost = tk.Label(entry, text=placeholder, background=color, foreground=T.INK_DIM,
-                     font=(T.FONT_UI, T.SIZE_BODY), anchor="w", borderwidth=0)
+                     font=(T.FONT_UI, T.SIZE_BODY), anchor="w", borderwidth=0, cursor="xterm")
     if placeholder:
         ghost.place(x=T.px(parent, 1), rely=0.5, anchor="w")
 
@@ -180,6 +184,18 @@ def search_box(parent: tk.Misc, var: tk.StringVar, placeholder: str = "",
     if clear is not None:
         clear.image = clear_img
         clear.bind("<Button-1>", lambda e: (var.set(""), entry.focus_set()))
+
+    # 点哪儿都进输入框：放大镜、占位文字、外框空白（含左侧内边距那一段）
+    def focus_entry(_e=None):
+        entry.focus_set()
+        entry.icursor("end")
+        return "break"
+
+    entry.bind("<Button-1>", lambda e: entry.focus_set())
+    for w in (ghost,) + ((lab,) if glass is not None else ()):
+        w.bind("<Button-1>", focus_entry)
+    # 外框只补焦点，不动光标位置——否则点输入框正中间会被冒泡到父级的处理拽到末尾
+    box.bind("<Button-1>", lambda e: entry.focus_set())
 
     def sync(*_a) -> None:
         has = bool(var.get())
@@ -280,3 +296,103 @@ def configure_columns(tree: ttk.Treeview, spec: dict[str, tuple[str, int, str]],
         tree.heading(key, text=text)
         tree.column(key, width=T.px(tree, width), anchor=anchor,
                     stretch=(key in stretch))
+
+
+class Progress(tk.Canvas):
+    """一条 6px 圆头的进度线（自绘，替掉 ttk.Progressbar）。
+
+    为什么不用 ttk：clam 下的 bar 只能是方头方块，改 thickness 也还是方块；
+    10px 粗的深蓝横杠压在浅色卡上，像"没做完的控件"，而用户嫌的正是这个。
+
+    三段语义（同一个横条的三种画法，不是三个控件）：
+    - `value`  0..1000，与 ttk.Progressbar 的 maximum=1000 完全一致，
+      所以老代码 `pb.configure(value=int(pct * 1000))` 一行都不用改；
+    - `sub`    0..1000，正在处理的那一部在自身内的完成度。它接在主填充后面、
+      用更亮的一档蓝画，于是"条在长"这件事是看得出方向的，
+      但不占第二条轨道——页面上永远只有一条进度。
+    - `tone`   brand（跑着）/ done（跑完，整条收成低饱和）/ warn（中断）/ idle（空槽）。
+
+    只在标尺安全的情况下自绘：宽度取自 `<Configure>`，窗口缩放会重算。
+    """
+
+    TONES = {"brand": T.BAR_BRAND, "done": T.BAR_DONE, "warn": T.WARN, "idle": T.BAR_TRACK}
+
+    def __init__(self, parent: tk.Misc, *, height: int = 6,
+                 track: str | None = None, background: str | None = None) -> None:
+        self._thick = T.px(parent, height)
+        pad = T.px(parent, 4)          # 上下各留一点，圆头才不会被画布边缘切掉
+        super().__init__(parent, height=self._thick + pad, background=background or T.SURFACE,
+                         highlightthickness=0, borderwidth=0, takefocus=0)
+        self._value = 0.0
+        self._sub = 0.0
+        self._tone = "idle"
+        self._track = super().create_line(0, 0, -10, 0, width=self._thick,
+                                          capstyle="round", fill=track or T.BAR_TRACK)
+        self._main = super().create_line(0, 0, -10, 0, width=self._thick,
+                                         capstyle="round", fill=T.BAR_BRAND, state="hidden")
+        self._cur = super().create_line(0, 0, -10, 0, width=self._thick,
+                                        capstyle="round", fill=T.BAR_CURRENT, state="hidden")
+        self.bind("<Configure>", lambda e: self._redraw())
+
+    # ---- ttk.Progressbar 兼容接口 -------------------------------------
+    def configure(self, cnf=None, **kw):  # noqa: A003 - 故意覆写，保持老调用不变
+        got = {}
+        for key in ("value", "sub", "tone"):
+            if key in kw:
+                got[key] = kw.pop(key)
+        if kw or cnf:
+            super().configure(cnf, **kw)
+        if got:
+            self.set(**got)
+        else:
+            self._redraw()
+
+    config = configure
+
+    def cget(self, key):
+        if key == "value":
+            return self._value
+        if key == "sub":
+            return self._sub
+        if key == "tone":
+            return self._tone
+        return super().cget(key)
+
+    def set(self, value: float | None = None, *, sub: float | None = None,
+            tone: str | None = None) -> None:
+        """一次性把三件事都写进去（业务侧推荐用它，意图比 configure 清楚）。"""
+        if value is not None:
+            self._value = max(0.0, min(1000.0, float(value)))
+        if sub is not None:
+            self._sub = max(0.0, min(1000.0, float(sub)))
+        if tone:
+            self._tone = tone
+        self._redraw()
+
+    # ---- 画 -----------------------------------------------------------
+    def _redraw(self) -> None:
+        w = self.winfo_width()
+        if w <= 1:
+            return
+        half = self._thick / 2
+        y = self.winfo_height() / 2
+        left, right = half, max(w - half, half + 1)
+        span = right - left
+        super().coords(self._track, left, y, right, y)
+
+        ratio = self._value / 1000.0
+        x = left + span * ratio
+        color = self.TONES.get(self._tone, T.BAR_BRAND)
+        if x - left > 1.2:
+            super().coords(self._main, left, y, x, y)
+            super().itemconfigure(self._main, fill=color, state="normal")
+        else:
+            super().itemconfigure(self._main, state="hidden")
+
+        sub = self._sub / 1000.0
+        x2 = min(right, x + span * sub)
+        if self._tone == "brand" and x2 - x > 1.2:
+            super().coords(self._cur, x, y, x2, y)
+            super().itemconfigure(self._cur, fill=T.BAR_CURRENT, state="normal")
+        else:
+            super().itemconfigure(self._cur, state="hidden")
