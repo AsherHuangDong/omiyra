@@ -36,6 +36,7 @@ import shared.schema as schema
 import adapters.sources as src_adapters
 from adapters.sources import base as src_base
 from engine import rule_engine as rules_eng
+from engine import recovery as recovery_mod
 from engine import sources_due as due_mod
 from engine import source_events as src_events
 # 界面层：颜色/字号/间距令牌与全部 ttk 样式都收在 ui.theme 里（A 方案·渐进换皮）
@@ -50,6 +51,16 @@ AUMID = brand.TASKBAR_ID
 
 # 片源 id → 界面显示名（聚合影库里启用哪个源就显示哪个）
 SRC_NAMES = {"youzi": "柚子短剧", "yeguo": "野果短剧"}
+
+# 媒体库「格式」筛选：下拉第一项表示不筛；其余值来自索引库里真实出现过的扩展名
+ALL_EXT_LABEL = "全部格式"
+# 媒体库列 key → storage.library.list_assets 的排序键（列名和库里的字段名不完全一样）
+LIB_SORT_OF_COLUMN = {"have": "have_upto", "state": "status"}
+# 活动日志筛选：显示中文、库里存英文
+ACT_LEVEL_ALL = "全部级别"
+ACT_TYPE_ALL = "全部类型"
+ACT_LEVELS = {ACT_LEVEL_ALL: "", "信息": "info", "警告": "warn", "错误": "error"}
+ACT_LIMIT = 500
 
 # 添加条目时可选的自定义资源库（显示文案 → core.smart_search 的 mode）
 RES_JUHE = "聚合影库（默认）"
@@ -776,6 +787,14 @@ class App:
         self.lib_search.trace_add("write", lambda *_: self._schedule_lib_refresh())
 
         ui_w.group_sep(bar, padx=10)
+        ttk.Label(bar, text="格式", style="Hint.TLabel").pack(side="left", padx=(2, 4))
+        self.lib_ext = tk.StringVar(value=ALL_EXT_LABEL)
+        self.lib_ext_box = ttk.Combobox(bar, textvariable=self.lib_ext, width=9,
+                                        state="readonly", values=(ALL_EXT_LABEL,))
+        self.lib_ext_box.pack(side="left")
+        self.lib_ext_box.bind("<<ComboboxSelected>>", lambda e: self.refresh_library())
+
+        ui_w.group_sep(bar, padx=10)
         ttk.Label(bar, text="视图", style="Hint.TLabel").pack(side="left", padx=(2, 4))
         self.lib_view = tk.StringVar(value="全部资产")
         view = ttk.Combobox(bar, textvariable=self.lib_view, width=10, state="readonly",
@@ -797,9 +816,8 @@ class App:
 
         card, frame = ui_w.section(page, padding=(8, 6))
         card.pack(fill="both", expand=True, pady=(ui_theme.px(page, 8), 0))
-        columns = ("title", "season", "files", "have", "duration", "res", "state", "path")
-        self.lib_tree = ttk.Treeview(frame, columns=columns, show="headings", selectmode="browse")
-        for key, (text, width, anchor) in {
+        # 列定义放实例上：排序要在表头文字后面加箭头，得能重画
+        self._lib_cols = {
             "title": ("标题", 260, "w"),
             "season": ("季", 40, "center"),
             "files": ("文件", 50, "center"),
@@ -808,8 +826,13 @@ class App:
             "res": ("分辨率", 90, "center"),
             "state": ("状态", 80, "center"),
             "path": ("路径", 380, "w"),
-        }.items():
-            self.lib_tree.heading(key, text=text)
+        }
+        self._lib_sort = ("title", False)
+        columns = tuple(self._lib_cols)
+        self.lib_tree = ttk.Treeview(frame, columns=columns, show="headings", selectmode="browse")
+        for key, (text, width, anchor) in self._lib_cols.items():
+            self.lib_tree.heading(key, text=text,
+                                  command=lambda k=key: self.sort_library(k))
             self.lib_tree.column(key, width=width, anchor=anchor,
                                  stretch=(key in ("title", "path")))
         lib_scroll = ttk.Scrollbar(frame, orient="vertical", command=self.lib_tree.yview)
@@ -950,6 +973,30 @@ class App:
 
         act_page = ttk.Frame(self.task_nb, padding=(0, 4))
         self.task_nb.add(act_page, text="活动日志")
+        # 筛选栏：级别 / 类型 / 关键词。默认全都不筛，行为和以前一样（最近 200 条）
+        act_bar = ttk.Frame(act_page)
+        act_bar.pack(fill="x", pady=(0, 6))
+        ttk.Label(act_bar, text="级别", style="Hint.TLabel").pack(side="left")
+        self.act_level = tk.StringVar(value=ACT_LEVEL_ALL)
+        ttk.Combobox(act_bar, textvariable=self.act_level, width=8, state="readonly",
+                     values=tuple(ACT_LEVELS)).pack(side="left", padx=(4, 10))
+        ttk.Label(act_bar, text="类型", style="Hint.TLabel").pack(side="left")
+        self.act_type = tk.StringVar(value=ACT_TYPE_ALL)
+        self.act_type_box = ttk.Combobox(act_bar, textvariable=self.act_type, width=14,
+                                         state="readonly", values=(ACT_TYPE_ALL,))
+        self.act_type_box.pack(side="left", padx=(4, 10))
+        ttk.Label(act_bar, text="关键词", style="Hint.TLabel").pack(side="left")
+        self.act_kw = tk.StringVar()
+        kw_entry = ttk.Entry(act_bar, textvariable=self.act_kw, width=16)
+        kw_entry.pack(side="left", padx=(4, 6))
+        kw_entry.bind("<Return>", lambda e: self.refresh_activity())
+        ttk.Button(act_bar, text="筛选", command=self.refresh_activity).pack(side="left")
+
+        # 右侧固定段先 pack（和别处一样：先占位，弹性段后放）
+        ttk.Button(act_bar, text="清空", command=self.clear_activity_log).pack(side="right")
+        ttk.Button(act_bar, text="导出", command=self.export_activity).pack(
+            side="right", padx=(0, 6))
+
         act_card, act_frame = ui_w.section(act_page, padding=(8, 6))
         act_card.pack(fill="both", expand=True)
         self.act_tree = ttk.Treeview(act_frame, columns=("time", "level", "type", "message"),
@@ -1122,43 +1169,127 @@ class App:
     def refresh_activity(self) -> None:
         self.act_tree.delete(*self.act_tree.get_children())
         try:
-            rows = db_lib.list_activity(self._task_conn(), limit=200)
+            conn = self._task_conn()
+        except Exception as exc:  # noqa: BLE001
+            self.task_hint_var.set(f"读活动日志失败：{type(exc).__name__}: {exc}")
+            return
+        level = ACT_LEVELS.get(self.act_level.get(), "")
+        # 类型下拉按库里真实出现过的类型重填；选中的类型若已经没了就回落"全部"
+        etype = "" if self.act_type.get() == ACT_TYPE_ALL else self.act_type.get()
+        try:
+            types = db_lib.activity_types(conn)
+        except Exception:  # noqa: BLE001
+            types = []
+        self.act_type_box.configure(values=(ACT_TYPE_ALL,) + tuple(types))
+        if etype and etype not in types:
+            self.act_type.set(ACT_TYPE_ALL)
+            etype = ""
+        kw = self.act_kw.get().strip()
+        try:
+            rows = db_lib.list_activity(conn, limit=ACT_LIMIT, level=level,
+                                        event_type=etype, keyword=kw)
         except Exception as exc:  # noqa: BLE001
             self.task_hint_var.set(f"读活动日志失败：{type(exc).__name__}: {exc}")
             return
         for row in rows:
-            level = str(row.get("level") or "")
+            level_v = str(row.get("level") or "")
             self.act_tree.insert("", "end", values=(
                 str(row.get("created_at") or "")[11:19],
-                level,
+                level_v,
                 row.get("event_type") or "",
                 row.get("message") or "",
-            ), tags=(level,) if level in ("warn", "error") else ())
+            ), tags=(level_v,) if level_v in ("warn", "error") else ())
         self._toggle_overlay(getattr(self, "act_empty", None), not rows)
+        if rows and (level or etype or kw):
+            self.task_hint_var.set(f"活动日志：按条件筛出 {len(rows)} 条")
+
+    def export_activity(self) -> None:
+        """把当前筛选结果导成纯文本。本地写文件，不上传。"""
+        try:
+            conn = self._task_conn()
+            rows = db_lib.list_activity(
+                conn, limit=ACT_LIMIT,
+                level=ACT_LEVELS.get(self.act_level.get(), ""),
+                event_type="" if self.act_type.get() == ACT_TYPE_ALL else self.act_type.get(),
+                keyword=self.act_kw.get().strip())
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror(APP_TITLE, f"读活动日志失败：{exc}", parent=self.root)
+            return
+        if not rows:
+            messagebox.showinfo(APP_TITLE, "当前没有可导出的记录。", parent=self.root)
+            return
+        from engine import activity as act_mod
+        init_dir = Path(core.LOG_DIR)
+        with contextlib.suppress(OSError):
+            init_dir.mkdir(parents=True, exist_ok=True)
+        path = filedialog.asksaveasfilename(
+            parent=self.root, title="导出活动日志", defaultextension=".txt",
+            initialdir=str(init_dir), initialfile=act_mod.default_name(),
+            filetypes=[("文本文件", "*.txt"), ("全部文件", "*.*")])
+        if not path:
+            return
+        try:
+            info = act_mod.export_text(rows, path)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror(APP_TITLE, f"导出失败：{exc}", parent=self.root)
+            return
+        self._ui_log(f"[活动] 导出 {info['count']} 条 → {info['path']}")
+        messagebox.showinfo(APP_TITLE, f"已导出 {info['count']} 条到：\n{info['path']}",
+                            parent=self.root)
+
+    def clear_activity_log(self) -> None:
+        """清空活动日志：先把全部记录导出到 logs 再删，保证线索不丢。"""
+        try:
+            conn = self._task_conn()
+            rows = db_lib.list_activity(conn, limit=100000)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror(APP_TITLE, f"读活动日志失败：{exc}", parent=self.root)
+            return
+        if not rows:
+            messagebox.showinfo(APP_TITLE, "活动日志已经是空的。", parent=self.root)
+            return
+        if not messagebox.askyesno(
+                APP_TITLE,
+                f"清空库里的 {len(rows)} 条活动记录？\n"
+                f"会先把全部记录导出到 logs 目录（activity-before-clear-*.txt），"
+                "然后才删。媒体文件、清单、任务记录都不受影响。",
+                parent=self.root):
+            return
+        from engine import activity as act_mod
+        path = Path(core.LOG_DIR) / act_mod.default_name("activity-before-clear")
+        try:
+            info = act_mod.export_text(rows, path)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror(
+                APP_TITLE, f"先导出失败，为了不丢线索就不清空了：{exc}", parent=self.root)
+            return
+        try:
+            n = db_lib.clear_activity(conn)
+            db_lib.append_activity(
+                conn, "info", "activity_cleared",
+                f"活动日志已清空 {n} 条，清空前已导出到 {Path(info['path']).name}")
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror(APP_TITLE, f"清空失败：{exc}", parent=self.root)
+            return
+        self.refresh_activity()
+        self.refresh_tasks()
+        self._ui_log(f"[活动] 清空 {n} 条，导出留档 → {info['path']}")
+        messagebox.showinfo(
+            APP_TITLE,
+            f"已清空 {n} 条活动记录。清空前的记录都在：\n{info['path']}",
+            parent=self.root)
 
     def show_recovery(self) -> None:
-        """上次没走完的文件替换：只报账，不动文件。"""
+        """上次没走完的文件替换：在这里看依据、并把每条账落定。"""
         try:
-            from engine import fileops as fileops_mod
-            pending = fileops_mod.pending_recovery()
+            rows = recovery_mod.listing()
         except Exception as exc:  # noqa: BLE001
             messagebox.showerror(APP_TITLE, f"读取文件操作记录失败：{exc}", parent=self.root)
             return
-        if not pending:
+        if not rows:
             messagebox.showinfo(APP_TITLE, "没有需要人工确认的文件操作。", parent=self.root)
             return
-        lines = []
-        for op in pending[:8]:
-            name = Path(str(op.get("target_path") or "")).name or "（无目标路径）"
-            lines.append(f"· {name}：{op.get('error_message') or ''}")
-        more = len(pending) - len(lines)
-        if more > 0:
-            lines.append(f"……另有 {more} 条")
-        messagebox.showwarning(
-            APP_TITLE,
-            f"共 {len(pending)} 条文件替换没能确认结果。程序不会替你动这些文件：\n\n"
-            + "\n".join(lines),
-            parent=self.root)
+        RecoveryDialog(self)
 
     # ---------------------------------------------------------------- 备份（P5）
     def backup_index(self) -> None:
@@ -1331,6 +1462,8 @@ class App:
                    command=self.toggle_source).pack(side="left", padx=(6, 0))
         ttk.Button(bar, text="立即检查",
                    command=self.check_source_now).pack(side="left", padx=(6, 0))
+        ttk.Button(bar, text="检查历史",
+                   command=self.show_source_history).pack(side="left", padx=(6, 0))
         ttk.Button(bar, text="刷新", command=self.refresh_sources).pack(side="right")
 
         self.src_hint_var = tk.StringVar(value="")
@@ -1530,6 +1663,16 @@ class App:
                 conn.close()
         self.refresh_sources()
 
+    def show_source_history(self) -> None:
+        """选中来源的检查流水；一行都没选就列出全部来源（按时间倒序）。"""
+        sel = self.src_tree.selection()
+        sid, name = "", "全部来源"
+        if sel:
+            row = (getattr(self, "_src_rows", {}) or {}).get(sel[0]) or {}
+            sid = str(row.get("id") or "")
+            name = str(row.get("name") or name) or name
+        SourceHistoryDialog(self, sid, name)
+
     def check_source_now(self) -> None:
         """手动检查：按来源配置取一次内容。联网，放后台线程。"""
         row = self._src_selected()
@@ -1639,7 +1782,8 @@ class App:
                     new_count = self._count_new_discovered(conn, rows)
                     db_lib.upsert_discovered_many(conn, rows)
                     written = len(rows)
-                db_lib.record_source_check(conn, sid, status, err, note)
+                db_lib.record_source_check(conn, sid, status, err, note,
+                                           found=written, new_count=new_count, auto=auto)
                 # U3：自动检查只在"状态变了"或"真发现了新内容"时写一条活动。
                 # 每 15 分钟一条"检查了没问题"会把总览页的最近活动挤满。
                 if auto:
@@ -1838,6 +1982,20 @@ class App:
                 self.root.after_cancel(self._lib_refresh_job)
         self._lib_refresh_job = self.root.after(250, self.refresh_library)
 
+    def sort_library(self, col: str) -> None:
+        """点表头换排序：同一列再点一次切升降序，换列从升序开始。"""
+        cur, desc = self._lib_sort
+        self._lib_sort = (col, (not desc) if cur == col else False)
+        self.refresh_library()
+
+    def _paint_lib_headings(self) -> None:
+        """把当前排序列画成「标题 ▲」这种形式，让排序状态看得见。"""
+        col, desc = getattr(self, "_lib_sort", ("title", False))
+        arrow = " ▼" if desc else " ▲"
+        for key, (text, width, anchor) in self._lib_cols.items():
+            self.lib_tree.heading(key, text=text + (arrow if key == col else ""),
+                                  command=lambda k=key: self.sort_library(k))
+
     def refresh_library(self) -> None:
         self._lib_refresh_job = None
         tree = self.lib_tree
@@ -1852,6 +2010,7 @@ class App:
 
         view = self.lib_view.get()
         if view == "疑似重复":
+            self._paint_lib_headings()
             groups = lib_media.duplicate_groups(conn)
             for g in groups:
                 paths = str(g.get("paths") or "").split("|")
@@ -1864,8 +2023,25 @@ class App:
             return
 
         query = self.lib_search.get().strip()
-        rows = lib_media.list_assets(conn, query=query,
-                                     status="missing" if view == "缺失文件" else "")
+        # 格式下拉的值每次刷新都按库里真实出现过的扩展名重填；
+        # 之前选的格式若已经不在库里（文件被换掉/删掉）就回落成"全部格式"
+        ext_value = self.lib_ext.get()
+        try:
+            exts = lib_media.extensions(conn)
+        except Exception:  # noqa: BLE001
+            exts = []
+        self.lib_ext_box.configure(values=(ALL_EXT_LABEL,) + tuple(exts))
+        if ext_value != ALL_EXT_LABEL and ext_value not in exts:
+            ext_value = ALL_EXT_LABEL
+            self.lib_ext.set(ALL_EXT_LABEL)
+        ext = "" if ext_value == ALL_EXT_LABEL else ext_value
+
+        sort_col, sort_desc = self._lib_sort
+        rows = lib_media.list_assets(
+            conn, query=query, ext=ext,
+            status="missing" if view == "缺失文件" else "",
+            sort=LIB_SORT_OF_COLUMN.get(sort_col, sort_col), desc=sort_desc)
+        self._paint_lib_headings()
         for r in rows:
             duration = r.get("duration")
             res = f'{r.get("width")}×{r.get("height")}' if r.get("width") and r.get("height") else ""
@@ -1880,7 +2056,8 @@ class App:
         missing = len(lib_media.missing_files(conn))
         self.lib_hint_var.set(
             f"资产 {counts.get('asset', 0)} · 文件 {counts.get('file_record', 0)} · 缺失 {missing}"
-            f" · 当前列出 {len(rows)} 条")
+            + (f" · 只看 {ext}" if ext else "")
+            + f" · 当前列出 {len(rows)} 条")
         self._toggle_overlay(getattr(self, "lib_empty", None), not rows)
 
     def scan_library_async(self) -> None:
@@ -3362,6 +3539,248 @@ class SmartAddDialog:
     def _close(self) -> None:
         self.alive = False
         self.win.destroy()
+
+
+class SourceHistoryDialog:
+    """来源检查历史（v1.6）：`source` 表只留最近一次，这里看流水。"""
+
+    def __init__(self, app: "App", source_id: str = "", source_name: str = "") -> None:
+        self.app = app
+        self.source_id = source_id
+        self.win = tk.Toplevel(app.root)
+        self.win.title(f"检查历史 · {source_name or '全部来源'}")
+        self.win.transient(app.root)
+        center_window(self.win, 780, 500, app.root)
+        ui_theme.style_dialog(self.win)
+
+        head = ttk.Frame(self.win, padding=(12, 10))
+        head.pack(fill="x")
+        self.head_var = tk.StringVar()
+        ttk.Label(head, textvariable=self.head_var, style="Hint.TLabel").pack(anchor="w")
+        ttk.Label(head, text="只记客户端真的检查过的每一次；流水只增不删，方便回头查"
+                            "『这个源过去几天失败过几次』。",
+                  style="Hint.TLabel").pack(anchor="w", pady=(2, 0))
+
+        # 页脚固定高度必须先 pack：后 pack 的固定行会被 expand 的表格压成 0~1 像素
+        footer = ttk.Frame(self.win, padding=(12, 10))
+        footer.pack(side="bottom", fill="x")
+        ttk.Button(footer, text="刷新", command=self.refresh).pack(side="left")
+        ttk.Button(footer, text="关闭", command=self.win.destroy).pack(side="right")
+
+        frame = ttk.Frame(self.win, padding=(12, 0))
+        frame.pack(fill="both", expand=True)
+        columns = ("time", "source", "status", "found", "new", "mode", "note")
+        self.tree = ttk.Treeview(frame, columns=columns, show="headings", height=13)
+        for key, (text, width, anchor) in {
+            "time": ("时间", 150, "center"),
+            "source": ("来源", 130, "w"),
+            "status": ("结果", 90, "center"),
+            "found": ("取到", 54, "center"),
+            "new": ("新增", 54, "center"),
+            "mode": ("方式", 54, "center"),
+            "note": ("说明 / 错误", 240, "w"),
+        }.items():
+            self.tree.heading(key, text=text)
+            self.tree.column(key, width=width, anchor=anchor, stretch=(key == "note"))
+        bar = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=bar.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        bar.pack(side="right", fill="y")
+        self.tree.tag_configure("bad", foreground=ui_theme.DANGER)
+        self.empty = ui_w.empty_state(
+            frame, "还没有检查记录", "点「立即检查」或在设置里开着按间隔自动检查，"
+                                     "每次结果都会记在这里", icon=32, bg=ui_theme.SURFACE)
+
+        self.refresh()
+
+    def refresh(self) -> None:
+        try:
+            conn = db_lib.open_db()
+            try:
+                rows = db_lib.list_source_checks(conn, self.source_id, limit=300)
+            finally:
+                conn.close()
+        except Exception as exc:  # noqa: BLE001
+            self.head_var.set(f"读检查流水失败：{type(exc).__name__}: {exc}")
+            return
+        self.tree.delete(*self.tree.get_children())
+        for row in rows:
+            status = str(row.get("status") or "")
+            self.tree.insert("", "end", values=(
+                str(row.get("checked_at") or "").replace("T", " "),
+                row.get("source_name") or row.get("source_id") or "",
+                SRC_STATUS_TEXT.get(status, status),
+                row.get("found") or 0,
+                row.get("new_count") or 0,
+                "自动" if row.get("auto") else "手动",
+                row.get("error") or row.get("note") or "",
+            ), tags=("bad",) if status in ("error", "invalid") else ())
+        if rows:
+            self.empty.place_forget()
+        else:
+            self.empty.place(relx=0.5, rely=0.45, anchor="center")
+        fails = sum(1 for r in rows if (r.get("status") or "") in ("error", "invalid"))
+        self.head_var.set(f"共 {len(rows)} 次检查（最近 300 次），其中失败 {fails} 次。")
+
+
+class RecoveryDialog:
+    """文件操作收尾（v1.6）：把 NEEDS_RECOVERY 的账一条条落定。
+
+    依据来自磁盘实况 + 记录里的预期大小；四个动作里只有「把临时文件放回目标」会动磁盘，
+    而且**只在目标不存在时**执行，永远不会覆盖已有文件。
+    """
+
+    def __init__(self, app: "App") -> None:
+        self.app = app
+        self.rows: dict[str, dict] = {}
+        self.win = tk.Toplevel(app.root)
+        self.win.title("需要人工处理的文件操作")
+        self.win.transient(app.root)
+        center_window(self.win, 900, 540, app.root)
+        ui_theme.style_dialog(self.win)
+
+        head = ttk.Frame(self.win, padding=(12, 10))
+        head.pack(fill="x")
+        self.head_var = tk.StringVar()
+        ttk.Label(head, textvariable=self.head_var, style="Hint.TLabel").pack(anchor="w")
+        ttk.Label(head, text="「一键落定」只收已能确认完成的那批，不碰任何文件；"
+                            "要动磁盘的动作必须你自己点。",
+                  style="Hint.TLabel").pack(anchor="w", pady=(2, 0))
+
+        # 页脚固定高度必须先 pack：后 pack 的固定行会被 expand 的表格压成 0~1 像素
+        footer = ttk.Frame(self.win, padding=(12, 10))
+        footer.pack(side="bottom", fill="x")
+        ttk.Button(footer, text="关闭", command=self.win.destroy).pack(side="right")
+        ttk.Button(footer, text="一键落定", style="Accent.TButton",
+                   command=self.auto_fix).pack(side="right", padx=(0, 8))
+
+        ttk.Label(footer, text="选中一行 → 手动处理：", style="Hint.TLabel").pack(side="left")
+        self.action_var = tk.StringVar(value=recovery_mod.ACTION_LABELS["confirm_done"])
+        ttk.Combobox(footer, textvariable=self.action_var, width=16, state="readonly",
+                     values=tuple(recovery_mod.ACTION_LABELS[a] for a in recovery_mod.ACTIONS)
+                     ).pack(side="left", padx=(6, 4))
+        ttk.Button(footer, text="执行", command=self.apply_selected).pack(side="left")
+
+        frame = ttk.Frame(self.win, padding=(12, 0))
+        frame.pack(fill="both", expand=True)
+        columns = ("target", "disk", "suggest", "why")
+        self.tree = ttk.Treeview(frame, columns=columns, show="headings", height=12,
+                                 selectmode="browse")
+        for key, (text, width, anchor) in {
+            "target": ("目标文件", 330, "w"),
+            "disk": ("磁盘现状", 150, "w"),
+            "suggest": ("建议", 110, "center"),
+            "why": ("依据", 280, "w"),
+        }.items():
+            self.tree.heading(key, text=text)
+            self.tree.column(key, width=width, anchor=anchor, stretch=(key in ("target", "why")))
+        bar = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=bar.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        bar.pack(side="right", fill="y")
+        self.empty = ui_w.empty_state(
+            frame, "没有待处理的记录", "都收干净了。关掉这个窗口就行",
+            icon=32, bg=ui_theme.SURFACE)
+
+        self.refresh()
+
+    # ---------------------------------------------------------------- 读
+    def refresh(self) -> None:
+        try:
+            rows = recovery_mod.listing()
+        except Exception as exc:  # noqa: BLE001
+            self.head_var.set(f"读记录失败：{type(exc).__name__}: {exc}")
+            return
+        self.rows.clear()
+        self.tree.delete(*self.tree.get_children())
+        for row in rows:
+            iid = str(row.get("id") or "")
+            self.rows[iid] = row
+            if row["target_exists"]:
+                disk = f"目标在 {_mb(row['target_size'])}"
+            elif row["temp_exists"]:
+                disk = f"目标不在，临时在 {_mb(row['temp_size'])}"
+            else:
+                disk = "都不在"
+            self.tree.insert("", "end", iid=iid, values=(
+                row.get("target_path") or "（无路径）",
+                disk,
+                recovery_mod.SUGGEST_TEXT.get(row["suggest"], row["suggest"]),
+                row.get("why") or "",
+            ))
+        self._toggle_empty(not rows)
+        self.head_var.set(f"共 {len(rows)} 条没能确认结果的文件替换。")
+
+    def _toggle_empty(self, show: bool) -> None:
+        if show:
+            self.empty.place(relx=0.5, rely=0.45, anchor="center")
+        else:
+            self.empty.place_forget()
+
+    # ---------------------------------------------------------------- 写
+    def auto_fix(self) -> None:
+        try:
+            res = recovery_mod.auto_resolve()
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror(APP_TITLE, f"一键落定失败：{exc}", parent=self.win)
+            return
+        self.app._ui_log(f"[文件收尾] 一键落定 {res['done']} 条，剩 {len(res['left'])} 条待人工")
+        self.refresh()
+        if res["done"]:
+            messagebox.showinfo(
+                APP_TITLE, f"已落定 {res['done']} 条（只写记录，没动任何文件）。\n"
+                           f"还剩 {len(res['left'])} 条需要你看依据后手动处理。",
+                parent=self.win)
+        else:
+            messagebox.showinfo(
+                APP_TITLE, "没有能自动落定的：剩下的都要看依据后手动处理。", parent=self.win)
+
+    def apply_selected(self) -> None:
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showinfo(APP_TITLE, "先在表格里选一条。", parent=self.win)
+            return
+        op = self.rows.get(sel[0])
+        if not op:
+            return
+        label = self.action_var.get()
+        action = next((a for a, l in recovery_mod.ACTION_LABELS.items() if l == label), "")
+        if not action:
+            return
+        if action == "restore_temp" and not op.get("can_restore"):
+            messagebox.showwarning(
+                APP_TITLE, "按当前磁盘状态不能放回：目标文件已存在，或临时文件大小对不上。",
+                parent=self.win)
+            return
+        if action == "restore_temp":
+            ok = messagebox.askyesno(
+                APP_TITLE,
+                f"把临时文件放回目标？\n\n临时：{op.get('temp_path')}\n目标：{op.get('target_path')}\n\n"
+                "目标文件现在不存在，这一步不会覆盖任何已有文件。",
+                parent=self.win)
+            if not ok:
+                return
+        try:
+            res = recovery_mod.apply(op=op, action=action)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror(APP_TITLE, f"处理失败：{exc}", parent=self.win)
+            return
+        if not res["ok"]:
+            messagebox.showwarning(APP_TITLE, res["message"], parent=self.win)
+            return
+        self.app._ui_log(f"[文件收尾] {res['message']}")
+        self.refresh()
+        if not self.rows:
+            self.win.destroy()
+
+
+def _mb(size: int) -> str:
+    """字节数 → 人看的大小（收尾对话框里只用来给人比一眼，不参与判断）。"""
+    if size is None or size < 0:
+        return "—"
+    if size >= 1024 * 1024:
+        return f"{size / 1024 / 1024:.1f} MB"
+    return f"{size / 1024:.0f} KB" if size >= 1024 else f"{size} B"
 
 
 class AboutDialog:

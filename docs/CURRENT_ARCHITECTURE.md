@@ -1,8 +1,8 @@
 # 己间 OMIYRA · 当前真实架构（CURRENT ARCHITECTURE）
 
 - 审查对象：`C:\Users\黄东\Doubao\chats\2026-12-26\new-chat-1\视频追更管家`
-- 审查日期：2026-12-27（P3 收口时复核目录与测试，§2/§9 已按当前真实更新）
-- 代码基线：Phase 0 时为 `83e2a27`；此后 P1/P2/P3 逐阶段提交（提交链见 `git log --oneline`）
+- 审查日期：2026-12-27（初版 P3 收口；此后 P4/P5/P6/P7、UI T1–T5、U1–U3、v1.6 逐轮回写）
+- 代码基线：Phase 0 时为 `83e2a27`；此后逐阶段提交（提交链见 `git log --oneline`），v1.6 对应 `v1.6.0` 标签
 - 证据原则：本文所有结论来自实际读代码、实际跑命令；未验证项标 **待验证**
 - 说明：本文描述**现在是什么**，不描述应该是什么。目标架构见 `docs/05-技术架构与工程规范.md`，差距见 `docs/GAP_ANALYSIS.md`
 
@@ -15,7 +15,7 @@
 | 语言 | Python 3.12.10 | `python -V` |
 | GUI | tkinter / Tk 8.6（含 ttk） | `tkinter.TkVersion` |
 | SQLite 可用性 | sqlite3 3.49.1（标准库可用） | `sqlite3.sqlite_version` |
-| **SQLite 实际使用** | **0 处** | `Select-String 'sqlite3'` 在 `updater_core.py`/`gui.py` 中命中 0 条 |
+| **SQLite 实际使用** | Phase 0 时为 0 处（`updater_core.py` / `gui.py` 里 `sqlite3` 命中 0 条）；❗P2 起另开 `storage/database.py` + `library.db` 影子索引（v1.6 为 schema v6），业务主存仍是 JSON |
 | HTTP | requests 2.32.4 | `requests.__version__` |
 | 加密 | pycryptodome 3.23.0（`Crypto.Cipher.AES`） | `Crypto.__version__` |
 | 打包 | PyInstaller 6.18.0，`--onefile --windowed` | `build_exe.ps1`、`PyInstaller.__version__` |
@@ -37,7 +37,7 @@
 ```text
 视频追更管家/
 ├── app.py                30 行   统一入口；--engine 转发；修 stdout=None
-├── gui.py             4,241 行   Tk 界面（8 标签页 + 9 个对话框/输入框类）
+├── gui.py             4,706 行   Tk 界面（8 标签页 + 11 个对话框/输入框类）
 ├── ui/              3 文件       界面样式层（T1 起）：theme.py（令牌 + apply() + brand_mark()）、
 │                            widgets.py（section/empty_state/paint_tree_tags…）、__init__.py
 ├── updater_core.py    5,146 行   全部业务逻辑（151 个顶层函数/类；P4 插任务打点、P5 改为调用纯模块）
@@ -49,26 +49,29 @@
 ├── requirements.txt        403 B 依赖清单（P1 加入，仅第三方包声明）
 ├── README.md / ARCHITECTURE.md / SKILL.md  三份文档（SKILL.md 供 Agent 速查）
 ├── docs/            00-09 十份规范 + PRD.md（长版）+ 审查/架构/差距/计划/术语/依赖
-├── storage/         5 文件：database.py（SQLite 索引，schema v5，11 张业务表）、migrate_json.py、
+├── storage/         5 文件：database.py（SQLite 索引，schema v6，12 张业务表）、migrate_json.py、
 │                            library.py、repository.py（JSON 主存）、__init__.py
 ├── shared/          3 文件：errors.py（8 错误码）、schema.py（进度契约 v1）、__init__.py
 ├── adapters/        2 文件：ids.py（内容派生行 id）、__init__.py
 │   └── sources/     4 文件：base.py（DiscoveredItem + SourceAdapter + 能力自检）、
 │                            youzi.py（柚子/野果）、telegram.py、__init__.py（注册表）
 ├── domain/          2 文件：task.py（12 态常量 + 转换表 + 校验函数）、__init__.py
-├── engine/          14 文件：rule_engine.py（六条件 + AND/OR + 三动作）、tasks.py（TaskRecorder）、
+├── engine/          16 文件：rule_engine.py（六条件 + AND/OR + 三动作）、tasks.py（TaskRecorder）、
 │                            fileops.py（文件操作判定与启动对账）、scheduler.py（重试/闸门）、
 │                            verify.py（通用校验）、naming.py（命名模板）、paths.py（唯一名 + 安全移动）、
 │                            backup.py（索引库备份恢复）、managed.py（受管文件清单）、
 │                            overview.py（U1 总览页只读聚合：媒体库/任务/活动/来源/清单/规则）、
 │                            sources_due.py（U2 来源到期判定：间隔/下次检查/到期待查）、
 │                            source_events.py（U3 自动检查"要不要记一条活动"的判定）、
+│                            recovery.py（v1.6 没能确认结果的文件操作：判定建议 + 四种收尾动作）、
+│                            activity.py（v1.6 活动流导出：txt/CSV 转义/默认文件名）、
 │                            preflight.py（环境体检）、__init__.py
-├── tests/          12 文件：test_phase01 / test_seg_cache / test_repository /
+├── tests/          15 文件：test_phase01 / test_seg_cache / test_repository /
 │                            test_p2_migration / test_p3_sources_rules / test_p4_tasks /
 │                            test_p4_engine_wiring / test_p5_files / test_p7_gate /
-│                            test_ui_overview / test_ui_sources_due / test_source_events
-│                            （2026-12-27 实测 12 套逐套 exit=0；跑完六个数据文件 sha256 不变）
+│                            test_ui_overview / test_ui_sources_due / test_source_events /
+│                            test_recovery / test_activity / test_source_history
+│                            （2026-12-27 实测 15 套逐套 exit=0；跑完五个 JSON 数据文件 sha256 不变）
 ├── .work/           验证脚本与截图（不入库）
 ├── library.db       SQLite 索引（gitignore，删了只丢索引与任务历史）
 ├── backups/         索引库与清单的备份（gitignore，最多 10 份）
@@ -276,18 +279,18 @@ Phase 0 时的原始状态（保留作对照）：`83e2a27 → 1d83ac6 → 802d2
 
 | 容易被误认为已有 | 实际 |
 | --- | --- |
-| 媒体库列表 / 搜索 / 筛选 | ❗P2 已实现（第 4 标签「媒体库」，搜索 + 全部/缺失/疑似重复三视图） |
+| 媒体库列表 / 搜索 / 筛选 | ❗P2 已实现（第 4 标签「媒体库」，搜索 + 全部/缺失/疑似重复三视图）；❗v1.6 补上按列排序（八列，点表头切换升降序）与按扩展名筛选（下拉选项按库内实际格式生成） |
 | 资产状态（正常/缺失/重复） | ❗P2 已实现（`asset.status`、`file_record.file_status`，重扫更新） |
 | 规则引擎 | ❗P3 已实现条件/动作与测试模式；❗P5 起 `naming` 动作在 `run_item` 里真正被读（该条目命中的第一条规则），`target_dir` 仅在条目无 `output_dir` 时生效 |
 | 任务队列 / 暂停 / 恢复 / 取消单个任务 | ❗P4 部分实现 + P7-B 补界面：`task` 表 + 状态机 + 任务页（「重试选中」重跑一部、「取消这轮」= 运行监控的「停止」）；**暂停/恢复明确不支持**（执行器没有这能力，界面也不放按钮）；仍**没有"任务队列"**——一轮内串行，没有等待排队的池 |
-| 结构化事件日志 | ❗P4 已实现：`task_event`（带 `seq`）+ `activity_log`，任务页可按任务查；文本日志继续保留 |
-| 数据库 / Repository | ❗P1 已加 `storage/repository.py`（JSON 后端）；❗P2 已加 SQLite `library.db`（影子索引，**P5 起 schema v4**）；业务主存仍是 JSON。**唯一例外**：`managed_file` 被落位决策读取（P5），读不到就退化为"不覆盖" |
+| 结构化事件日志 | ❗P4 已实现：`task_event`（带 `seq`）+ `activity_log`，任务页可按任务查；文本日志继续保留；❗v1.6 活动子页加级别/类型/关键词筛选 + 导出（UTF-8 BOM txt）+ 清空（先自动导出留底再删） |
+| 数据库 / Repository | ❗P1 已加 `storage/repository.py`（JSON 后端）；❗P2 已加 SQLite `library.db`（影子索引，**v1.6 起 schema v6**）；业务主存仍是 JSON。**唯一例外**：`managed_file` 被落位决策读取（P5），读不到就退化为"不覆盖" |
 | 备份 / 恢复数据库 | ❗P5 已实现（`engine/backup.py` + 任务页两个按钮 + CLI `--backup/--restore/--list-backups`）：只备索引库与清单，**不含媒体文件**，最多留 10 份，恢复前先给当前库自保一份 |
 | 命名模板 | ❗P5 起生效（`engine/naming.py`，模板来自规则 action）；留空则沿用 `build_series_name`，旧行为零变化 |
 | 文件校验 | ❗P5 已实现（`engine/verify.py`）：存在/非零/可读/时长/可选 SHA-256，六态结果写 `file_record`；**校验失败不回滚已落位成片** |
 | 同一文件"能不能覆盖"的判定 | ❗P5 已实现（受管清单 `managed_file`）：只有本程序写出/认领的文件允许覆盖，其余改唯一名；素材改名那次"先 unlink 再 replace"的**静默删用户文件**问题同时修掉 |
-| 来源独立管理（增删改启停） | ❗P3 已实现（`source` 表 + 第 5 标签「来源」），同时保留旧 `item.sources[]` 语义 |
-| 文件操作审计表 | ❗P4 已实现 `file_operation`，但只记录**本程序自己的替换**（`merge_incremental` 的 `os.replace`），不是全盘文件审计；`NEEDS_RECOVERY` 目前只弹窗报账，没有"一键处理"入口 |
+| 来源独立管理（增删改启停） | ❗P3 已实现（`source` 表 + 第 5 标签「来源」），同时保留旧 `item.sources[]` 语义；❗v1.6 加「检查历史」（`source_check` 流水，只增不删） |
+| 文件操作审计表 | ❗P4 已实现 `file_operation`，但只记录**本程序自己的替换**（`merge_incremental` 的 `os.replace`），不是全盘文件审计；❗v1.6 起 `NEEDS_RECOVERY` 有「需要人工处理的文件」入口：逐条给建议（确认完成 / 把临时文件放回 / 重试 / 标为丢失），「一键落定」只收"目标大小与预期一致"的那批，唯一动磁盘的动作是目标缺失时把临时文件放回 |
 | 首次启动向导 | ❗P6 已实现（`WelcomeWizard`，`gui.py --wizard`）：只解决"东西放哪"，不阻断启动，关掉不再反复弹 |
 
 ---
@@ -299,7 +302,7 @@ Phase 0 时的原始状态（保留作对照）：`83e2a27 → 1d83ac6 → 802d2
 | `desktop/views` | `gui.py` 的 `App` 七标签页 + 6 个对话框/输入框类 | 未搬（P1–P5 只加边界，不动结构） |
 | `application/services` | `run_all` / `run_item` / `match_items` / `check_item` 编排部分 | 未拆；❗P4 只把入口收到 `scheduler.run_guarded` |
 | `domain/entities` | `new_item` 的字段集 → Asset / Source；`EpisodeRef` / `CheckResult` → DiscoveredItem | 未拆；❗P3 已有 `DiscoveredItem` 实体类，❗P4 已有 `domain/task.py` 任务状态机 |
-| `engine/` | 检查、调度、下载、合并、GC | ❗P3 落了 `rule_engine.py`，❗P4 落了 `tasks.py` / `fileops.py` / `scheduler.py`，❗P5 落了 `verify.py` / `naming.py` / `paths.py` / `backup.py` / `managed.py`；抓取与合并主体仍在 `updater_core.py` |
+| `engine/` | 检查、调度、下载、合并、GC | ❗P3 落了 `rule_engine.py`，❗P4 落了 `tasks.py` / `fileops.py` / `scheduler.py`，❗P5 落了 `verify.py` / `naming.py` / `paths.py` / `backup.py` / `managed.py`，❗U1–U3 落了 `overview.py` / `sources_due.py` / `source_events.py`，❗v1.6 落了 `recovery.py` / `activity.py`；抓取与合并主体仍在 `updater_core.py` |
 | `adapters/sources` | `check_catalog`（youzi）、`check_telegram`（telegram） | ❗P3 已落包壳（`adapters/sources/`），原函数未搬 |
 | `adapters/downloaders` | `hls_download_to` + `run_tdl` | 未做（计划外，暂不排期） |
 | `storage/` | `load_config` / `save_config` / `load_state` / `append_run_record` + 5 个 JSON | ❗P1/P2 已落 `repository.py` / `database.py` / `library.py`；JSON 仍是主存 |

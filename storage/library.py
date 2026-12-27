@@ -245,8 +245,25 @@ def probe_metadata(conn, ffprobe: str = "", limit: int = 200, log: Optional[Call
 
 # ---------------------------------------------------------------- 查询（界面用）
 
-def list_assets(conn, query: str = "", ext: str = "", status: str = "", limit: int = 0) -> list[dict]:
-    """资产列表 + 关联文件数量。query 匹配标题，ext 过滤扩展名，status 过滤 file_status。"""
+SORT_KEYS = ("title", "season", "files", "have_upto", "duration", "res", "status", "path")
+
+
+def extensions(conn) -> list[str]:
+    """索引库里出现过的扩展名（小写、不带点、去重），给界面的格式筛选下拉用。
+
+    库里存的是 `path.suffix.lower()`，带点；对外统一成 `mp4` 这种更符合下拉框的样子。
+    """
+    return [str(r[0]).lstrip(".").lower() for r in conn.execute(
+        "SELECT DISTINCT extension FROM file_record WHERE extension IS NOT NULL AND extension<>'' "
+        "ORDER BY extension")]
+
+
+def list_assets(conn, query: str = "", ext: str = "", status: str = "", limit: int = 0,
+                sort: str = "title", desc: bool = False) -> list[dict]:
+    """资产列表 + 关联文件数量。query 匹配标题，ext 过滤扩展名，status 过滤 file_status。
+
+    sort / desc 只管显示顺序，不改任何数据；未知 sort 键回落成标题升序。
+    """
     sql = """
         SELECT a.id, a.title, a.season, a.kind, a.have_upto, a.enabled, a.status,
                COUNT(f.id) AS files,
@@ -264,13 +281,31 @@ def list_assets(conn, query: str = "", ext: str = "", status: str = "", limit: i
     if q:
         rows = [r for r in rows if q in (r["title"] or "").lower()]
     if ext:
+        # 库里 extension 带点（.mp4），调用方可能给 mp4 也可能给 .mp4，
+        # 两种写法都认；大小写也不敏感
         want = ext.lower().lstrip(".")
-        keep = {r["id"] for r in conn.execute(
-            "SELECT DISTINCT asset_id FROM file_record WHERE extension=?", (want,))}
+        keep = {r[0] for r in conn.execute(
+            "SELECT DISTINCT asset_id FROM file_record "
+            "WHERE LOWER(extension) IN (?, ?)", (want, "." + want))}
         rows = [r for r in rows if r["id"] in keep or (r["files"] == 0)]
     if status == "missing":
         rows = [r for r in rows if (r["missing"] or 0) > 0]
-    rows.sort(key=lambda r: ((r["title"] or "").lower(), r["season"] or 1))
+
+    def _key(r: dict) -> tuple:
+        title = (r.get("title") or "").lower()
+        if sort == "res":
+            return ((r.get("width") or 0) * (r.get("height") or 0), title)
+        if sort == "duration":
+            return (float(r.get("duration") or 0), title)
+        if sort == "status":
+            return ((r.get("missing") or 0) > 0, title)
+        if sort == "path":
+            return ((r.get("sample_path") or "").lower(), title)
+        if sort in ("files", "have_upto", "season"):
+            return (r.get(sort) or 0, title)
+        return (title, r.get("season") or 1)
+
+    rows.sort(key=_key, reverse=bool(desc))
     return rows[:limit] if limit else rows
 
 

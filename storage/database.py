@@ -52,7 +52,7 @@ def default_db_path() -> Path:
 
 DB_PATH = default_db_path()
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 # 一次事务里最多等 5 秒锁，超时抛 sqlite3.OperationalError（调用方决定是否重试）
 BUSY_TIMEOUT_MS = 5000
@@ -246,9 +246,27 @@ _MIGRATION_5 = """
 ALTER TABLE source ADD COLUMN check_interval_seconds INTEGER NOT NULL DEFAULT 0;
 """
 
+# v1.6 / v6：来源检查历史。`source` 表只留"最近一次"，想看"过去一周失败过几次"就得有流水；
+# 新表只增不改，老库升级后为空，界面照常工作。
+_MIGRATION_6 = """
+CREATE TABLE IF NOT EXISTS source_check (
+    id         INTEGER PRIMARY KEY,
+    source_id  TEXT NOT NULL,
+    status     TEXT NOT NULL,
+    found      INTEGER NOT NULL DEFAULT 0,
+    new_count  INTEGER NOT NULL DEFAULT 0,
+    note       TEXT,
+    error      TEXT,
+    auto       INTEGER NOT NULL DEFAULT 0,
+    checked_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_source_check_source ON source_check(source_id, checked_at);
+CREATE INDEX IF NOT EXISTS idx_source_check_time ON source_check(checked_at);
+"""
+
 MIGRATIONS: tuple[tuple[int, str], ...] = ((1, _MIGRATION_1), (2, _MIGRATION_2),
                                           (3, _MIGRATION_3), (4, _MIGRATION_4),
-                                          (5, _MIGRATION_5))
+                                          (5, _MIGRATION_5), (6, _MIGRATION_6))
 _ASSET_SQL = """
     INSERT INTO asset(id, title, season, media_type, kind, have_upto, enabled,
                       source_id, source_item_id, status, meta_json, created_at, updated_at)
@@ -339,7 +357,7 @@ def table_counts(conn: sqlite3.Connection) -> dict:
     out = {}
     for name in ("asset", "file_record", "app_setting", "source", "discovered_item",
                  "task", "task_event", "file_operation", "activity_log", "managed_file",
-                 "schema_migrations"):
+                 "source_check", "schema_migrations"):
         try:
             out[name] = int(conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0])
         except sqlite3.DatabaseError:
@@ -595,15 +613,40 @@ def delete_source(conn: sqlite3.Connection, source_id: str) -> int:
 
 
 def record_source_check(conn: sqlite3.Connection, source_id: str, status: str,
-                        error: str = "", note: str = "") -> int:
-    """记一次检查结果：状态、时间、错误。不动启停。"""
+                        error: str = "", note: str = "", found: int = 0,
+                        new_count: int = 0, auto: bool = False) -> int:
+    """记一次检查结果：更新 `source` 上的"最近一次"，同时在 `source_check` 留一条流水。
+
+    流水只增不删（要看历史就得有它）；老库升级后这张表是空的，不影响任何既有逻辑。
+    """
+    ts = now_text()
     with conn:
         cur = conn.execute(
             "UPDATE source SET status=?, last_check_at=?, last_error=?, last_note=?, updated_at=? "
             "WHERE id=?",
-            (status or "unknown", now_text(), error or "", note or "", now_text(), source_id),
+            (status or "unknown", ts, error or "", note or "", ts, source_id),
+        )
+        conn.execute(
+            "INSERT INTO source_check(source_id, status, found, new_count, note, error, auto, "
+            "checked_at) VALUES (?,?,?,?,?,?,?,?)",
+            (source_id, status or "unknown", int(found or 0), int(new_count or 0),
+             note or "", error or "", 1 if auto else 0, ts),
         )
     return cur.rowcount
+
+
+def list_source_checks(conn: sqlite3.Connection, source_id: str = "",
+                       limit: int = 200) -> list[dict]:
+    """检查流水，按时间倒序。source_id 为空时返回全部来源。"""
+    sql = ("SELECT c.*, s.name AS source_name FROM source_check c "
+           "LEFT JOIN source s ON s.id = c.source_id")
+    params: list = []
+    if source_id:
+        sql += " WHERE c.source_id=?"
+        params.append(source_id)
+    sql += " ORDER BY c.checked_at DESC, c.id DESC LIMIT ?"
+    params.append(int(limit))
+    return [dict(r) for r in conn.execute(sql, params)]
 
 
 def upsert_discovered_many(conn: sqlite3.Connection, rows: Iterable[dict]) -> int:
@@ -901,7 +944,8 @@ def append_activity(conn: sqlite3.Connection, level: str, event_type: str, messa
 
 
 def list_activity(conn: sqlite3.Connection, limit: int = 200, level: str = "",
-                  object_type: str = "", object_id: str = "") -> list[dict]:
+                  object_type: str = "", object_id: str = "", event_type: str = "",
+                  keyword: str = "") -> list[dict]:
     sql = "SELECT * FROM activity_log"
     where: list[str] = []
     params: list = []
@@ -914,11 +958,31 @@ def list_activity(conn: sqlite3.Connection, limit: int = 200, level: str = "",
     if object_id:
         where.append("object_id=?")
         params.append(object_id)
+    if event_type:
+        where.append("event_type=?")
+        params.append(event_type)
+    if keyword:
+        where.append("message LIKE ?")
+        params.append(f"%{keyword}%")
     if where:
         sql += " WHERE " + " AND ".join(where)
     sql += " ORDER BY id DESC LIMIT ?"
     params.append(int(limit))
     return [dict(r) for r in conn.execute(sql, params)]
+
+
+def activity_types(conn: sqlite3.Connection) -> list[str]:
+    """库里出现过的活动类型，给界面的筛选下拉用。"""
+    return [str(r[0]) for r in conn.execute(
+        "SELECT DISTINCT event_type FROM activity_log "
+        "WHERE event_type IS NOT NULL AND event_type<>'' ORDER BY event_type")]
+
+
+def clear_activity(conn: sqlite3.Connection) -> int:
+    """清空活动日志（只删这张表，不碰任何文件与其它表）。返回删除条数。"""
+    with conn:
+        cur = conn.execute("DELETE FROM activity_log")
+    return int(cur.rowcount or 0)
 
 
 # ---------------------------------------------------------------- 受管文件清单（P5）

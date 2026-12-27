@@ -36,7 +36,7 @@ def main() -> int:
     # ── A. schema v5
     with tempfile.TemporaryDirectory() as tmp:
         conn = db.open_db(Path(tmp) / "a.db")
-        check("A1 新库版本 = 5", db.schema_version(conn) == 5, str(db.schema_version(conn)))
+        check(f"A1 新库版本 = {db.SCHEMA_VERSION}", db.schema_version(conn) == db.SCHEMA_VERSION, str(db.schema_version(conn)))
         cols = {r[1] for r in conn.execute("PRAGMA table_info(source)")}
         check("A2 source 有 check_interval_seconds", "check_interval_seconds" in cols)
         conn.close()
@@ -63,7 +63,7 @@ def main() -> int:
         conn = db.open_db(path)
         got = conn.execute("SELECT check_interval_seconds FROM source WHERE id='old1'").fetchone()[0]
         check("A3 v4 老库升级后默认间隔 0（行为不变）", got == 0, str(got))
-        check("A4 升级后版本 = 5", db.schema_version(conn) == 5)
+        check(f"A4 升级后版本 = {db.SCHEMA_VERSION}", db.schema_version(conn) == db.SCHEMA_VERSION)
         conn.close()
 
     # ── B. upsert 写入与回读
