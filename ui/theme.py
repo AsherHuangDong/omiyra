@@ -37,7 +37,10 @@ DEEP_2 = "#0C1524"         # 品牌条下沿压深一档（分隔线）
 BRAND = "#2A4C86"          # 强调：主按钮底、选中强调、标签选中字
 BRAND_HOVER = "#33599A"
 BRAND_PRESS = "#1F3A6B"
-BRAND_SOFT = "#E6ECF7"     # 浅蓝底：选中行、徽标
+BRAND_SOFT = "#E6ECF7"     # 浅蓝底：悬停底、徽标
+# 表格选中行要一眼看出来：BRAND_SOFT 在近白底上太淡（用户反馈"列表没有选中状态"），
+# 单独给一档更实的蓝，只用于 Treeview 的 selected 与 sel tag
+SELECT_BG = "#C9DAF0"
 
 CANVAS = "#EEF1F6"         # 窗口背景（冷灰白）
 SURFACE = "#FAFBFD"        # 内容面：表格、日志、输入框
@@ -356,7 +359,7 @@ def apply(root: tk.Misc) -> Metrics:
                     foreground=INK, rowheight=px(root, m.row_h), borderwidth=0,
                     relief="flat", font=body)
     style.map("Treeview",
-              background=[("selected", BRAND_SOFT)],
+              background=[("selected", SELECT_BG)],
               foreground=[("selected", INK)])
     style.configure("Treeview.Heading", background=SURFACE, foreground=INK_DIM,
                     relief="flat", borderwidth=0,

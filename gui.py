@@ -363,17 +363,8 @@ class App:
         self.btn_logdir.pack(side="right")
         tk.Frame(trow, width=1, background=T.LINE).pack(side="right", fill="y",
                                                         padx=(0, m.gap))
-        # 提示拆成三段：中间的「右键」做成键帽，否则这两个字混在灰字里没人看见。
-        # 契约测试断言的是三段文本拼起来含"右键"（见 .work/test_t1_ui.py t_row_menu）。
-        self.row_hint = tk.Frame(trow, background=T.SURFACE)
-        self.row_hint.pack(side="right", padx=(0, m.gap))
-        self.row_hint_a = tk.Label(self.row_hint, text="选中一行后", background=T.SURFACE,
-                                   foreground=T.INK_DIM, font=small)
-        self.row_hint_kbd = ui_w.kbd(self.row_hint, "右键")
-        self.row_hint_b = tk.Label(self.row_hint, text="可编辑 / 移除", background=T.SURFACE,
-                                   foreground=T.INK_DIM, font=small)
-        for w in (self.row_hint_a, self.row_hint_kbd, self.row_hint_b):
-            w.pack(side="left", padx=(0, T.px(self.root, 4)))
+        # 「选中一行后 [右键] 可编辑 / 移除」这句提示已撤掉（用户要求不展示）：
+        # 右键能力本身还在，清单页页脚也还写着这一句，工具栏不再占这段宽度。
 
         # 左侧：媒体库 / 添加 / 追更 三组，用竖线分开（组标题文字不做——窄窗会挤）
         self.btn_scan = self._tool_button(trow, "扫描成片库", "scan", self.scan_library)
@@ -440,6 +431,13 @@ class App:
         self._build_rule_tab()
         self._build_task_tab()
         self._sync_buttons(False)
+        # 所有表格统一挂"选中行高亮"：Treeview 的 selected 底色会被行 tag 的状态色盖掉，
+        # 只靠 style.map 是看不见的（ui_w.watch_selection 里有详细说明）
+        for name in ("tree", "lib_tree", "src_tree", "rule_tree", "task_tree",
+                     "ev_tree", "act_tree", "res_tree", "hist_tree"):
+            widget = getattr(self, name, None)
+            if isinstance(widget, ttk.Treeview):
+                ui_w.watch_selection(widget)
         tabs = {"overview": self.tab_overview, "list": self.tab_list,
                 "monitor": self.tab_monitor, "history": self.tab_history,
                 "library": self.tab_library, "source": self.tab_source,
@@ -2800,7 +2798,10 @@ class App:
     def setup_daily(self) -> None:
         # 计划任务实际在跑的时间才是真相：设置被旧进程盖回去过，这里也自愈回真实时间
         current = query_task_time() or self.cfg["settings"].get("daily_time") or "09:00"
-        value = SimpleAsk(self.root, "每日定时", "每天几点自动检查？（24 小时制，例如 09:00）", current)
+        # `SimpleAsk` 的构造返回的是对话框对象本身（值在 `.value` 上），
+        # 原来这里直接拿对象去 `.strip()`，抛 AttributeError 被 Tk 吞掉 —— 点「更改」等于没反应
+        value = SimpleAsk(self.root, "每日定时",
+                          "每天几点自动检查？（24 小时制，例如 09:00）", current).value
         if value is None:
             return
         value = value.strip()
@@ -3209,21 +3210,8 @@ class App:
             # 停止按钮禁用时换成灰图标（PhotoImage 不能染色）
             self.btn_stop.configure(
                 image=self._btn_stop_img_on if running else self._btn_stop_img_off)
-        # 运行中清单不能改：右键菜单弹出时会按 running_pid 再判一次，
-        # 这里把右侧提示改成对应文案，让人知道为什么菜单里是灰的。
-        self._set_row_hint(running)
-
-    def _set_row_hint(self, running: bool) -> None:
-        """改写工具栏右侧那句提示（三段：文字 + 「右键」键帽 + 文字）。"""
-        with contextlib.suppress(Exception):
-            if running:
-                self.row_hint_a.configure(text="任务正在运行，清单暂时不能改")
-                self.row_hint_kbd.pack_forget()
-                self.row_hint_b.configure(text="")
-            else:
-                self.row_hint_a.configure(text="选中一行后")
-                self.row_hint_kbd.pack(side="left", padx=(0, ui_theme.px(self.root, 4)))
-                self.row_hint_b.configure(text="可编辑 / 移除")
+        # 运行中清单不能改：右键菜单弹出时会按 running_pid 再判一次（菜单项直接灰掉），
+        # 不需要再额外写一行提示——工具栏那句已按用户要求撤掉。
 
     # ------------------------------------------------------------------ 日志
     def _tail_log(self, first: bool = False) -> None:

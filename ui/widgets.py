@@ -221,6 +221,50 @@ def _icon(parent: tk.Misc, name: str, color: str = "ink"):
         return None
 
 
+def watch_selection(tree: ttk.Treeview, bg: str | None = None) -> None:
+    """给表格的选中行加一层"看得见"的高亮。
+
+    为什么不能只靠 `style.map("Treeview", background=[("selected", ...)])`：
+    行上一旦挂了带 `background` 的 tag（`ok_row` / `bad_row` 这类状态色），
+    整行底色就被 tag 吃掉，`selected` 状态色根本显示不出来——用户看到的就是
+    "列表点了没有选中状态"。这里在选中的那一行**追加**一个 `sel` tag
+    （Tk 里 tags 越靠后优先级越高），用它盖住状态底色。
+    """
+    key = "sel"
+    color = bg or T.SELECT_BG
+    tree.tag_configure(key, background=color, foreground=T.INK)
+    prev = {"iid": ""}
+
+    def _restore(iid: str) -> None:
+        if not iid:
+            return
+        try:
+            tags = [t for t in tree.item(iid, "tags") if t != key]
+            tree.item(iid, tags=tuple(tags))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _sync(_event=None) -> None:
+        sel = tree.selection()
+        cur = sel[0] if sel else ""
+        old = prev["iid"]
+        if old and old != cur:
+            _restore(old)
+        if cur:
+            try:
+                tags = [t for t in tree.item(cur, "tags") if t != key]
+                tree.item(cur, tags=tuple(tags) + (key,))
+            except Exception:  # noqa: BLE001
+                pass
+        prev["iid"] = cur
+
+    tree.bind("<<TreeviewSelect>>", _sync, add="+")
+    tree.bind("<ButtonRelease-1>", _sync, add="+")
+    for seq in ("<KeyRelease-Up>", "<KeyRelease-Down>", "<KeyRelease-Home>",
+                "<KeyRelease-End>", "<KeyRelease-Prior>", "<KeyRelease-Next>"):
+        tree.bind(seq, _sync, add="+")
+
+
 def paint_tree_tags(tree: ttk.Treeview) -> None:
     """统一表格的状态着色：浅底 + 深字（不再整行改字色）。"""
     for key, bg in T.STATUS_BG.items():
