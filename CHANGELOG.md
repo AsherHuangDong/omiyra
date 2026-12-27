@@ -1,5 +1,30 @@
 # 更新记录
 
+## v1.5.0（2026-12-27 · U3 自动检查的开关与活动流 + 修复测试覆盖真实数据）
+
+### 修复（重要）
+- **`tests/test_p7_gate.py` 会覆盖真实数据**：它跑真 `run_all(dry_run=True)`，而 `run_all`
+  收尾会 `save_config` / `save_state`，落点是工程根的真实文件。实测把
+  `watchlist.json`（134 条）覆盖成 8 条 `example.com` 假条目、把 `state.json`
+  的 132 条进度写成空。现在把 `save_config` / `save_state` / `append_run_record` /
+  `gc_work_dir` 四个写盘动作在用例里打桩，跑测试不再碰任何真实数据。
+  （受影响的数据已从装机目录的安装器备份恢复，sha256 校验一致。）
+- 全量测试 + 8 个 UI 契约连跑，六个数据文件（watchlist / state / runs / progress /
+  check_cache / library.db）的 sha256 全部不变。
+
+### 新增
+- 设置页新增「按来源间隔自动检查」勾选（写 `settings.auto_source_check`，缺省勾上）；
+  关掉后整条自动检查链路不动。
+- 自动检查改为「有变化才记」：状态变化（失败/恢复）或真的发现新内容才写一条
+  `activity_log`，常态「检查了没问题」零噪音。判定抽成 `engine/source_events.py`
+  （纯函数），新增条数由 `_count_new_discovered` 在 upsert 前按 id 查库得出。
+- `tests/test_source_events.py`（31 项）。
+
+### 真机验证
+真实库「柚子短剧」临时设 900 秒 + 模拟上次失败 → 启动客户端 → 一次自动检查成功，
+写入 `自动检查「柚子短剧」恢复正常（取到 1 条）`，总览页可见；再等 75 秒无第二条、
+未到期不重复检查。验证后间隔改回 0、验证记录已删。
+
 ## v1.4.0（2026-12-27 · U2 来源级周期检查）
 
 来源终于能各自定"多久查一次"（FRS §5 的 `check_interval_seconds`）。**默认行为零变化**：

@@ -62,12 +62,13 @@
 │                            backup.py（索引库备份恢复）、managed.py（受管文件清单）、
 │                            overview.py（U1 总览页只读聚合：媒体库/任务/活动/来源/清单/规则）、
 │                            sources_due.py（U2 来源到期判定：间隔/下次检查/到期待查）、
+│                            source_events.py（U3 自动检查"要不要记一条活动"的判定）、
 │                            preflight.py（环境体检）、__init__.py
-├── tests/          12 文件 345 项：test_phase01(27) / test_seg_cache(15) /
-│                            test_repository(31) / test_p2_migration(25) /
-│                            test_p3_sources_rules(53) / test_p4_tasks(51) /
-│                            test_p4_engine_wiring(4) / test_p5_files(81) / test_p7_gate(7) /
-│                            test_ui_overview(20) / test_ui_sources_due(31)
+├── tests/          12 文件：test_phase01 / test_seg_cache / test_repository /
+│                            test_p2_migration / test_p3_sources_rules / test_p4_tasks /
+│                            test_p4_engine_wiring / test_p5_files / test_p7_gate /
+│                            test_ui_overview / test_ui_sources_due / test_source_events
+│                            （2026-12-27 实测 12 套逐套 exit=0；跑完六个数据文件 sha256 不变）
 ├── .work/           验证脚本与截图（不入库）
 ├── library.db       SQLite 索引（gitignore，删了只丢索引与任务历史）
 ├── backups/         索引库与清单的备份（gitignore，最多 10 份）

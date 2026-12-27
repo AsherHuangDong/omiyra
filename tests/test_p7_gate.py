@@ -135,6 +135,13 @@ def test_index_db_lives_in_data_dir() -> None:
 
 
 def _run_check_peak(sources: list[str]) -> int:
+    """跑一遍 `run_all(dry_run=True)`，返回同源并发峰值。
+
+    **必须把写盘动作全部关掉**：`run_all` 内部有 `save_config(cfg)`（对账/补齐候选源时），
+    不隔离的话它会把这里造的 8 条 `example.com` 假条目整份写进真实的 `watchlist.json`。
+    这在 2026-12-27 19:30 真实发生过一次（134 条清单被覆盖成 8 条假数据，靠安装器备份才恢复），
+    所以这里显式打桩：`save_config` 不落盘、`gc_work_dir` 不扫开发目录。
+    """
     with tempfile.TemporaryDirectory() as tmp:
         cfg = core.default_config()
         cfg["settings"]["material_dir"] = tmp
@@ -159,14 +166,26 @@ def _run_check_peak(sources: list[str]) -> int:
             return {"id": item["id"], "name": item["name"], "status": "ok",
                     "message": "", "new": 0, "have": 0, "latest": 0}
 
-        old, old_prefetch = core.run_item, core.prefetch_details
+        saved = {"run_item": core.run_item, "prefetch_details": core.prefetch_details,
+                 "save_config": core.save_config, "save_state": core.save_state,
+                 "append_run_record": core.append_run_record,
+                 "gc_work_dir": core.gc_work_dir}
         core.run_item = fake_run_item
         core.prefetch_details = lambda *a, **k: None
+        core.save_config = lambda *a, **k: None            # 绝不写真实清单
+        core.save_state = lambda *a, **k: None             # 绝不清真实进度（items 会变成空）
+        core.append_run_record = lambda *a, **k: None      # 绝不往运行历史里塞假记录
+        core.gc_work_dir = lambda *a, **k: None            # 绝不扫开发目录
         try:
             core.run_all(cfg, {"items": {}}, lambda *_a, **_k: None, dry_run=True,
                          board=FakeBoard(), recorder=None)
         finally:
-            core.run_item, core.prefetch_details = old, old_prefetch
+            core.run_item = saved["run_item"]
+            core.prefetch_details = saved["prefetch_details"]
+            core.save_config = saved["save_config"]
+            core.save_state = saved["save_state"]
+            core.append_run_record = saved["append_run_record"]
+            core.gc_work_dir = saved["gc_work_dir"]
         return live["peak"]
 
 

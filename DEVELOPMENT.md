@@ -29,7 +29,7 @@ tests/                九套测试
 docs/                 10 份规范 + 各阶段方案与审查报告
 ```
 
-## 3. 测试（九套，294 项）
+## 3. 测试（十二套，全部 exit=0）
 
 ```powershell
 $py = 'C:\Users\黄东\AppData\Local\Programs\Python\Python312\python.exe'
@@ -42,11 +42,24 @@ $py = 'C:\Users\黄东\AppData\Local\Programs\Python\Python312\python.exe'
 & $py tests\test_p4_engine_wiring.py   # 4
 & $py tests\test_p5_files.py           # 81
 & $py tests\test_p7_gate.py            # 7（同源闸门 / 并发检查 / 索引库路径）
+& $py tests\test_ui_overview.py        # 20（U1 总览页聚合）
+& $py tests\test_ui_sources_due.py     # 31（U2 来源间隔与到期口径）
+& $py tests\test_source_events.py      # 31（U3 自动检查的活动流判定）
 ```
 
 `tests/test_p7_gate.py` 里的"索引库跟着数据目录走"是给打包版兜底的回归：
 `storage/database.py` 的默认路径必须等于 `core.TOOL_DIR/library.db`，不能落到 `_internal\`。
 界面逻辑（设置校验、任务页重试分支）用 `.work/test_p7_ui.py` 离线跑，不并入版本库。
+
+**测试绝不许碰真实数据**（2026-12-27 踩过）：任何会调用 `run_all` 的用例，必须把
+`save_config` / `save_state` / `append_run_record` / `gc_work_dir` 打桩 —— 否则它会把用例
+自己造的假条目整份写进工程根的 `watchlist.json`（实测把 134 条真实清单覆盖成 8 条
+`example.com` 假数据），并清空 `state.json` 的 132 条进度。跑完用 sha256 对一遍：
+
+```powershell
+Get-ChildItem watchlist.json,state.json,runs.json,progress.json,check_cache.json,library.db |
+    Get-FileHash    # 跑测试前后必须一模一样
+```
 
 用 `VIDEO_UPDATER_TASKS` 指向临时目录做数据隔离；不要在测试里删真实素材。
 改完先 `& $py -m compileall -q <改过的文件>`，再跑受影响的那几套。

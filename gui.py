@@ -37,6 +37,7 @@ import adapters.sources as src_adapters
 from adapters.sources import base as src_base
 from engine import rule_engine as rules_eng
 from engine import sources_due as due_mod
+from engine import source_events as src_events
 # 界面层：颜色/字号/间距令牌与全部 ttk 样式都收在 ui.theme 里（A 方案·渐进换皮）
 from ui import theme as ui_theme
 from ui import widgets as ui_w
@@ -1621,9 +1622,13 @@ class App:
                            items: list, auto: bool = False) -> None:
         self._src_checking.discard(sid)
         written = 0
+        new_count = 0
+        src_name = ""
         with contextlib.suppress(Exception):
             conn = db_lib.open_db()
             try:
+                before = db_lib.get_source(conn, sid) or {}
+                src_name = str(before.get("name") or "")
                 rows = []
                 for it in items or []:
                     try:
@@ -1631,9 +1636,19 @@ class App:
                     except Exception:  # noqa: BLE001 - 单条错不影响别的
                         continue
                 if rows:
+                    new_count = self._count_new_discovered(conn, rows)
                     db_lib.upsert_discovered_many(conn, rows)
                     written = len(rows)
                 db_lib.record_source_check(conn, sid, status, err, note)
+                # U3：自动检查只在"状态变了"或"真发现了新内容"时写一条活动。
+                # 每 15 分钟一条"检查了没问题"会把总览页的最近活动挤满。
+                if auto:
+                    ev = src_events.check_event(before.get("status") or "", status,
+                                                new_count, src_name, err or note)
+                    if ev:
+                        db_lib.append_activity(conn, ev["level"], ev["event_type"],
+                                               ev["message"], "source", sid,
+                                               {"status": status, "new": new_count})
             finally:
                 conn.close()
         self.refresh_sources()
@@ -1642,7 +1657,27 @@ class App:
         self.src_hint_var.set(
             ("自动" if auto else "") + f"检查完成：{head}"
             + (f"（{detail}）" if detail else "")
-            + (f"，新内容 {written} 条已写进索引库" if written else ""))
+            + (f"，新内容 {new_count} 条已写进索引库" if new_count
+               else (f"，{written} 条已刷新索引库" if written else "")))
+
+    @staticmethod
+    def _count_new_discovered(conn, rows: list) -> int:
+        """这一批里有多少条是索引库里还没有的（新增，而非更新）。
+
+        `upsert_discovered_many` 只回"写了多少条"，分不出新增/更新；
+        这里先查一次已有 id。单次检查的条目数是个位数到几十，一次 IN 就够。
+        """
+        ids = [str(r.get("id") or "") for r in rows]
+        ids = [i for i in ids if i]
+        if not ids:
+            return 0
+        have: set[str] = set()
+        for start in range(0, len(ids), 400):        # SQLite 变量上限 999，留点余量
+            chunk = ids[start:start + 400]
+            marks = ",".join("?" * len(chunk))
+            have |= {str(r[0]) for r in conn.execute(
+                f"SELECT id FROM discovered_item WHERE id IN ({marks})", chunk)}
+        return len([i for i in ids if i not in have])
 
     # ---------------------------------------------------------------- 规则页（P3）
     def _build_rule_tab(self) -> None:
@@ -3507,6 +3542,16 @@ class SettingsDialog:
         self.checksum_var = tk.BooleanVar(value=bool(s.get("checksum_output")))
         ttk.Checkbutton(right, text="计算新成片的 SHA256（更稳，但每集要多读一遍）",
                         variable=self.checksum_var).grid(row=r, column=0, columnspan=2, sticky="w")
+        r += 1
+        # U3：U2 加的自动检查原来是只写配置文件的总开关，摆到界面上
+        self.auto_src_var = tk.BooleanVar(value=bool(s.get("auto_source_check", True)))
+        ttk.Checkbutton(right, text="按来源间隔自动检查（客户端开着才生效）",
+                        variable=self.auto_src_var).grid(row=r, column=0, columnspan=2,
+                                                         sticky="w", pady=(6, 2))
+        ttk.Label(right, text="只查「来源」页里设了间隔的；间隔默认「不单独检查」，所以勾着也"
+                             "不会多联网。发现新内容或状态变了才记一条活动。",
+                  style="Hint.TLabel", wraplength=300).grid(row=r + 1, column=0,
+                                                            columnspan=2, sticky="w")
 
         # ---- 底部
         foot = ttk.Frame(self.win, padding=(16, 0, 16, 14))
@@ -3564,6 +3609,7 @@ class SettingsDialog:
         s["purge_recycle_bin"] = bool(self.purge_bin_var.get())
         s["purge_own_videos"] = bool(self.purge_own_var.get())
         s["checksum_output"] = bool(self.checksum_var.get())
+        s["auto_source_check"] = bool(self.auto_src_var.get())
         s.update(nums)
         try:
             repo.save_config(self.cfg)
