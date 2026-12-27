@@ -39,6 +39,7 @@ from engine import rule_engine as rules_eng
 from engine import recovery as recovery_mod
 from engine import sources_due as due_mod
 from engine import source_events as src_events
+from engine import audit as audit_engine
 # 界面层：颜色/字号/间距令牌与全部 ttk 样式都收在 ui.theme 里（A 方案·渐进换皮）
 from ui import theme as ui_theme
 from ui import widgets as ui_w
@@ -1073,28 +1074,39 @@ class App:
 
         bar, inner = ui_w.toolbar(page)
         bar.pack(fill="x")
+        # 这一页有八个按钮，1180 宽一行放不下——v1.9.0 加「库体检」后右侧三个直接被裁掉半个。
+        # 拆两行：第一行是"看一眼"的（刷新/人工处理/刷新日志/库体检），
+        # 第二行才是"会动东西"的（重试、取消、受管文件、恢复、备份）。功能一个没少，也不藏进下拉。
         self._tool_button(inner, "刷新", "scan", self.refresh_tasks).pack(side="left")
         self._tool_button(inner, "人工处理", "info", self.show_recovery).pack(
             side="left", padx=(ui_theme.px(page, 8), 0))
         self._tool_button(inner, "刷新日志", "clock", self.refresh_activity).pack(
             side="left", padx=(ui_theme.px(page, 8), 0))
-        # 选中一条子任务 → 只重跑那一部剧；整轮要停就点「取消这轮」（和运行监控的停止是同一动作）
+        # 库体检：拿清单和磁盘上真实成片逐个对一遍。只读，不动文件。
+        # 放在任务页是因为它和"需要人工处理"是同一类事——先看清哪里不对，再决定动不动。
         ui_w.group_sep(inner, padx=ui_theme.px(page, 8))
-        self.btn_task_retry = self._tool_button(inner, "重试选中", "play",
-                                                self.retry_selected_task)
-        self.btn_task_retry.pack(side="left")
-        # 取消用危险样式：它会让这一轮停下来，不能和"重试"长得一样
-        self.btn_task_cancel = self._tool_button(
-            inner, "取消这轮", "stop", self.cancel_current_run,
-            style="Stop.TButton", color="danger")
-        self.btn_task_cancel.pack(side="left", padx=(ui_theme.px(page, 6), 0))
-        # P5：备份入口放在这里——它和"需要人工处理的文件"是同一类事（数据安全）。
-        # 文案特意短：这一行右侧要塞三个按钮，窗口 1180 宽时"备份索引与清单"会被裁成"□受"
+        self.btn_audit = self._tool_button(inner, "库体检", "info", self.audit_library_async)
+        self.btn_audit.pack(side="left")
+        self._auditing = False
+        # P5：备份入口和"需要人工处理的文件"是同一类事（数据安全），放第一行右端
         self._tool_button(inner, "备份索引", "folder", self.backup_index).pack(side="right")
         self._tool_button(inner, "恢复备份", "clock", self.restore_index).pack(
             side="right", padx=(0, ui_theme.px(page, 8)))
         self._tool_button(inner, "受管文件", "folder", self.show_managed).pack(
             side="right", padx=(0, ui_theme.px(page, 8)))
+
+        row2 = tk.Frame(bar, background=ui_theme.SURFACE)
+        row2.pack(fill="x", padx=ui_theme.px(page, 16), pady=(0, ui_theme.px(page, 6)))
+        # 选中一条子任务 → 只重跑那一部剧；整轮要停就点「取消这轮」（和运行监控的停止是同一动作）
+        self.btn_task_retry = self._tool_button(row2, "重试选中", "play",
+                                                self.retry_selected_task)
+        self.btn_task_retry.pack(side="left")
+        # 取消用危险样式：它会让这一轮停下来，不能和"重试"长得一样
+        self.btn_task_cancel = self._tool_button(
+            row2, "取消这轮", "stop", self.cancel_current_run,
+            style="Stop.TButton", color="danger")
+        self.btn_task_cancel.pack(side="left", padx=(ui_theme.px(page, 6), 0))
+
         # 说明文字原来塞在工具栏左段尾巴上，窗口一窄就把按钮挤变形，挪到页脚。
         # 用 side="bottom" 且必须在两个 expand 容器之前 pack：pack 按调用顺序
         # 分配空间，后 pack 的固定高度控件会被 expand 兄弟压成 0~1 像素。
@@ -1233,6 +1245,66 @@ class App:
         if obj is not None:
             with contextlib.suppress(Exception):
                 obj.close()
+
+    def audit_library_async(self, probe: bool = True) -> None:
+        """库体检：清单记着的集数 vs 磁盘上真实成片，只读。
+
+        为什么要后台线程：133 条要挨个起 ffprobe 读时长，快也要几分钟；
+        放在界面线程里窗口会假死。probe_duration 已带 CREATE_NO_WINDOW，
+        不会像 v1.8.8 前那样一条闪一下黑框。
+
+        `probe=False` 只查结构与体积（秒回），自动测试走这条路。
+        """
+        if self._auditing:
+            return
+        self._auditing = True
+        self.btn_audit.configure(state="disabled")
+        self.task_hint_var.set("正在体检清单与磁盘上的成片…（逐条读时长，可能要一两分钟）")
+        cfg = self.cfg
+
+        def work() -> None:
+            res = None
+            path = None
+            err = ""
+            try:
+                res = audit_engine.audit(cfg, probe=probe)
+                text = audit_engine.render(res)
+                core.LOG_DIR.mkdir(parents=True, exist_ok=True)
+                path = core.LOG_DIR / f"library-audit-{datetime.now():%Y%m%d-%H%M%S}.md"
+                path.write_text(text, encoding="utf-8")
+            except Exception as exc:  # noqa: BLE001
+                err = f"{type(exc).__name__}: {exc}"
+            self.root.after(0, lambda: self._on_audit_done(res, err, path))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_audit_done(self, res, err: str, path) -> None:
+        self._auditing = False
+        self.btn_audit.configure(state="normal")
+        if err or res is None:
+            self.task_hint_var.set(f"体检失败：{err}")
+            messagebox.showerror(APP_TITLE, f"体检失败：{err}", parent=self.root)
+            return
+        line = audit_engine.summary_text(res)
+        self.task_hint_var.set(f"{line} · 报告已存到 logs\\{Path(path).name}")
+        # 按类别列个计数，点开就能判断要不要动手
+        counts: dict[str, int] = {}
+        for p in res["problems"]:
+            counts[p["kind"]] = counts.get(p["kind"], 0) + 1
+        rows = [f"{audit_engine.TITLES.get(k, k)}：{v} 条"
+                for k, v in sorted(counts.items(),
+                                   key=lambda kv: audit_engine.ORDER.index(kv[0])
+                                   if kv[0] in audit_engine.ORDER else 99)]
+        detail = [line, ""]
+        detail.extend(rows)
+        if res["orphans"]:
+            detail.append(f"没人认领的成片：{len(res['orphans'])} 个")
+        detail.append("")
+        detail.append("只读检查，没有改清单、没有动视频。")
+        if messagebox.askyesno(APP_TITLE, "\n".join(detail) + "\n\n打开报告看看？",
+                               parent=self.root):
+            with contextlib.suppress(Exception):
+                os.startfile(str(path))
 
     def refresh_tasks(self) -> None:
         """从库里读最近的任务，按时间倒序铺到列表里。"""

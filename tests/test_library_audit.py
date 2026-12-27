@@ -13,9 +13,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "tools"))
 
-import audit_library as audit_mod  # noqa: E402
+from engine import audit as audit_mod  # noqa: E402
 
 fails: list[str] = []
 
@@ -83,7 +82,7 @@ with tempfile.TemporaryDirectory() as tmp:
     cfg = {"settings": {"library_dir": str(lib)}, "items": items}
     (base / "watchlist.json").write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
 
-    res = audit_mod.audit(base, probe=False)
+    res = audit_mod.audit(cfg, probe=False, label=str(base))
     kinds = {}
     for p in res["problems"]:
         kinds.setdefault(p["kind"], []).append(p)
@@ -111,6 +110,12 @@ with tempfile.TemporaryDirectory() as tmp:
     check("结论里给出问题数", "处需要留意" in text)
     check("每类都有小标题", "### 季号不符" in text)
     check("写明只读", "没有改清单" in text)
+
+    print("[5] 一行结论（界面用）")
+    line = audit_mod.summary_text(res)
+    check("结论里带条数与硬性问题数", "体检了 11 条" in line and "硬性问题" in line, line)
+    check("提示项单独计数、不混进硬性", "提示" in line, line)
+    check("列出没人认领的成片数", "没人认领的成片 1 个" in line, line)
 
 print()
 if fails:
