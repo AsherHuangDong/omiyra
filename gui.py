@@ -247,6 +247,10 @@ class App:
         self.root = root
         self.initial_tab = initial_tab
         self.cfg = repo.load_config()
+        # 历史脏数据：早期「接着往后续集」不校验季号，第 2 季条目被绑到第 1 季的成片，
+        # 集数虚高后永远「已最新」。启动时断开这种错绑（只改这一项，别的不动）。
+        if core.detach_wrong_season_items(self.cfg):
+            repo.save_config(self.cfg, keep_disk_settings=True)
         self.state = repo.load_state()
         self.log_path: Path | None = None
         self.log_offset = 0
@@ -2603,6 +2607,8 @@ class App:
             return
         dlg = ItemDialog(self.root, item, self.cfg)
         if dlg.result:
+            # 改过季号的话，原来那条成片可能已经不是这一季的了，顺手断开
+            core.detach_wrong_season_items(self.cfg)
             repo.save_config(self.cfg, keep_disk_settings=True)
             self.refresh_table()
 
@@ -3976,23 +3982,40 @@ class SmartAddDialog:
             note = "；".join(res.get("notes") or []) or "哪里都没搜到"
             self.status.configure(text=f"没找到（{note}）")
             self._show_empty(True, "没搜到", note)
-        if self.local:
+        typed = self.name_var.get().strip()
+        typed_season = core.season_from_name(typed) or 1
+        file_season = int((self.local or {}).get("season") or 1)
+        if self.local and file_season == typed_season:
+            # 两边版本写法不一致（一边写了 2048版/51版，一边没写）时给一句提醒：
+            # 可能是同一部，也可能是同名另一版，勾之前自己确认一下。
+            _fbase, file_tag = core.split_title_tag(str(self.local.get("name") or ""))
+            _tbase, typed_tag = core.split_title_tag(typed)
+            hint = " · 版本写法不同，确认是同一部再勾" if bool(file_tag) != bool(typed_tag) else ""
             self.local_lbl.configure(
                 text=f"成片库里有：{_mid_ellipsis(Path(self.local['path']).name, 34)}"
-                     f"（到第 {self.local['end']} 集）")
+                     f"（到第 {self.local['end']} 集）{hint}")
             self.chk_local.configure(state="normal")
             self.local_var.set(True)
+        elif self.local:
+            # 成片库里只有别的季的成片：第 1 季的 15 集不是第 2 季的进度，不能勾
+            self.local_lbl.configure(
+                state="normal",
+                text=f"成片库里只有第 {file_season} 季的："
+                     f"{_mid_ellipsis(Path(self.local['path']).name, 28)}"
+                     f"（到第 {self.local['end']} 集）—— 不是这一季，不沿用")
+            self.chk_local.configure(state="disabled")
+            self.local_var.set(False)
         else:
             self.local_lbl.configure(text="成片库里没找到同名旧成片，将从第 0 集开始新建")
         # 清单里已经有的，搜出来就说清楚，别让人加完才被拦
-        dup, _score = core.find_same_item(self.cfg, self.name_var.get().strip())
+        dup, _score = core.find_same_item(self.cfg, typed)
         if dup:
             have = int(dup.get("have_upto") or 0)
+            state_text = f"本地已到第 {have} 集" if have else "本地还没有集数"
             self.status.configure(
-                text=f"⚠ 清单里已经有「{dup.get('name')}」（本地第 {have} 集），"
+                text=f"⚠ 清单里已经有「{dup.get('name')}」（{state_text}），"
                      f"添加会直接追更这一条，不会重复建")
         else:
-            typed = self.name_var.get().strip()
             near, near_score = core.find_similar_item(self.cfg, typed)
             if near:
                 # 走到这里的只剩「同一季、版本写法不同或一方没写版本」那种（不同版、
@@ -4021,16 +4044,19 @@ class SmartAddDialog:
             item["source_id"] = cand.get("source") or "youzi"
             item["url"] = cand.get("url") or ""
             item["note"] = "从聚合影库搜到"
+        want_season = core.season_from_name(title) or 1
+        item["season"] = want_season
         if self.local_var.get() and self.local:
-            item["merged_file"] = self.local["path"]
-            item["have_upto"] = int(self.local.get("end") or 0)
-            item["output_dir"] = str(Path(self.local["path"]).parent)
-            # 名字里写了「第2季」就以名字为准：勾的是「接着往后续集」，续的是那一季，
-            # 不能因为旧成片文件名里没有季号就把整条按第 1 季去追。
-            item["season"] = (core.season_from_name(title)
-                              or int(self.local.get("season") or 1))
-        else:
-            item["season"] = core.season_from_name(title) or 1
+            file_season = int(self.local.get("season") or 1)
+            if file_season == want_season:
+                item["merged_file"] = self.local["path"]
+                item["have_upto"] = int(self.local.get("end") or 0)
+                item["output_dir"] = str(Path(self.local["path"]).parent)
+            else:
+                # 季号对不上的旧成片绝不能当本条进度：第 1 季的 15 集不是第 2 季的
+                # 15 集，认了就会被源上只有 12 集的第 2 季判成「已最新」，永远不更新。
+                item["note"] = (f"{item.get('note') or ''}｜成片库里的旧成片是第 "
+                                f"{file_season} 季，未沿用，从第 0 集开始")
         self.result = item
         self._close()
 

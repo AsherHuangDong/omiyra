@@ -187,6 +187,12 @@ def main(argv=None) -> int:
 
     cfg = core.load_config()
 
+    # 记得住的老坑：第 2 季条目被错绑到第 1 季成片，集数虚高后永远「已最新」。
+    # 界面启动会修一次；这里再兜一次，保证无人值守（计划任务 --engine）也不会带着脏数据跑。
+    if core.detach_wrong_season_items(cfg, log=log):
+        core.save_config(cfg, keep_disk_settings=True)
+        log("季号对不上的旧成片已断开，相关条目从第 0 集重新追。")
+
     if args.install_purge_task:
         ok, message = core.register_purge_task()
         log(message)

@@ -4792,18 +4792,60 @@ def normalize_chat_ref(raw: str) -> str:
 
 def find_local_movie(name: str, cfg: dict,
                      say: Optional[Callable] = None) -> Optional[dict]:
-    """成片库里有没有同一部剧的旧成片（有就带上路径和集数，接着往后续集）。"""
+    """成片库里有没有同一部剧、同一季的旧成片（有就带上路径和集数，接着往后续集）。
+
+    季号必须一致：第 2 季不能认第 1 季的成片。认错了会把第 1 季的 15 集当成
+    第 2 季的进度，而第 2 季源上只有 12 集 → 永远判「已最新」，再也下不来。
+    """
     library = Path(cfg["settings"].get("library_dir") or "")
     if not library.exists():
         return None
+    want_season = season_from_name(name or "") or 1
     best = None
     for row in scan_library(library):
+        if int(row.get("season") or 1) != want_season:
+            continue
         score = score_title(name, row["name"])
         if score >= 0.86 and (best is None or score > best["score"]):
             best = dict(row, score=score)
     if best and say:
         say(f"  成片库里有：{best['name']}（到第 {best['end']} 集）")
     return best
+
+
+def detach_wrong_season_items(cfg: dict, log: Optional[Callable] = None) -> list[dict]:
+    """把「条目是第 N 季、旧成片却是别的季」这种错绑断开。
+
+    早期版本点「接着往后续集」不校验季号：第 2 季条目会被绑到第 1 季的成片，
+    have_upto 直接取第 1 季的 15 集；检查时第 2 季源上只有 12 集，于是永远
+    「已最新」，第二季一集都下不来。断开后本地归 0，重新追自己的集。
+    """
+    fixed: list[dict] = []
+    for item in cfg.get("items") or []:
+        raw = str(item.get("merged_file") or "")
+        if not raw:
+            continue
+        try:
+            info = parse_merged_file(Path(raw))
+        except Exception:      # noqa: BLE001
+            continue
+        if not info:
+            continue
+        item_season = int(item.get("season") or 1)
+        file_season = int(info.get("season") or 1)
+        if file_season == item_season:
+            continue
+        old = Path(raw).name
+        item["merged_file"] = ""
+        item["output_dir"] = ""
+        item["have_upto"] = 0
+        item["note"] = (f"原成片 {old} 是第 {file_season} 季，本条是第 {item_season} 季，"
+                        f"已断开（从第 0 集重新追）")
+        fixed.append(item)
+        if log:
+            log(f"  {item.get('name')}：成片 {old} 属第 {file_season} 季，"
+                f"不是本条的第 {item_season} 季，已断开")
+    return fixed
 
 
 def _tg_search_candidates(chat: str, name: str, cfg: dict, say: Callable,
