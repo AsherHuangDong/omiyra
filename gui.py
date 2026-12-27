@@ -25,6 +25,8 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 import updater_core as core
+import storage.repository as repo
+import shared.schema as schema
 
 APP_TITLE = "视频追更管家"
 TASK_NAME = "视频追更管家"
@@ -164,8 +166,8 @@ class App:
     def __init__(self, root: tk.Tk, initial_tab: str = "monitor") -> None:
         self.root = root
         self.initial_tab = initial_tab
-        self.cfg = core.load_config()
-        self.state = core.load_state()
+        self.cfg = repo.load_config()
+        self.state = repo.load_state()
         self.log_path: Path | None = None
         self.log_offset = 0
         self.log_lines = 0
@@ -295,7 +297,7 @@ class App:
             return
         if not changes and not merged:
             return
-        core.save_config(self.cfg)
+        repo.save_config(self.cfg)
         self.refresh_table()
         bits = []
         if changes:
@@ -497,7 +499,7 @@ class App:
     def _sync_settings(self) -> None:
         self.cfg["settings"]["library_dir"] = self.library_var.get().strip()
         self.cfg["settings"]["material_dir"] = self.material_var.get().strip()
-        core.save_config(self.cfg)
+        repo.save_config(self.cfg)
 
     def pick_library(self) -> None:
         folder = filedialog.askdirectory(title="选择成片目录", initialdir=self.library_var.get() or None)
@@ -555,7 +557,7 @@ class App:
             self.cfg["items"].append(item)
             existing[key] = item
             added += 1
-        core.save_config(self.cfg)
+        repo.save_config(self.cfg)
         self.refresh_table()
         tip = f"识别 {len(found)} 部成片，新增 {added} 条。"
         if merged:
@@ -636,7 +638,7 @@ class App:
             self.start_task(check_only=False, only_id=dup["id"])
             return
         self.cfg["items"].append(new)
-        core.save_config(self.cfg)
+        repo.save_config(self.cfg)
         self.refresh_table()
         self._focus_item(new["id"])
         self.status_var.set(f"已添加「{name}」，正在检查并追更…")
@@ -651,7 +653,7 @@ class App:
             return
         dlg = ItemDialog(self.root, item, self.cfg)
         if dlg.result:
-            core.save_config(self.cfg)
+            repo.save_config(self.cfg)
             self.refresh_table()
 
     def delete_item(self) -> None:
@@ -662,7 +664,7 @@ class App:
             return
         if not messagebox.askyesno(APP_TITLE, f"从清单里删除「{item['name']}」？\n（不会删除任何视频文件）"):
             return
-        core.delete_item(item["id"], self.cfg)
+        repo.delete_item(item["id"], self.cfg)
         self.refresh_table()
 
     # ------------------------------------------------------------ 启动/停止
@@ -685,7 +687,7 @@ class App:
             merged = core.dedupe_items(self.cfg)
             changed = core.reconcile_items(self.cfg)
             if merged or changed:
-                core.save_config(self.cfg)
+                repo.save_config(self.cfg)
                 self.refresh_table()
         except Exception:  # noqa: BLE001
             pass
@@ -754,8 +756,8 @@ class App:
             return
         # 先落磁盘再回读确认：引擎收尾写回会保留磁盘 settings，不会再把它盖回旧值
         self.cfg["settings"]["daily_time"] = value
-        core.save_config(self.cfg)
-        self.cfg = core.load_config()
+        repo.save_config(self.cfg)
+        self.cfg = repo.load_config()
         real = query_task_time()
         if real and real != value:
             messagebox.showwarning(
@@ -811,7 +813,7 @@ class App:
             return
         self.cfg["settings"]["purge_task_offered"] = True
         with contextlib.suppress(Exception):
-            core.save_config(self.cfg)
+            repo.save_config(self.cfg)
         if not messagebox.askyesno(
                 "装一次自动清理",
                 "回收站里堆的垃圾（每次检查/追更产生的临时文件、豆包客户端丢进去的 json）\n"
@@ -853,7 +855,7 @@ class App:
             first_state = getattr(self, "state_sig", None) is None
             self.state_sig = state_sig
             if not first_state:
-                self.state = core.load_state()
+                self.state = repo.load_state()
                 changed = True
         for w in self.root.winfo_children():
             if isinstance(w, tk.Toplevel):   # 有对话框开着，先别换数据
@@ -870,7 +872,7 @@ class App:
         if first:
             return changed
         old_settings = self.cfg.get("settings") or {}
-        self.cfg = core.load_config()
+        self.cfg = repo.load_config()
         new_settings = self.cfg.get("settings") or {}
         # 用户正在输入框里改的路径不覆盖
         if self.library_var.get().strip() in ("", str(old_settings.get("library_dir") or "")):
@@ -907,7 +909,7 @@ class App:
         changes = core.reconcile_items(self.cfg)
         if not changes and not merged:
             return
-        core.save_config(self.cfg)
+        repo.save_config(self.cfg)
         self.refresh_table()
         bits = []
         if changes:
@@ -916,6 +918,16 @@ class App:
         if merged:
             bits.append(f"合并了 {len(merged)} 条重复条目")
         self.status_var.set("；".join(bits))
+
+    def _warn_progress_schema(self, reason: str) -> None:
+        """进度版本不匹配时，在实时日志里提示一次（不弹窗、不每 800ms 刷屏）。"""
+        if getattr(self, "_prog_warn_shown", False):
+            return
+        self._prog_warn_shown = True
+        self.log_text.configure(state="normal")
+        self.log_text.insert("end", f"[进度] 引擎与界面的进度版本对不上（{reason}），本次按日志推断显示。\n")
+        self.log_text.configure(state="disabled")
+        self.log_text.see("end")
 
     def _refresh_monitor(self) -> None:
         pid = core.running_pid()
@@ -931,6 +943,13 @@ class App:
             self.badge.configure(text="○ 空闲", foreground="#6b7280")
 
         use_prog = bool(prog.get("total")) and (not running or prog.get("pid") == pid)
+        if use_prog:
+            ok_prog, why = schema.validate_progress(prog)
+            if not ok_prog:
+                # 版本对不上时不要硬解释这份进度（否则界面会莫名其妙一片空白），
+                # 退回"从日志推断"，并只提示一次。
+                use_prog = False
+                self._warn_progress_schema(why)
         started = None
         if use_prog:
             total = int(prog.get("total") or 0)
@@ -1034,7 +1053,7 @@ class App:
         """没有 progress.json 时，用清单里「本轮已检查」的条目补出逐部结果。"""
         if not since:
             return []
-        cfg = core.load_config()
+        cfg = repo.load_config()
         out: list[dict] = []
         for it in cfg.get("items") or []:
             if not it.get("enabled"):

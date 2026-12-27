@@ -1,0 +1,41 @@
+{
+  "captured_at": "2026-12-27 16:06:33",
+  "phase": "P1-after",
+  "note": "不含剧名与站点 URL，只有计数、哈希和字段结构，避免把用户的追更内容写进公开仓库。",
+  "watchlist": {
+    "items": 134,
+    "enabled": 132,
+    "rev": 4,
+    "bytes": 130787,
+    "sha256": "7c0189eb4d59eae34751a19eba42aed1f54c2bfa6ae13246cfc9c395a272c209",
+    "kinds": {
+      "telegram": 5,
+      "youzi": 129
+    }
+  },
+  "data_files_bytes": {
+    "state.json": 21804,
+    "runs.json": 1026520,
+    "check_cache.json": 474902
+  },
+  "progress_contract": {
+    "schema_version": 1,
+    "item_fields": [
+      "code",
+      "have",
+      "id",
+      "latest",
+      "message",
+      "name",
+      "new",
+      "status"
+    ]
+  },
+  "single_item_check": {
+    "status": "ok",
+    "code": "NO_UPDATE",
+    "new": 0,
+    "have": 4,
+    "latest": 4
+  }
+}

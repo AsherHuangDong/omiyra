@@ -38,6 +38,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
+from shared import errors as errcodes
+from shared.schema import PROGRESS_SCHEMA_VERSION
+
 # --------------------------------------------------------------------------
 # 固定环境（与三个工具的实际安装位置一致）
 # --------------------------------------------------------------------------
@@ -348,6 +351,7 @@ class ProgressBoard:
         self._lock = threading.Lock()
         self._last = 0.0
         self.data = {
+            "schema_version": PROGRESS_SCHEMA_VERSION,
             "pid": os.getpid(),
             "mode": mode,
             "dry_run": bool(dry_run),
@@ -424,11 +428,15 @@ class ProgressBoard:
                 stats["skipped"] += 1
             else:
                 stats["ok"] += 1
+            message = result.get("message") or ""
             self.data["items"].append({
                 "id": result.get("id"),
                 "name": result.get("name") or "",
                 "status": status,
-                "message": result.get("message") or "",
+                "message": message,
+                # Phase 1：给每部结果补一个稳定错误码，界面可按码区分"为什么没成功"。
+                # 成功且有新集时为空串（不是错误，不需要码）。
+                "code": errcodes.classify(status, message, new),
                 "new": new,
                 # 界面要「本地到第几集 / 源上最新第几集」，两个数字都带上
                 "have": int(result.get("have") or 0),

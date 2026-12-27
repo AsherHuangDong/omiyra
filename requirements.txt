@@ -1,0 +1,8 @@
+# 己间 OMIYRA（视频追更管家）运行时依赖
+# 安装：python -m pip install -r requirements.txt
+# 说明：除下列两项外，其余全部使用 Python 3.12 标准库（含 tkinter、subprocess、hashlib 等）。
+#       外部可执行文件（ffmpeg / tdl / tgsearch / 三个本地工具）不是 pip 依赖，
+#       见 docs/DEPENDENCIES.md。
+
+requests==2.32.4
+pycryptodome==3.23.0
