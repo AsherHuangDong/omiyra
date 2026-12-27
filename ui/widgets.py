@@ -61,20 +61,34 @@ def group_sep(parent: tk.Misc, padx: int = 12) -> ttk.Separator:
 
 
 def empty_state(parent: tk.Misc, title: str, subtitle: str = "",
-                icon: int = 44, height: int = 0) -> tk.Frame:
+                icon: int = 44, height: int = 0, bg: str | None = None) -> tk.Frame:
     """空状态：品牌角线图标 + 一句主文案 + 一句次文案。
 
     调用方负责 `pack`/`place`/`pack_forget`；本函数不接管父容器布局，
     也不碰任何业务变量（安全地叠在表格或卡片上）。
+
+    `bg` 用来贴合所在容器底色：叠在白色表格上就传 SURFACE，
+    否则会出现一块突兀的米色补丁。
     """
-    box = tk.Frame(parent, background=T.CANVAS, borderwidth=0, highlightthickness=0)
-    cv = T.canvas(box, icon, icon)
-    T.draw_mark(cv, icon, T.BRAND)
-    cv.pack(pady=(0, T.px(parent, 10)))
-    tk.Label(box, text=title, background=T.CANVAS, foreground=T.INK,
+    color = bg or T.CANVAS
+    box = tk.Frame(parent, background=color, borderwidth=0, highlightthickness=0)
+    # 图标优先用品牌 PNG 缩放（线条清晰）；没有素材时才退回 Canvas 现画。
+    # 40px 上下现画的角线会糊成一个实心块，所以这里不直接用 draw_mark。
+    img = T.brand_mark(parent, icon)
+    if img is not None:
+        marks = tk.Label(box, image=img, background=color, borderwidth=0,
+                         highlightthickness=0)
+        marks.image = img
+        marks.pack(pady=(0, T.px(parent, 10)))
+    else:
+        cv = T.canvas(box, icon, icon)
+        cv.configure(background=color)
+        T.draw_mark(cv, icon, T.BRAND)
+        cv.pack(pady=(0, T.px(parent, 10)))
+    tk.Label(box, text=title, background=color, foreground=T.INK,
              font=(T.FONT_UI, 12, "bold")).pack()
     if subtitle:
-        tk.Label(box, text=subtitle, background=T.CANVAS, foreground=T.INK_DIM,
+        tk.Label(box, text=subtitle, background=color, foreground=T.INK_DIM,
                  font=(T.FONT_UI, T.SIZE_SMALL), justify="center").pack(
             pady=(T.px(parent, 4), 0))
     if height:

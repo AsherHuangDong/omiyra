@@ -499,6 +499,13 @@ class App:
         self.res_tree.pack(side="left", fill="both", expand=True)
         res_scroll.pack(side="right", fill="y")
         ui_w.paint_tree_tags(self.res_tree)
+        # 空态浮层：开在一趟都没跑过的时候，表格区是一整片白，看着像界面坏了。
+        # 用 place 叠在表格上（不占 pack 空间，不影响表格自己的滚动），
+        # 底色跟随表格的 SURFACE，避免出现米色补丁。
+        self.res_empty = ui_w.empty_state(
+            res_body, "这一轮还没有结果",
+            "点「开始追更」或「只检查」后，这里会逐部列出结果",
+            icon=40, bg=ui_theme.SURFACE)
 
         log_frame, log_body = ui_w.section(paned, "实时日志", padding=(8, 6))
         self.log_text = ui_theme.text_widget(log_body, height=10, wrap="none",
@@ -507,6 +514,12 @@ class App:
         self.log_text.configure(yscrollcommand=log_scroll.set, state="disabled")
         self.log_text.pack(side="left", fill="both", expand=True)
         log_scroll.pack(side="right", fill="y")
+        self.log_empty = ui_w.empty_state(
+            log_body, "还没有日志输出", "开始追更后，检查与下载过程会实时出现在这里",
+            icon=36, bg=ui_theme.SURFACE)
+        # 日志文件已存在就先按"有内容"处理，等 _tail_log 真读到空再放浮层
+        if core.latest_log_path() is None:
+            self.log_empty.place(relx=0.5, rely=0.45, anchor="center")
 
         paned.add(res_frame, weight=3)
         paned.add(log_frame, weight=2)
@@ -2288,7 +2301,26 @@ class App:
                         "latest": int(it.get("source_latest") or 0)})
         return out
 
+    def _toggle_overlay(self, widget, show: bool) -> None:
+        """空态浮层的显隐（place 上去的东西，不能按 pack 的方式收拾）。
+
+        每 800ms 的轮询都会走到这里，所以必须先查 `place_info()`，
+        已经是目标状态就什么都不做，免得反复 place_forget 引起闪烁。
+        """
+        if widget is None:
+            return
+        try:
+            shown = bool(widget.place_info())
+        except tk.TclError:
+            return
+        if show and not shown:
+            widget.place(relx=0.5, rely=0.42, anchor="center")
+        elif not show and shown:
+            widget.place_forget()
+
     def _refresh_results(self, items: list[dict]) -> None:
+        # 空态显隐放在去重判断之前：它跟数据签名无关，只看"有没有行"
+        self._toggle_overlay(getattr(self, "res_empty", None), not items)
         sig = f"{len(items)}|" + "|".join(
             f"{i.get('status')}{i.get('new')}{i.get('have')}{i.get('latest')}" for i in items)
         if sig == self.last_items_sig:
@@ -2298,6 +2330,7 @@ class App:
         for row in items:
             status = str(row.get("status") or "ok")
             latest = int(row.get("latest") or 0)
+            tag = STATUS_TAG.get(status)
             self.res_tree.insert("", "end", values=(
                 STATUS_TEXT.get(status, status),
                 row.get("name") or "",
@@ -2305,7 +2338,7 @@ class App:
                 f"{latest} 集" if latest else "—",
                 row.get("new") or "",
                 row.get("message") or "",
-            ), tags=(STATUS_TAG.get(status, ""),))
+            ), tags=(tag,) if tag else ())
         children = self.res_tree.get_children()
         if children:
             self.res_tree.see(children[-1])
@@ -2355,6 +2388,7 @@ class App:
         if at_bottom or first:
             self.log_text.see("end")
         self.log_text.configure(state="disabled")
+        self._toggle_overlay(getattr(self, "log_empty", None), False)
 
     # ------------------------------------------------------------------ 历史
     def refresh_history(self) -> None:

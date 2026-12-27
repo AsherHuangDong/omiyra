@@ -49,14 +49,17 @@ OK = "#2F6B4F"
 WARN = "#B26B14"
 DANGER = "#A33A32"
 
-# 状态 → (行底色, 文字色)。表格不再整行改字色，改浅底色，可读性更好。
+# 状态 → (行底色, 文字色)。
+# 底色负责表达状态，正常行文字保持 INK —— 整行染成绿/黄会让人读不清剧名；
+# 只有"失败"才把字也染红（那一行本来就该被一眼抓住）。
+# 另外 `ok`（已最新）不给底色：一趟 134 部里绝大多数都是它，整屏浅绿反而盖住重点。
 STATUS_BG = {
     "ok": "#F1F6F2",
     "warn": "#FDF6EC",
     "bad": "#FBF1F0",
     "skip": "#FBF8EC",
 }
-STATUS_FG = {"ok": OK, "warn": WARN, "bad": DANGER, "skip": WARN}
+STATUS_FG = {"ok": INK, "warn": INK, "bad": DANGER, "skip": INK_MID}
 
 FONT_UI = "Microsoft YaHei UI"
 FONT_MONO = "Consolas"
@@ -333,8 +336,10 @@ def apply(root: tk.Misc) -> Metrics:
               font=[("selected", (FONT_UI, SIZE_BODY, "bold"))],
               expand=[("selected", (0, 0, 0, 0))])
 
-    # 进度条：vista 下没法着色，clam 下可以给品牌色
-    for name, thick in (("Brand.Horizontal.TProgressbar", 10), ("Thin.Horizontal.TProgressbar", 6)):
+    # 进度条：vista 下没法着色，clam 下可以给品牌色。
+    # thickness 必须 ≥8：clam 的 bar 元素在 6 及以下会被压成 0 高，只剩一条灰槽
+    # （T1 实测：Thin 6 在"已完成"状态下完全看不到绿色填充）。
+    for name, thick in (("Brand.Horizontal.TProgressbar", 10), ("Thin.Horizontal.TProgressbar", 8)):
         style.configure(name, background=BRAND, troughcolor="#E7E4DB",
                         bordercolor="#E7E4DB", lightcolor=BRAND, darkcolor=BRAND,
                         relief="flat", borderwidth=0, thickness=px(root, thick))
@@ -348,6 +353,8 @@ def text_widget(parent: tk.Misc, **kw) -> tk.Text:
                 insertbackground=INK, selectbackground=BRAND_SOFT,
                 selectforeground=INK, highlightthickness=1,
                 highlightbackground=LINE, highlightcolor=BRAND,
+                # 日志行距：默认行高挤成一片灰墙，1/2 像素上下留白就够透气了
+                spacing1=px(parent, 1), spacing3=px(parent, 2),
                 padx=px(parent, 8), pady=px(parent, 6))
     opts.update(kw)
     return tk.Text(parent, **opts)
