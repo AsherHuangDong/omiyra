@@ -345,6 +345,23 @@ match_queries        生成搜索用的多组关键词
    `delete_item` 会用 `pending.drop` 把该 id 从队列里摘掉；队列不落盘，
    界面关掉即失效，清单本身不受影响。
 
+### 10.2 存储安全（v1.13.0）
+
+三个机制，全部围绕"清单绝不能被空配置覆盖"：
+
+| 机制 | 位置 | 作用 |
+| --- | --- | --- |
+| `read_json_checked` + `CONFIG_STATUS` | `updater_core` | 区分「文件不存在 / 正常 / 损坏」；损坏时 `config_status()` 报 `recovered` 或 `broken` |
+| `_salvage_config` / `_stash_broken_config` | `updater_core` | 损坏先复制 `watchlist.broken-<时间>-<原由>.json` 留证；有 `.bak` 就顶上恢复，没有就只读运行、一个字节都不写 |
+| `write_json(durable=, keep_bak=)` | `updater_core` | 配置/状态 `flush+fsync` 后替换（+1.95 ms），并保留上一版 `<name>.bak` |
+
+写清单的所有入口（`save_config` / `delete_item`）都在写前检查磁盘是否已损坏，
+损坏则先留证；`load_config` 不再有"读失败就写默认值"的分支。
+
+自动备份：`video_updater.auto_backup()` 每轮开跑前调 `engine/backup.py`
+（库用 SQLite Backup API 一致性快照，清单直接复制），保留 10 份、
+十分钟内跳过、失败只记一行不阻断。开关是 `settings.auto_backup`（默认 true）。
+
 ---
 
 ## 11. 定时任务

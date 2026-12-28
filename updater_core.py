@@ -383,11 +383,39 @@ def read_json(path: Path, default):
         return default
 
 
-def write_json(path: Path, data) -> None:
+def read_json_checked(path: Path) -> tuple[object, bool]:
+    """读 JSON 并如实报告成败。返回 (内容, 是否读到有效 JSON)。
+
+    清单必须用这个而不是 `read_json(…, None)`：后者把"文件不存在"和
+    "文件坏了"都变成 None，会被上层当成空配置写回磁盘，等于把清单抹掉。
+    """
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return json.load(fh), True
+    except Exception:
+        return None, False
+
+
+def write_json(path: Path, data, durable: bool = False, keep_bak: bool = False) -> None:
+    """写 JSON：临时文件 + 原子替换。
+
+    `durable=True` 先把内容刷到磁盘再替换。不加的话断电/蓝屏后可能留下
+    "替换已发生、内容还没落盘"的空文件——配置和状态这类"写坏了就麻烦"
+    的文件必须用它（实测每次多 ~2 ms）；缓存、进度这类可重建的仍走快路径。
+
+    `keep_bak=True` 写前把当前文件留成 `<name>.bak`（只留一份，上一版）。
+    这样无论哪一次写坏，都能原地回退一步。
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(data, fh, ensure_ascii=False, indent=2)
+        if durable:
+            fh.flush()
+            os.fsync(fh.fileno())
+    if keep_bak and path.exists():
+        with contextlib.suppress(OSError):
+            shutil.copy2(path, path.with_suffix(path.suffix + ".bak"))
     os.replace(tmp, path)
 
 
@@ -749,16 +777,94 @@ def default_config() -> dict:
             # U2：客户端开着时按「来源」各自的检查间隔自动查一次（单源、串行、只写索引库）。
             # 关掉它不影响每日定时那一轮；各来源间隔默认 0（=不单独检查），所以默认不会多出请求。
             "auto_source_check": True,
+            # v1.13.0：每轮追更开跑前自动快照一次（索引库 + 清单），最多留 10 份，
+            # 十分钟内已备过就跳过。备份失败不影响这一轮。
+            "auto_backup": True,
         },
         "items": [],
     }
 
 
+# --------------------------------------------------------------------------
+# 清单损坏保护（v1.13.0）
+# 原来 load_config 读不出来就当成"首次运行"，用空配置写回磁盘——清单只要
+# 出现半截、被占用、手改错一个字符，133 条就会被一份空清单替换，且没有
+# 任何回退余地。现在分三种情况：文件不存在（首次运行，写默认值）、
+# 文件正常、文件坏了（留证 + 试着用上一版 .bak 恢复，救不回来就只读运行，
+# 绝不用空配置覆盖）。
+# --------------------------------------------------------------------------
+CONFIG_STATUS: dict = {"status": "ok", "detail": "", "broken": "", "used_bak": False}
+
+
+def config_status() -> dict:
+    """最近一次读清单的结果：ok / recovered（从 .bak 恢复）/ broken（只读运行）。"""
+    return dict(CONFIG_STATUS)
+
+
+def _stash_broken_config(tag: str = "") -> str:
+    """把读不出来的清单留一份原名副本（不是移动：原文件留在原处，用户能看到）。
+
+    返回副本路径；磁盘问题导致存不下来时返回空串。
+    """
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    suffix = f"-{tag}" if tag else ""
+    broken = CONFIG_FILE.with_name(
+        f"{CONFIG_FILE.stem}.broken-{stamp}{suffix}{CONFIG_FILE.suffix}")
+    try:
+        shutil.copy2(CONFIG_FILE, broken)
+        return str(broken)
+    except OSError:
+        return ""
+
+
+def _salvage_config() -> Optional[dict]:
+    """清单坏了之后的抢救：先用上一版 .bak 顶上，失败就什么都不写。"""
+    global CONFIG_STATUS
+    bak = CONFIG_FILE.with_suffix(CONFIG_FILE.suffix + ".bak")
+    payload, bak_ok = read_json_checked(bak) if bak.exists() else (None, False)
+    broken = _stash_broken_config("read-fail")
+    if bak_ok and isinstance(payload, dict):
+        try:
+            write_json(CONFIG_FILE, payload, durable=True)
+        except OSError:
+            payload, bak_ok = None, False
+    if bak_ok and isinstance(payload, dict):
+        CONFIG_STATUS = {
+            "status": "recovered",
+            "detail": f"清单读不出来，已用上一版恢复（.bak）。坏文件留证：{Path(broken).name or '未留存'}",
+            "broken": broken,
+            "used_bak": True,
+        }
+        config_note(f"清单损坏，已用 .bak 恢复；坏文件副本 {broken}")
+        return payload
+    CONFIG_STATUS = {
+        "status": "broken",
+        "detail": (f"清单读不出来且没有可用备份，本次只读运行、没有改动磁盘。"
+                   f"坏文件副本：{Path(broken).name or '未留存'}"),
+        "broken": broken,
+        "used_bak": False,
+    }
+    config_note(f"清单损坏且无 .bak 可恢复，只读运行；坏文件副本 {broken}")
+    return None
+
+
 def load_config() -> dict:
-    cfg = read_json(CONFIG_FILE, None)
+    global CONFIG_STATUS
+    cfg = None
+    if CONFIG_FILE.exists():
+        payload, ok = read_json_checked(CONFIG_FILE)
+        if ok and isinstance(payload, dict):
+            cfg = payload
+        else:
+            cfg = _salvage_config()
     if not isinstance(cfg, dict):
-        cfg = default_config()
-        write_json(CONFIG_FILE, cfg)
+        if CONFIG_FILE.exists():
+            cfg = default_config()          # 坏了且救不回来：只在内存里给默认值
+        else:
+            cfg = default_config()
+            CONFIG_STATUS = {"status": "ok", "detail": "首次运行，已生成默认配置",
+                             "broken": "", "used_bak": False}
+            write_json(CONFIG_FILE, cfg, durable=True, keep_bak=False)
     cfg.setdefault("settings", {})
     base = default_config()["settings"]
     for key, val in base.items():
@@ -866,7 +972,12 @@ def save_config(cfg: dict, keep_disk_settings: bool = False) -> None:
     payload = {k: v for k, v in cfg.items() if not str(k).startswith("_")}
     try:
         with config_lock():
-            disk = read_json(CONFIG_FILE, None)
+            disk, disk_ok = read_json_checked(CONFIG_FILE)
+            if CONFIG_FILE.exists() and not disk_ok:
+                # 磁盘上那份已经读不出来：写之前先留一份原名副本，
+                # 免得这次覆盖之后再也找不回原来的内容
+                broken = _stash_broken_config("before-save")
+                config_note(f"写清单前发现磁盘清单已损坏（副本 {broken}），按内存内容写入")
             disk = disk if isinstance(disk, dict) else {}
             disk_rev = config_rev(disk)
             if keep_disk_settings:
@@ -886,7 +997,7 @@ def save_config(cfg: dict, keep_disk_settings: bool = False) -> None:
                         list(disk.get("items") or []), list(payload.get("items") or [])
                     )
             payload["rev"] = disk_rev + 1
-            write_json(CONFIG_FILE, payload)
+            write_json(CONFIG_FILE, payload, durable=True, keep_bak=True)
     except ConfigBusy as exc:
         config_note(f"写清单拿不到锁，降级为无锁写入：{exc}")
         disk = read_json(CONFIG_FILE, None)
@@ -894,7 +1005,7 @@ def save_config(cfg: dict, keep_disk_settings: bool = False) -> None:
         if keep_disk_settings and isinstance(disk.get("settings"), dict):
             payload["settings"] = disk["settings"]
         payload["rev"] = config_rev(disk) + 1
-        write_json(CONFIG_FILE, payload)
+        write_json(CONFIG_FILE, payload, durable=True, keep_bak=True)
     cfg["rev"] = payload["rev"]
     cfg["_rev"] = payload["rev"]
 
@@ -910,14 +1021,18 @@ def delete_item(item_id: str, cfg: Optional[dict] = None) -> bool:
     removed = False
     try:
         with config_lock():
-            disk = read_json(CONFIG_FILE, None)
+            disk, disk_ok = read_json_checked(CONFIG_FILE)
+            if CONFIG_FILE.exists() and not disk_ok:
+                # 读不出来的清单不能当"没有这条"处理，更不能写回去
+                config_note(f"删除条目 {item_id} 时清单已损坏，未改动磁盘")
+                return False
             if isinstance(disk, dict):
                 items = list(disk.get("items") or [])
                 kept = [i for i in items if str(i.get("id")) != str(item_id)]
                 if len(kept) != len(items):
                     disk["items"] = kept
                     disk["rev"] = config_rev(disk) + 1
-                    write_json(CONFIG_FILE, disk)
+                    write_json(CONFIG_FILE, disk, durable=True, keep_bak=True)
                     removed = True
                     if isinstance(cfg, dict):
                         cfg["rev"] = disk["rev"]
@@ -939,7 +1054,7 @@ def load_state() -> dict:
 
 
 def save_state(state: dict) -> None:
-    write_json(STATE_FILE, state)
+    write_json(STATE_FILE, state, durable=True, keep_bak=True)
 
 
 def new_item(name: str, **kw) -> dict:

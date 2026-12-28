@@ -63,6 +63,7 @@ description: 使用与维护「视频追更管家」——按剧名每天自动�
 - `engine/episodes.py`（v1.10.0 集级账本）：`write` / `load` / `missing` / `summary` / `rows_from_segments` / `record_merge` / `estimate_from_duration` / `rebuild_from_logs`。`episode` 表（schema v7，只增不改）；界面是清单页右键「看集表…」（`EpisodeLedgerDialog`）
 - `engine/family.py`（v1.11.0 版本族谱）：`parts` / `build` / `family_of` / `describe` / `conflicts`。基名 = `normalize_title(strip_season(split_title_tag(name)[0]))`，版本标记与季各自独立成条；界面是清单页右键「看族谱…」（`FamilyDialog`），体检报「同族重复」。**改 `split_title_tag` 必跑 `tests/test_family_tree.py`**
 - `engine/pending.py`（v1.12.0 待跑队列）：`add` / `take` / `drop` / `clear` / `label`。运行中新增的条目不另起 worker，进 `App.pending_ids`，本轮结束由 `_run_next_pending()` 接上；队列只在界面内存里，`stop_task` 会清空
+- 存储安全（v1.13.0）：`updater_core.read_json_checked` / `CONFIG_STATUS` / `config_status()` / `_salvage_config` / `_stash_broken_config`；`write_json(path, data, durable=, keep_bak=)`。**改清单读写必跑 `tests/test_config_safety.py`**——清单读不出来时绝不能用空配置写回磁盘（那是老 bug，133 条会瞬间清零）。自动备份入口 `video_updater.auto_backup()`，开关 `settings.auto_backup`
 - `gui.py`：`App`（三标签页）、`SmartAddDialog`（一个剧名 + 资源库）、`center_window()`、`_silent_gc()`（启动静默清理）、`setup_daily()` / `register_task()` / `query_task_time()`
 - `app.py`：`--engine` 转发到 `video_updater.main()`，并把 `None` 的 stdout/stderr 接到 devnull
 

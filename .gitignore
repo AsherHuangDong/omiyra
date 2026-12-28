@@ -44,3 +44,5 @@ ui-design-runs/
 
 # 库体检报告是本地数据（里面有真实剧名与磁盘路径），不进公开仓库
 tools/library-audit-*.md
+*.bak
+watchlist.broken-*

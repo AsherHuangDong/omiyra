@@ -18,10 +18,40 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 import traceback
 from pathlib import Path
 
 import updater_core as core
+
+# 自动备份的最小间隔（秒）：十分钟内已备过就跳过。
+# 连点十次「只检查」不该刷出十份一模一样的库。
+AUTO_BACKUP_GAP_SEC = 600
+
+
+def auto_backup(log) -> None:
+    """每轮任务开跑前快照一次（索引库 + 清单），最多留 KEEP_BACKUPS 份。
+
+    备份失败只记一句，绝不阻断这次追更——备份是保险，不是前置条件。
+    """
+    try:
+        from engine import backup as bk
+        folder = bk.backup_dir(core.TOOL_DIR)
+        if folder.exists():
+            # 任何一份备份（库或清单）都算"刚备过"——只拿 library-*.db 判断时，
+            # 还没有索引库的阶段会一直备下去
+            recent = [p.stat().st_mtime for p in folder.iterdir() if p.is_file()]
+            if recent and (time.time() - max(recent)) < AUTO_BACKUP_GAP_SEC:
+                return
+        info = bk.backup_database(core.TOOL_DIR / "library.db", core.TOOL_DIR)
+        files = bk.backup_json(core.TOOL_DIR)
+        if info.get("path"):
+            log(f"已自动备份：库 {info['bytes'] / 1024 / 1024:.2f} MB、清单 {len(files)} 个文件；"
+                f"现有 {info.get('kept', 0)} 份（清理旧备份 {info.get('pruned', 0)} 份）")
+        elif files:
+            log(f"已自动备份清单 {len(files)} 个文件（还没有索引库，库建好后再一起备）")
+    except Exception as exc:  # noqa: BLE001
+        log(f"自动备份没做成（不影响这次追更）：{exc}")
 
 
 def cmd_init(cfg: dict, log) -> int:
@@ -215,6 +245,9 @@ def main(argv=None) -> int:
     if not cfg["items"]:
         log("追更清单为空：先执行 python video_updater.py --init 生成清单。")
         return 1
+
+    if cfg["settings"].get("auto_backup", True):
+        auto_backup(log)
 
     try:
         # P4：走调度器闸门——进程内互斥 + 跨进程 RunLock，并在库里留下任务记录

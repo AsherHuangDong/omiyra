@@ -258,7 +258,10 @@ class App:
         # 每日时间以计划任务为准：设置里那个值曾被安装器/后台写回冲回 09:00，
         # 任务还是 18:00，顶栏于是长期挂着两个时间。
         synced_time = sync_daily_time_from_task(self.cfg)
-        if fixed_items or synced_time:
+        # 清单读不出来时（只读运行）绝不能顺手写回：那会把一份内存里的默认配置
+        # 盖到损坏但还可能人工捞回来的清单上。修数据的动作等用户看过提示再说。
+        self.cfg_status = core.config_status()
+        if (fixed_items or synced_time) and self.cfg_status.get("status") != "broken":
             # 对齐过时间就必须让内存 settings 生效；只改了条目则仍以磁盘 settings 为准
             repo.save_config(self.cfg, keep_disk_settings=not synced_time)
         self.state = repo.load_state()
@@ -304,6 +307,37 @@ class App:
             root.after(350, lambda: WelcomeWizard(self))
         elif not self.cfg["items"]:
             root.after(400, self.first_run)
+
+        # 清单坏过就当面说清楚：用户最怕的是"打开发现少了几十条"却不吭声
+        if self.cfg_status.get("status") in ("recovered", "broken"):
+            root.after(700, self._tell_config_status)
+
+    def _tell_config_status(self) -> None:
+        """把最近一次读清单的结果说清楚（恢复用了哪份、坏文件在哪）。"""
+        info = self.cfg_status or {}
+        status = info.get("status")
+        detail = info.get("detail") or ""
+        broken = info.get("broken") or ""
+        if status == "recovered":
+            body = (f"{detail}\n\n清单可能有最近一次改动没落进备份，请核对一下清单内容。\n"
+                    f"备份目录：{Path(core.TOOL_DIR) / 'backups'}")
+            icon = "warning"
+        elif status == "broken":
+            body = (f"{detail}\n\n这次打开用的是临时空清单，磁盘上的清单没有被改动。\n"
+                    f"建议：先别在界面上增删条目，到程序目录找到 {Path(broken).name if broken else 'watchlist.broken-*.json'} "
+                    f"检查（多半是手工编辑时多了/少了符号），或从备份目录挑一份恢复。\n"
+                    f"备份目录：{Path(core.TOOL_DIR) / 'backups'}")
+            icon = "error"
+        else:
+            return
+        self._ui_note(f"清单状态：{status} —— {detail}")
+        try:
+            if icon == "error":
+                messagebox.showerror(APP_TITLE, body, parent=self.root)
+            else:
+                messagebox.showwarning(APP_TITLE, body, parent=self.root)
+        except Exception:  # noqa: BLE001
+            pass
 
     # ------------------------------------------------------------------ 样式
     def _build_style(self) -> None:
