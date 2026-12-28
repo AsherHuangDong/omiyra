@@ -5118,9 +5118,9 @@ class SettingsDialog:
                                  "频道一次放出几十集时别拉满带宽；0 = 不限。"),
         "item_retries": ("条目失败重试", 0, 5,
                          "单条失败后自动重试次数，退避 30/60/120 秒。默认 2；写 0 = 不重试。"),
-        "min_output_bytes": ("最小成片字节数", 1024, 52428800,
+        "min_output_bytes": ("最小成片字节数", 1048576, 52428800,
                              "低于它视为坏片，不替换旧片。默认 5242880（约 5 MB）；"
-                             "调回 1024 等于不设防，不建议。"),
+                             "下限 1 MB，防止把损坏的半截文件当成品。"),
     }
 
     def __init__(self, app: "App") -> None:
@@ -5214,6 +5214,12 @@ class SettingsDialog:
             # 老配置里根本没有这些键（引擎靠 `or 默认` 兜底），所以缺省就显示生效值，不显示 0
             raw = s.get(key)
             if raw is None or raw == "":
+                raw = lo
+            # 手改过 json 的值可能已经落在下限外（例如 min_output_bytes 还写着 1024）：
+            # 显示时夹回区间，否则一打开设置就是红字，用户不动这一项也存不下去。
+            try:
+                raw = min(max(int(raw), lo), hi)
+            except (TypeError, ValueError):
                 raw = lo
             var = tk.StringVar(value=str(raw))
             self.num_vars[key] = var

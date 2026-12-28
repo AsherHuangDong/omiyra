@@ -1,9 +1,9 @@
 ---
 name: video-updater
-description: 使用与维护「视频追更管家」——按剧名每天自动检查新集、下载后无损并回原成片（位置和命名不变）的 Windows 桌面工具。当用户要打开/配置这个客户端、加一部剧进追更清单、跑一次检查、排查没追到/合并异常/定时不生效/回收站没清，或继续开发、打包 exe、上传这个项目时使用。
+description: 使用与维护「己间 OMIYRA（原视频追更管家）」——按剧名每天自动检查新集、下载后无损并回原成片（位置和命名不变）的 Windows 桌面工具。当用户要打开/配置这个客户端、加一部剧进追更清单、跑一次检查、排查没追到/合并异常/定时不生效/回收站没清/失败数字口径，或继续开发、打包 exe、发 Release、上传这个项目时使用。
 ---
 
-# 视频追更管家（Tkinter + 本地三件套）
+# 己间 OMIYRA（原「视频追更管家」· Tkinter + 本地三件套）
 
 > 动手前先读同目录 `ARCHITECTURE.md`：进程模型、`items[]` 全字段、一次追更的 10 步时序、检查/合并/GC 各层函数、并发模型、打包适配、关键常量都在里面。本文件只做速查。
 > 只想知道"以后要长什么样"看 `docs/PRODUCT_ARCHITECTURE.md`（To-Be）；想知道"为什么这么改"看 `docs/PHASE_0_1_PLAN.md` 与 `docs/PRODUCTIZATION_AUDIT.md`。**两份文档不要混读**：As-Is 与 To-Be 混在一起正是上一版出错的原因。
@@ -23,7 +23,9 @@ description: 使用与维护「视频追更管家」——按剧名每天自动�
 - 工程根：`C:\Users\黄东\Doubao\chats\2026-12-26\new-chat-1\视频追更管家`（对外发布仓库 `AsherHuangDong/omiyra`）
 - Python：`C:\Users\黄东\AppData\Local\Programs\Python\Python312\python.exe`（GUI 用 `pythonw.exe`）
 - 入口三件：`app.py`（打包入口）、`gui.py`（界面）、`video_updater.py`（命令行）、`updater_core.py`（引擎）
-- 打包产物：`dist\视频追更管家.exe`（`build_exe.ps1` 生成，约 20 MB，`--onefile --windowed`）
+- 打包产物（**两种形态，别混**）：`dist\OMIYRA\OMIYRA.exe`（onedir，给 `packaging\install.ps1` 装机用，约 46 MB 目录）；
+  `dist-onefile\OMIYRA.exe` + `.sha256`（`build_exe.ps1 -OneFile`，单文件版，挂 Release 给用户双击即用）
+- 装机位置：`%LOCALAPPDATA%\Programs\OMIYRA`（**程序和 `watchlist.json` / `library.db` / `logs\` 在同一目录**）
 - 配套工具（缺一就跑不通下载+合并）：
   - `D:\tools\youzi-dl`（聚合影库，被 `sys.path` 导入）
   - `D:\tools\VideoMerger`（无损合并，被 `sys.path` 导入）
@@ -32,7 +34,7 @@ description: 使用与维护「视频追更管家」——按剧名每天自动�
   - `D:\ffmpeg-8.0.1-full_build\bin\{ffmpeg,ffprobe}.exe`
 - 数据文件（都在工程根/exe 旁边）：`watchlist.json`（清单+设置，带 `rev` 修订号）、`state.json`、`progress.json`、`runs.json`、`check_cache.json`、`logs\<日期>.log`、`logs\config-warnings.log`（清单写入冲突/降级告警）、`logs\recycle_purge_*.log`、`.work\`（临时件）、`.work\segs\<剧名-集数>-<指纹>\`（断点分片缓存 + manifest）、`.running.lock`
 - **Python 依赖（不是纯标准库）**：`requests` 2.32.4、`pycryptodome` 3.23.0（`Crypto.Cipher.AES`）、聚合影库内部模块 `juhe.net`；都是函数内延迟导入
-- 计划任务：`视频追更管家`（每日追更）、`视频追更管家-回收站自动清理`（每小时，当前账号 + 最高权限）
+- 计划任务：`OMIYRA`（每日追更，`OMIYRA.exe --engine --quiet`）、`OMIYRA-回收站自动清理`（每小时，当前账号 + 最高权限）
 
 ## 常用操作
 
@@ -46,7 +48,11 @@ description: 使用与维护「视频追更管家」——按剧名每天自动�
 | 改每日定时 | 界面「设置每日定时」；失败会自动提权一次 |
 | 清回收站（统计） | `python video_updater.py --purge-bin --check` |
 | 装回收站后台清理 | `python video_updater.py --install-purge-task`（需管理员一次） |
-| 重新打包 exe | `pwsh -ExecutionPolicy Bypass -File build_exe.ps1` |
+| 重新打包 exe（装机用） | `pwsh -ExecutionPolicy Bypass -File build_exe.ps1` → `dist\OMIYRA\` |
+| 打单文件版（挂 Release） | `pwsh -ExecutionPolicy Bypass -File build_exe.ps1 -OneFile` → `dist-onefile\OMIYRA.exe` + `.sha256` |
+| 装机 | 先 `Get-Process OMIYRA \| Stop-Process`，再 `pwsh -File packaging\install.ps1 -NoImport` |
+| 装机版截图取证 | `OMIYRA.exe --tab task` → 等 16 s → `.work\shot_window.py "己间 OMIYRA" <png>`（PrintWindow，抓不到原生菜单/弹窗） |
+| 全量回归 | `pwsh -NoProfile -File .work\run_all_192.ps1`（自动 glob `tests\*.py`，末行「套数 N 通过 X 失败 Y」） |
 
 > 界面与引擎是**两个进程**：界面点「开始追更」起的是 `engine_cmd()` 拼出来的子进程；
 > 关掉窗口不会中断追更，重新打开能看到它在干什么。
@@ -65,9 +71,26 @@ description: 使用与维护「视频追更管家」——按剧名每天自动�
 - `engine/pending.py`（v1.12.0 待跑队列）：`add` / `take` / `drop` / `clear` / `label`。运行中新增的条目不另起 worker，进 `App.pending_ids`，本轮结束由 `_run_next_pending()` 接上；队列只在界面内存里，`stop_task` 会清空
 - `engine/status.py`（v1.14.0 唯一条目状态口径）：`failure_summary(conn, cfg)` / `failure_entries` / `latest_item_tasks` / `item_state` / `ahead_text` / `display_note` / `filter_items` / `humanize_note` / `STATE_FILTERS`。**总览卡、任务页页脚、运行监控的失败数只能调它**——以前三处各算一次，18 / 8 / 5 同屏。本地集数 > 源最新一律显示「本地领先 N 集」，不许写「已是最新」。改判定必跑 `tests/test_status_aggregate.py` + `tests/test_list_filter_ui.py`
 - 存储安全（v1.13.0）：`updater_core.read_json_checked` / `CONFIG_STATUS` / `config_status()` / `_salvage_config` / `_stash_broken_config`；`write_json(path, data, durable=, keep_bak=)`。**改清单读写必跑 `tests/test_config_safety.py`**——清单读不出来时绝不能用空配置写回磁盘（那是老 bug，133 条会瞬间清零）。自动备份入口 `video_updater.auto_backup()`，开关 `settings.auto_backup`
-- 危险默认值与重试（v1.14.0）：`DEFAULT_ITEM_RETRIES=2` / `DEFAULT_MIN_OUTPUT_BYTES=5MB`，`_upgrade_settings` 只在"值仍等于旧默认值"时抬一次并记 `settings_rev=1`。重试走**同一个任务号**（`item_tids` + `rec.step(...PENDING, "retry_attempt")`），不要在任务表里为每次尝试新建行
+- 危险默认值与重试（v1.14.0 / v1.14.2）：`DEFAULT_ITEM_RETRIES=2` / `DEFAULT_MIN_OUTPUT_BYTES=5MB` /
+  `MIN_OUTPUT_BYTES_FLOOR=1MB`（运行时地板：手改 json 写回 1024 也按 1 MB 判坏片），
+  `_upgrade_settings` 只在"值仍等于旧默认值"时抬一次并记 `settings_rev=1`；
+  `SettingsDialog.NUM_SPECS` 的 `min_output_bytes` 区间是 `1 MB–50 MB`，显示时把超范围的历史值夹回区间。
+  重试走**同一个任务号**（`item_tids` + `rec.step(...PENDING, "retry_attempt")`），不要在任务表里为每次尝试新建行
+- 计划任务退出码：`video_updater._engine_exit_code(got)` 是唯一映射——正常 0、真出错 1、
+  **抢不到闸门（已有一轮在跑）也是 0**（并发跳过不是失败，旧版统一返回 3 会让计划任务长期显示红叉）
+- 任务页页脚（v1.14.1）：右脚印的是**行**（`近 200 行：失败 8 行`），左脚印的是**条目**
+  （`当前 5 条失败待处理（按条目去重）`）；两者关系必须在同一句里写出来，不许只丢一个裸数字
 - `storage/library.py` 的就地修复：`relocate_file(conn, old, new)` 只改 `file_record` 的路径/大小/状态，不碰磁盘文件；新路径已有记录时合并成一条（`path_key` 唯一约束）。界面入口是媒体库右键「重新定位文件…」
-- `gui.py`：`App`（三标签页）、`SmartAddDialog`（一个剧名 + 资源库）、`center_window()`、`_silent_gc()`（启动静默清理）、`setup_daily()` / `register_task()` / `query_task_time()`
+- `gui.py`：`App`（八标签：总览 / 追更清单 / 运行监控 / 运行历史 / 媒体库 / 来源 / 规则 / 任务）、
+  `SmartAddDialog`（一个剧名 + 资源库）、`center_window()`、`_silent_gc()`（启动静默清理）、
+  `setup_daily()` / `register_task()` / `query_task_time()`
+  - 总览：`refresh_overview` + `_bind_card_click`，`task` 卡跳「失败待处理」、`library` 卡跳「缺失文件」
+  - 清单页（v1.14.0）：`list_search` / `list_state` / `list_fail_btn` / `_only_failed_items` / `refresh_table`
+    （`filter_items` + `item_state` + `display_note`，失败行红字 tag）；右键多了「检查这一条」「立即追更」
+    （`_check_one_item` / `_run_one_item` → `_start_or_queue` 支持排队）
+  - 任务页（v1.14.0/1）：`_task_filter_state` / `_task_filter_kw`（200ms 防抖 `_schedule_task_refresh`）/
+    `_task_row_match` / `refresh_tasks`（说明列走 `status_mod.humanize_note`，页脚双口径）
+  - 媒体库右键「重新定位文件…」→ `relocate_lib_file` → `storage/library.py:relocate_file`
 - `app.py`：`--engine` 转发到 `video_updater.main()`，并把 `None` 的 stdout/stderr 接到 devnull
 
 ## 护栏（踩过的坑，勿回退）
@@ -81,6 +104,9 @@ description: 使用与维护「视频追更管家」——按剧名每天自动�
 - **不打手动按钮**：垃圾回收全自动，界面上不要放「清理垃圾」这类入口。
 - **Telegram 搜索多候选**：命中第一条就返回会让用户只看到一个候选；必须按剧名分组全列出来。
 - **bbolt 独占**：两个 `tgsearch` 进程同时开会都超时；并发只能靠 `-batch -jobs` 在进程内做。
+  **别把 `D:\tools\telegram-downloader\bin\tgsearch.exe` 换回旧版**：2026-12-28 起新版在会话库被占用时会
+  自动改用只读快照（stderr 会有一行「会话库被其它进程占用，改用只读快照继续」），旧版会 `open bolt: timeout`。
+- **页脚数字**：报「行」和报「条目」是两个口径，永远不要只给一个裸数字；`engine/status.py` 是唯一口径来源。
 - **合并安全闸**：新片不存在 / 0 字节 / 比旧片小 → 保留旧片并写日志，绝不覆盖。
 - **不碰用户自己的视频**：只有 `merged_file` / `output_dir` / `material_dir` 下的旧片才允许删。
 - **exe 路径**：onefile 下 `__file__` 是临时目录，数据必须写 `TOOL_DIR`（exe 旁边），资源取 `RES_DIR`。
@@ -88,7 +114,15 @@ description: 使用与维护「视频追更管家」——按剧名每天自动�
 
 ## 交付与验证习惯
 
-- 改完必须 `python -m py_compile updater_core.py gui.py app.py video_updater.py`，再重启客户端（杀 `pythonw.exe` 里 CommandLine 含 `gui.py` 的进程）。
+- 改完必须 `python -m py_compile updater_core.py gui.py app.py video_updater.py engine\*.py storage\*.py`，
+  再重启客户端（杀 `pythonw.exe` 里 CommandLine 含 `gui.py` 的进程）。
 - 真机验证用真实片源跑 `--check --item <id>`，看日志里的集数结论，不要只看返回码。
-- 打包后必须实测：`视频追更管家.exe --engine --status`（看日志是否写在 exe 旁边）+ 双击起界面。
-- 截图存档放 `.work\`，用 Tk 驱动 + `ImageGrab` 抓指定窗口。
+- 全量回归：`pwsh -NoProfile -File .work\run_all_192.ps1`（新增 `tests\*.py` 自动纳入），
+  必须「套数 N 通过 X 失败 0」才算过。
+- 打包后必须实测：`OMIYRA.exe --engine --status`（看日志是否写在 exe 旁边）+ 双击起界面；
+  单文件版另跑一次 `dist-onefile\OMIYRA.exe --preflight`（退出码 3 表示缺外部工具，属正常）并核对 `.sha256`。
+- 发版顺序：改 `brand.py` 的 `VERSION` 与 `packaging\version_info.txt` → CHANGELOG 条目 → 全量回归 →
+  打包（onedir + `-OneFile`）→ 装机 → git commit/tag/push → Release 挂 `OMIYRA.exe` + `OMIYRA.exe.sha256`。
+- 截图存档放 `.work\`，用 `--tab <页>` 起窗 + `.work\shot_window.py` 抓（原生 tk 菜单/弹窗抓不到）。
+- 换机器从零验证：临时目录 `git clone` → `pip install -r requirements.txt` → `python video_updater.py --status`
+  → `python app.py --preflight`，不依赖开发目录与已装环境。

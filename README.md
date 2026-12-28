@@ -2,9 +2,8 @@
 
 > 让数字，拥有自己的位置。A SPACE OF YOUR OWN.
 >
-> **v1.0.0 已发布**：品牌从「视频追更管家」迁到「己间 OMIYRA」，可安装、可卸载、带首启环境自检。
-> 安装与使用看 `USER_GUIDE.md`，开发看 `DEVELOPMENT.md`，发布门槛取证看 `docs/RELEASE_CHECKLIST.md`，
-> 变更历史看 `CHANGELOG.md`。
+> **当前版本 v1.14.2**（2026-12-28）。三分钟跑起来看下面「三种跑法」；日常怎么用看 `USER_GUIDE.md`，
+> 开发看 `DEVELOPMENT.md`，架构看 `ARCHITECTURE.md`，变更历史看 `CHANGELOG.md`。
 
 每天自动检查你追的短剧有没有新集，**下载新集后直接并回原来那个成片**——文件名、所在目录、集数顺序全部保持不变，不产生副本、不新建文件夹。
 
@@ -12,7 +11,7 @@
 
 - 界面：Tkinter 单窗口（八个标签：总览 / 追更清单 / 运行监控 / 运行历史 / 媒体库 / 来源 / 规则 / 任务）
 - 引擎：`updater_core.py`（检查、下载、合并、垃圾回收）
-- 入口：`app.py` → 打包成 `OMIYRA.exe`（onedir，装上就能用，不要求装 Python）
+- 入口：`app.py` → 打包成 `OMIYRA.exe`（单文件版直接双击；安装版是 onedir，装上就能用，都不要求装 Python）
 - 数据：清单、索引库、备份、日志都在程序同一目录，不联网、不上传
 
 ---
@@ -84,39 +83,95 @@
 
 ---
 
-## 快速开始
+## 三种跑法（选一种就行）
 
-### 方式一：安装（推荐，免装 Python）
+**环境要求**：Windows 10 / 11（64 位）。
 
-```powershell
-pwsh -File packaging\install.ps1                 # 装到 %LOCALAPPDATA%\Programs\OMIYRA
-pwsh -File packaging\install.ps1 -WhatIf         # 只看会做什么
-```
+| 跑法 | 需要什么 | 适合 |
+| --- | --- | --- |
+| A 下载 Release 的 exe | 什么都不用装 | 只想用 |
+| B clone 源码跑 | Python 3.10+ | 想改代码 / 看日志调试 |
+| C 自己打包 exe | Python 3.10+、pwsh 7、`pip` 能联网 | 想发给别人 / 做自己的 Release |
 
-安装器会先备份数据、再装程序、再回填，首装可从旧目录导入清单并做三值比对（条目数 / rev / 库版本）。
-桌面与开始菜单会得到「己间 OMIYRA」；每日检查由计划任务 `OMIYRA` 负责（需要一次管理员提权才能设为最高权限）。
-升级安装**不会改动你设过的每日时间**：不加 `-Time` 时它会沿用现有任务的实际时刻（只有显式传 `-Time 07:30` 才会改）。
+三种跑法都**不要求**预先装 ffmpeg 才能打开界面；只有「真下载 + 合并」那一刻需要（见各跑法末尾的 ffmpeg 说明）。
 
-第一次打开会弹「环境检查」，把 ffmpeg / VideoMerger / 聚合影库 / tdl 等逐项列出来，缺哪项写清怎么补。
-**缺东西也能进主界面**，只是相关功能会报错。随时可重跑：
+### A 下载 Release 的 exe，双击即用（推荐）
 
-```powershell
-OMIYRA.exe --preflight      # 结果写 <安装目录>\preflight.txt，有必需项缺失时退出码 3
-```
+1. 打开 Releases：<https://github.com/AsherHuangDong/omiyra/releases>，在最新一条里下两个文件：
+   `OMIYRA.exe`（单文件版）和 `OMIYRA.exe.sha256`。
+2. 校验下载是否完整（可选，但建议做一次）：
 
-> 程序与数据（`watchlist.json`、`library.db`、`backups\`、`logs\`）在**同一个目录**。
-> 想换机器就整个目录拷走；卸载默认只删程序、保留数据。
+   ```powershell
+   Get-FileHash .\OMIYRA.exe -Algorithm SHA256
+   Get-Content .\OMIYRA.exe.sha256        # 两行哈希应当一致
+   ```
 
-### 方式二：源码运行
+3. 把 `OMIYRA.exe` 放到一个**你自己新建的空目录**（例如 `D:\OMIYRA\`），双击运行。
+   单文件版第一次启动会把内部资源解到临时目录，慢 3–8 秒，之后就正常了。
+   **数据就写在这个 exe 旁边**（`watchlist.json`、`library.db`、`logs\`、`backups\`），
+   所以不要放进 `C:\Program Files`（那里没写权限），也不要放桌面根目录——放自己的目录最干净。
+4. 第一次打开会自动弹「环境检查」，逐项列出 ffmpeg / VideoMerger / 聚合影库 / tdl 在不在。
+   **缺东西也能进主界面**，只是相关功能会报错；随时可重跑：
+
+   ```powershell
+   OMIYRA.exe --preflight      # 结果写 <exe 所在目录>\preflight.txt
+   ```
+
+**首次要不要自己配 ffmpeg 路径？** 一般情况下不用。程序按这个顺序找：设置里的
+`ffmpeg` / `ffprobe` → `D:\ffmpeg-8.0.1-full_build\bin\` → `PATH`。
+所以 **ffmpeg 已在 PATH 里，或者放在上面那个默认目录，就不用配**；否则在「设置 → 工具路径」
+里把 ffmpeg 的 `bin` 目录指过去，或在启动前设环境变量 `VIDEO_UPDATER_FFMPEG`。
+没有 ffmpeg 时界面、清单、只检查都能用，只是时长校验会被跳过，下载合并会失败。
+
+### B clone 源码，装依赖后 `python` 启动
 
 ```powershell
 git clone https://github.com/AsherHuangDong/omiyra.git
 cd omiyra
-python gui.py            # 打开界面（加 --wizard 强制看环境检查）
-python video_updater.py --status   # 命令行看清单
+python -m pip install -r requirements.txt      # requests + pycryptodome
+python video_updater.py --status               # 命令行看清单（第一次会生成默认配置）
+python gui.py                                  # 打开界面（窗口版用 pythonw gui.py）
 ```
 
-要求 Python 3.10+（用到 `from __future__ import annotations`、`dataclass`），Windows 10/11。
+- Python 3.10+（代码用了 `from __future__ import annotations`、`dataclass`）。
+- `juhe.net` 不用装：它随「聚合影库」目录提供，在设置里指 `VIDEO_UPDATER_JUHE_DIR` 即可。
+- 源码版的数据目录 = **仓库目录本身**（和 `gui.py` 同级）。想干净点，把仓库复制到
+  `D:\tools\视频追更管家\` 这种自己定的目录再跑。
+- ffmpeg 同上：PATH 里没有就在设置里指路径。
+
+### C 自己打包成 exe
+
+```powershell
+python -m pip install -r requirements.txt pyinstaller
+pwsh -ExecutionPolicy Bypass -File build_exe.ps1            # → dist\OMIYRA\（onedir，给安装器用）
+pwsh -ExecutionPolicy Bypass -File build_exe.ps1 -OneFile   # → dist-onefile\OMIYRA.exe（单文件，发给别人/挂 Release）
+pwsh -File packaging\install.ps1                            # 装到 %LOCALAPPDATA%\Programs\OMIYRA
+```
+
+两种产物用途不同：`-OneFile` 是「一个文件给出去」，冷启动慢几秒；
+不带参数是 onedir，配合 `packaging\install.ps1` 装成正式安装版，启动快。
+打包细节与踩过的坑见文末「打包与安装」。
+
+---
+
+## 数据目录与备份
+
+**所有东西都在同一个目录**（源码版是仓库目录，exe 版是 exe 所在目录）：
+
+| 文件 / 目录 | 内容 | 能不能删 |
+| --- | --- | --- |
+| `watchlist.json`（+ `.bak`） | 追更清单：每条剧、片源、本地第几集、启用状态 | 删了就重新扫描/添加；`.bak` 是上一版自动备份 |
+| `state.json` / `progress.json` / `runs.json` / `check_cache.json` | 运行状态、进度、历史、检查缓存 | 可删，删了只是丢历史和缓存 |
+| `library.db` | 媒体库索引（资产、文件、任务、受管清单） | 可删，删了需重新「扫描成片库」 |
+| `logs\` | 每天一个日志 + 回收站清理清单 | 可以清旧的 |
+| `backups\` | 索引库与清单的备份（留最近 10 份） | 可以清旧的 |
+| `.work\` | 临时件（自动清） | 可以删 |
+
+- **备份**：任务页右上「备份索引与清单」，或命令行 `python video_updater.py --backup`；
+  恢复用「从备份恢复」或 `--list-backups` / `--restore <名字>`。恢复前会先把当前库另存一份。
+- **备份里没有视频**：成片和素材几十 GB，位置由你定，请自己用资源管理器或同步盘备份。
+- **换机器**：把整个数据目录拷过去（或整目录搬走 exe），打开即接上；清单里的本地集数会按磁盘重新对账。
+- 卸载默认只删程序、**保留数据**。
 
 ---
 
@@ -278,6 +333,28 @@ v1.2 修了：以前命中第一条就返回。现在按正文里的剧名分组
 **Q：数据会上传吗？**
 不会。全部是本地 json + 本地文件。
 
+**Q：任务页说「5 条失败待处理」，页脚又说「失败 8 行」，到底几个？**
+两个口径都写在页脚里了：**一行 = 一次任务**，**一条 = 一个条目**。同一条目重试 2 次
+就会多出几行，所以「8 行」去重后是「5 条」。总览卡、运行监控、任务页顶部报的都是
+**条目数**（5 条），页脚右脚的「8 行」只描述历史任务行。
+
+**Q：计划任务「上次结果」不是 0？**
+- `0x3`（旧版本）：到了点发现**已经有一轮在跑**（比如你手动点了追更），于是跳过。
+  这本来不算失败，旧版本却返回 3 让计划任务记成红叉；v1.14.2 起这种「并发跳过」
+  按成功返回 0，日志里写「已有任务在跑…」。
+- `0x1`：真的跑出错，打开 `logs\<日期>.log` 看「运行失败：」那一行。
+- 任务本身是「当前账号 + 最高权限」，机器休眠/关机时不会补跑（计划任务默认如此）。
+
+**Q：最大/最小成片字节数怎么填？**
+「最小成片字节数」默认 5 MB，**下限 1 MB**（v1.14.2 起）：低于它的文件一律判坏片、
+不替换旧成片，防止把半截损坏文件当成品。即使手改 `watchlist.json` 写回 1024，
+运行时也会按 1 MB 兜底。
+
+**Q：追更时开着 Telegram 下载器会不会失败？**
+以前会（`open bolt: timeout`，会话库独占）。新版 `tgsearch.exe` 在会话库被占用时
+自动改成只读快照继续搜（实测下载器开着时单条 5 秒左右），所以现在可以同时开。
+真遇上失败，任务页说明列会写「Telegram 会话库被下载器占用（关掉下载器或稍后重试即可）」。
+
 ---
 
 ## 打包与安装
@@ -316,6 +393,25 @@ pwsh -File packaging\install.ps1                        # 装到 %LOCALAPPDATA%\
 2. 重开 Agent 客户端（skills 只在启动时加载），然后问一句「追更管家现在什么状态」验证。
 
 **换机器必须先改 `SKILL.md` 的「固定环境」**：里面写的是当前这台机器的工程根、Python、`youzi-dl` / `VideoMerger` / `tgsearch` / `tdl` / ffmpeg 路径。改完再让 Agent 动手，否则它会照着旧路径找工具。
+
+---
+
+## 版本与发布
+
+- 当前版本 **1.14.2**（`brand.py` 的 `VERSION` 是唯一来源，exe 资源里的
+  `FileVersion` / `ProductVersion` 在 `packaging\version_info.txt`，两处一起改）。
+- 版本线：`1.x.0` 是功能迭代，`1.x.y`（y>0）是只修口径/文案/护栏的补丁版。
+- 每个版本一条 `CHANGELOG.md` 条目 + 一个 git tag（`v1.14.2`、`v1.14.0-list-trust` 这种语义 tag），
+  Release 页面对应一条发布说明。
+- Release 里固定挂两个资产：`OMIYRA.exe`（单文件版）和 `OMIYRA.exe.sha256`。
+  校验：
+
+  ```powershell
+  Get-FileHash .\OMIYRA.exe -Algorithm SHA256 | Format-List
+  Get-Content .\OMIYRA.exe.sha256
+  ```
+
+- 从源码复现这个版本：`git checkout v1.14.2` 后按「方式 C」打包，或按「方式 B」直接跑。
 
 ---
 

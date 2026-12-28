@@ -256,7 +256,10 @@ def main(argv=None) -> int:
                                dry_run=args.check, only_id=args.item)
         if not got.get("started"):
             log(got.get("reason") or "已有任务在跑，本次退出")
-            return 3
+            # 计划任务靠退出码判成败：上一轮还在跑（比如用户手动点了追更）时到点跳过
+            # 属正常并发保护，不该记成失败——原来这里统一 return 3，
+            # 计划任务里就长期显示成红色的「上次结果 0x3」。
+            return _engine_exit_code(got)
         if got.get("error"):
             log(f"运行失败：{got['error']}")
             return 1
@@ -265,6 +268,20 @@ def main(argv=None) -> int:
         log(f"运行失败：{exc}")
         log(traceback.format_exc())
         return 1
+
+
+def _engine_exit_code(got: dict) -> int:
+    """把 `run_guarded` 的答复翻成进程退出码（计划任务读这个）。
+
+    0 = 成功或"本轮跳过"（已经有一轮在跑，属正常并发保护，不是失败）
+    1 = 真的跑出错
+    3 = 抢不到闸门的其它原因（保留给排查用，正常不会被计划任务看到）
+    """
+    if got.get("started"):
+        return 1 if got.get("error") else 0
+    if "已有任务在跑" in str(got.get("reason") or ""):
+        return 0
+    return 3
 
 
 if __name__ == "__main__":

@@ -160,6 +160,21 @@ def main() -> int:
     tuned = {"item_retries": 4}
     core._upgrade_settings(tuned)
     check("E6 用户设过的非默认值不动", tuned["item_retries"] == 4, str(tuned))
+    # E7-E9：判坏片的运行时地板 = 1 MB（手改 json 写回 1024 也不许校验失效）
+    tiny = TMP / "半截.mp4"
+    tiny.write_bytes(b"x" * 2048)
+    logs: list[str] = []
+    r = core._verify_output_file(tiny, {"settings": {"min_output_bytes": 1024}},
+                                 logs.append, require_duration=False)
+    check("E7 手改 1024 也拦得住 2 KB 文件（运行时地板 1 MB）",
+          not r.get("ok") and r.get("status") == "ZERO_BYTES", f"{r.get('status')}")
+    big = TMP / "整片.mp4"
+    big.write_bytes(b"x" * (3 * 1024 * 1024))
+    r2 = core._verify_output_file(big, {"settings": {"min_output_bytes": 2097152}},
+                                  logs.append, require_duration=False)
+    check("E8 阈值 2 MB 时 3 MB 文件放行", bool(r2.get("ok")), f"{r2.get('status')}")
+    r3 = core._verify_output_file(big, {"settings": {}}, logs.append, require_duration=False)
+    check("E9 未设阈值时按默认 5 MB 判（3 MB 判坏）", not r3.get("ok"), f"{r3.get('status')}")
 
     # ---------- F 媒体库就地修复（重新定位） ----------
     libdb = db.open_db(TMP / "lib.db")

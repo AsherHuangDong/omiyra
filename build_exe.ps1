@@ -1,18 +1,23 @@
-# 打包成 exe（onedir：一个目录，免 Python 环境）
+# 打包成 exe（默认 onedir：一个目录，免 Python 环境）
 #
-# 为什么是 onedir 不是 onefile：
-# onefile 每次启动都要把 20 多 MB 解到临时目录，冷启动 3~8 秒；
-# onedir 启动就是进程直接起来（< 1 秒），而且被杀软误报的概率更低。
-# 已经是"安装"形态了，不需要再追求单文件便携。
+# 两种形态，用途不同：
+# - onedir（默认）：正式安装用。启动就是进程直接起来（< 1 秒），被杀软误报概率低；
+# - onefile（-OneFile）：挂 Release / 发给别人用。每次启动要把包解到临时目录，
+#   冷启动 3~8 秒，但"一个 exe 就能给出去"这件事只有它能做到。
 #
 # 数据落位：exe 旁边的目录就是 TOOL_DIR（快照、日志、索引库都写这里），
 # 不是 _MEIPASS 临时目录 —— 关掉程序不会丢。
 #
 # 用法：
-#   pwsh -File build_exe.ps1
+#   pwsh -File build_exe.ps1              # onedir（给安装器）
+#   pwsh -File build_exe.ps1 -OneFile     # 单文件（挂 Release / 发给别人，双击即用）
 # 产物：
 #   dist\OMIYRA\OMIYRA.exe        ← 双击打开界面
 #   dist\OMIYRA\                  ← 整个目录是安装器的输入
+#   dist-onefile\OMIYRA.exe       ← -OneFile 时的单文件产物（+ .sha256 由发布脚本生成）
+param(
+    [switch]$OneFile
+)
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $here
@@ -50,6 +55,36 @@ $assets = Join-Path $here 'assets'
     --clean
 
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller 打包失败（exit=$LASTEXITCODE）" }
+
+if ($OneFile) {
+    # 单文件版：目标是「一个 exe 就能给出去」（Release 资产 / 发给别人双击即用）。
+    # 代价是每次启动要把包解到临时目录，冷启动 3–8 秒；正式安装仍用 onedir。
+    & $py -m PyInstaller app.py `
+        --name 'OMIYRA' `
+        --onefile `
+        --windowed `
+        --icon $icon `
+        --add-data "$assets;assets" `
+        --version-file $verFile `
+        --distpath 'dist-onefile' `
+        --workpath '.work\pyi-onefile' `
+        --specpath '.work\pyi-onefile' `
+        --noconfirm `
+        --clean
+    if ($LASTEXITCODE -ne 0) { throw "PyInstaller 单文件打包失败（exit=$LASTEXITCODE）" }
+    $one = Join-Path $here 'dist-onefile\OMIYRA.exe'
+    if (-not (Test-Path $one)) { throw "没有产出 $one" }
+    $hash = (Get-FileHash -LiteralPath $one -Algorithm SHA256).Hash.ToLower()
+    # sha256sum 同格式：<哈希>  <文件名>，方便 `sha256sum -c` / `Get-FileHash` 对照
+    Set-Content -LiteralPath "$one.sha256" -Value "$hash  OMIYRA.exe" -Encoding ascii
+    $sizeOne = [math]::Round((Get-Item -LiteralPath $one).Length / 1MB, 1)
+    $verOne = (Get-Item -LiteralPath $one).VersionInfo
+    Write-Host "单文件产物：$one"
+    Write-Host "大小：$sizeOne MB"
+    Write-Host "版本信息：$($verOne.ProductName) $($verOne.FileVersion)"
+    Write-Host "SHA256：$hash"
+    Write-Host "校验文件：$one.sha256"
+}
 
 $appDir = Join-Path $here 'dist\OMIYRA'
 $exe = Join-Path $appDir 'OMIYRA.exe'

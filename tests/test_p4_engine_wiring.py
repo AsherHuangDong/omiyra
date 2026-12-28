@@ -222,17 +222,29 @@ def t5_retry_reuses_one_task():
         assert retried == 2, f"应重试 2 次（共 3 次尝试），实际日志 {retried} 次：{logs}"
 
 
+def t6_engine_exit_code() -> None:
+    """计划任务读退出码：抢不到闸门（已有一轮在跑）要算成功，不能记成失败。"""
+    import video_updater as vu
+
+    assert vu._engine_exit_code({"started": True, "results": []}) == 0, "正常跑完应为 0"
+    assert vu._engine_exit_code({"started": True, "error": "boom"}) == 1, "真出错应为 1"
+    busy = vu._engine_exit_code({"started": False, "reason": "已有任务在跑，等它结束再试"})
+    assert busy == 0, f"并发跳过应为 0（计划任务不该显示失败），实际 {busy}"
+    assert vu._engine_exit_code({"started": False, "reason": "别的怪原因"}) == 3, "其它原因保留 3"
+
+
 def main() -> int:
     check("W1 一轮跑完留下 run + item 两层任务", t1_run_and_item_tasks)
     check("W2 task_of / forget 能按条目找回任务号", t2_item_task_of_lookup)
     check("W3 取消在条目之间生效", t3_cancel_between_items)
     check("W4 没有录制器时完全静默", t4_no_recorder_is_silent)
     check("W5 重试复用同一个任务号（不多建行）", t5_retry_reuses_one_task)
+    check("W6 计划任务退出码：并发跳过算成功、出错算 1", t6_engine_exit_code)
     print()
     if FAILED:
-        print(f"共 5 项，失败 {len(FAILED)} 项")
+        print(f"共 6 项，失败 {len(FAILED)} 项")
         return 1
-    print("共 5 项，失败 0 项")
+    print("共 6 项，失败 0 项")
     return 0
 
 

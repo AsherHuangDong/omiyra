@@ -157,6 +157,8 @@ def _verify_output_file(path: Path, cfg: dict, log: Callable,
     want_sha = bool(settings.get("checksum_output"))
     floor = int(min_bytes if min_bytes is not None
                 else (settings.get("min_output_bytes") or DEFAULT_MIN_OUTPUT_BYTES))
+    if min_bytes is None:
+        floor = max(floor, MIN_OUTPUT_BYTES_FLOOR)
     result = mod.verify_file(
         path, ffprobe=ffprobe,
         min_bytes=floor,
@@ -250,6 +252,9 @@ TMP_DIR = TOOL_DIR / ".work"
 # 「最小成片字节数 = 1024」则等于 1 KB 就算成片合格，坏片几乎判不出来。
 DEFAULT_ITEM_RETRIES = 2
 DEFAULT_MIN_OUTPUT_BYTES = 5 * 1024 * 1024
+# v1.14.2：判坏片的下限抬到 1 MB。手改 json 把 min_output_bytes 调回 1024
+# 等于"1 KB 也算成片"，校验会静默失效；运行时统一按这个地板兜住。
+MIN_OUTPUT_BYTES_FLOOR = 1024 * 1024
 # 旧默认值：只在一次性升级时用来识别"用户没动过这一项"
 _OLD_DEFAULT_ITEM_RETRIES = 0
 _OLD_DEFAULT_MIN_OUTPUT_BYTES = 1024
