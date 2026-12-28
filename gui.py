@@ -1519,22 +1519,7 @@ class App:
                 status_mod.humanize_note(row.get("status_note") or ""),
             ), tags=(tag,) if tag else ())
 
-        counts = {}
-        for row in rows:
-            counts[str(row.get("status"))] = counts.get(str(row.get("status")), 0) + 1
-        if rows:
-            bits = "，".join(f"{label(k)} {v}" for k, v in sorted(counts.items()))
-            if len(rows) != len(rows_all):
-                bits = f"筛出 {len(rows)}/{len(rows_all)} 条　·　{bits}"
-            with contextlib.suppress(Exception):
-                # 右边这组数字是"最近 200 行"的分布，和左边的"当前失败待处理"
-                # 不是一件事，所以明确标出是"近 200 行"
-                self.task_shown_var.set(f"近 200 行：{bits}")
-        else:
-            with contextlib.suppress(Exception):
-                self.task_shown_var.set(
-                    f"筛出 0/{len(rows_all)} 条" if rows_all else "")
-        # 唯一口径的当前待处理数：和总览卡、运行监控是同一个数字
+        # 唯一口径的当前待处理数：和总览卡、运行监控是同一个数字（按条目去重）
         try:
             fails = status_mod.failure_summary(self._task_conn(), self.cfg)
             fail_n = int(fails.get("count") or 0)
@@ -1542,6 +1527,29 @@ class App:
             top = max(reasons.items(), key=lambda kv: kv[1]) if reasons else None
         except Exception:  # noqa: BLE001
             fail_n, top = 0, None
+
+        counts = {}
+        for row in rows:
+            counts[str(row.get("status"))] = counts.get(str(row.get("status")), 0) + 1
+        # 行级失败数 vs 条目级待处理数：一行 = 一次任务（同一条目可能跑过几次、
+        # 也可能因为换源各跑一次），所以 8 行「失败」只对应 5 条条目。页脚必须把
+        # 这层关系写出来，否则用户会问"到底 5 还是 8"。
+        fail_rows = sum(v for k, v in counts.items() if k in status_mod.FAILED_STATUSES)
+        if rows:
+            bits = "，".join(f"{label(k)} {v}" for k, v in sorted(counts.items()))
+            scope = (f"筛出 {len(rows)}/{len(rows_all)}　·　"
+                     if len(rows) != len(rows_all) else "")
+            with contextlib.suppress(Exception):
+                if fail_rows:
+                    self.task_shown_var.set(
+                        f"{scope}近 200 行：失败 {fail_rows} 行 → 按条目去重 "
+                        f"{fail_n} 条待处理（同一条目多次失败算 1 条）")
+                else:
+                    self.task_shown_var.set(f"{scope}近 200 行：{bits}")
+        else:
+            with contextlib.suppress(Exception):
+                self.task_shown_var.set(
+                    f"筛出 0/{len(rows_all)} 条" if rows_all else "")
         with contextlib.suppress(Exception):
             self._task_fail_var.set(
                 f"当前 {fail_n} 条失败待处理" + (f"（多为：{top[0]}）" if top and fail_n else "")
@@ -1556,7 +1564,8 @@ class App:
         elif rows_all:
             self.task_hint_var.set(
                 f"最近 {len(rows_all)} 条任务（历史上限 200）　·　"
-                f"当前 {fail_n} 条失败待处理　·　任务只描述过程，不替代磁盘上的文件")
+                f"当前 {fail_n} 条失败待处理（按条目去重）　·　"
+                "任务只描述过程，不替代磁盘上的文件")
         else:
             self.task_hint_var.set("还没有任务记录：跑一次追更（或只检查）就会出现。")
         self._toggle_overlay(getattr(self, "task_empty", None), not rows)

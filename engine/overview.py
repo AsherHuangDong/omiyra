@@ -14,11 +14,14 @@ from __future__ import annotations
 import sqlite3
 from typing import Any
 
+from engine.status import FAILED_STATUSES
+
 # 任务状态三桶（与 domain/task.py 的语义对齐，但这里不 import 它：
 # 总览只是"给人看的分类"，判定仍归状态机）
+# 失败桶必须和 engine/status.py 共用同一份定义：曾经这里少了 NEEDS_RECOVERY，
+# 结果"文件校验没过"的条目在任务页「失败待处理」筛选里筛不出来、总数也对不上。
 RUNNING_STATUSES = ("PREPARING", "DOWNLOADING", "VERIFYING", "ORGANIZING", "PAUSING")
 WAITING_STATUSES = ("PENDING", "RETRY_WAIT", "PAUSED")
-FAILED_STATUSES = ("FAILED", "NEEDS_ATTENTION")
 
 STATUS_BUCKET_LABELS = {
     "running": "正在执行",

@@ -108,22 +108,58 @@ root.update()
 check("D1 跳到任务页", app.nb.select() == str(app.tab_task), str(app.nb.select()))
 check("D2 预置「失败待处理」", app._task_filter_state.get() == "失败待处理",
       app._task_filter_state.get())
+
+# 任务页的"行 vs 条目"文案不能靠开发库碰运气（开发库最近 200 行可能一条失败都没有，
+# 断言会空过）。这里换成一批确定的假行：8 行失败（分属 5 个条目）+ 一批完成行。
+FAKE_ROWS = []
+for i in range(8):
+    FAKE_ROWS.append({
+        "id": f"tf{i}", "task_type": "item", "item_id": f"it{i % 5}",
+        "title": f"失败剧{i}", "status": "FAILED" if i % 3 else "NEEDS_RECOVERY",
+        "status_note": "频道搜索失败：[tgsearch] 失败：打开会话存储失败: open bolt: timeout",
+        "progress": 0, "started_at": "2026-12-28T20:58:02", "created_at": "2026-12-28T20:58:02"})
+for i in range(6):
+    FAKE_ROWS.append({
+        "id": f"tc{i}", "task_type": "item", "item_id": f"ok{i}",
+        "title": f"完成剧{i}", "status": "COMPLETED", "status_note": "已是最新",
+        "progress": 1, "started_at": "2026-12-28T20:58:03", "created_at": "2026-12-28T20:58:03"})
+FAKE_SUMMARY = {"count": 5, "items": [], "reasons": {"Telegram 会话库被下载器占用": 5}}
+
+orig_list_tasks, orig_summary = gui.db_lib.list_tasks, st.failure_summary
+gui.db_lib.list_tasks = lambda conn, limit=200: list(FAKE_ROWS)
+gui.status_mod.failure_summary = lambda conn, cfg: dict(FAKE_SUMMARY)
+try:
+    app.refresh_tasks()
+finally:
+    gui.db_lib.list_tasks, gui.status_mod.failure_summary = orig_list_tasks, orig_summary
+root.update()
+
 task_rows = app.task_tree.get_children()
 tags = [app.task_tree.item(i, "tags") for i in task_rows]
-check("D3 任务行只剩失败态",
-      all(t and ("failed" in t or "attention" in t) for t in tags), str(tags[:6]))
-check("D4 任务页也报同一个当前待处理数",
-      "失败待处理" in app._task_fail_var.get() or "没有失败" in app._task_fail_var.get(),
-      app._task_fail_var.get())
+check("D3 任务行只剩失败态（8 行全是失败态，完成行被筛掉）",
+      len(task_rows) == 8 and all(t and ("failed" in t or "attention" in t) for t in tags),
+      f"{len(task_rows)} 行 / {tags[:6]}")
+check("D4 任务页也报同一个当前待处理数（5 条，不是 8 行）",
+      "当前 5 条失败待处理" in app._task_fail_var.get(), app._task_fail_var.get())
 check("D5 页脚说明这是历史任务行",
       "历史" in app.task_hint_var.get() or "筛出" in app.task_hint_var.get(),
       app.task_hint_var.get())
 
-summary_n = st.failure_summary(app._task_conn(), app.cfg)["count"]
+summary_n = 5
 app.refresh_overview()          # 总览页只在切到它时刷新，这里手动拉一次
 root.update()
-check("D6 总览卡的失败数 = 同一口径", app._ov_fail_count == summary_n,
-      f"{app._ov_fail_count} vs {summary_n}")
+check("D6 总览卡读的是同一个失败口径（真实库）",
+      app._ov_fail_count == st.failure_summary(app._task_conn(), app.cfg)["count"],
+      f"{app._ov_fail_count}")
+
+# 页脚两个数字（行 / 条目）必须把关系写在同一句里，否则用户会问"到底 5 还是 8"
+shown = app.task_shown_var.get()
+check("D7 页脚写出「8 行 → 按条目去重 5 条」",
+      "失败 8 行" in shown and "按条目去重" in shown and "5 条待处理" in shown, shown)
+check("D8 页脚讲清「同一条目多次失败算 1 条」",
+      "同一条目多次失败算 1 条" in shown, shown)
+check("D9 左页脚明确「按条目去重」", "按条目去重" in app.task_hint_var.get(),
+      app.task_hint_var.get())
 
 # ---------- E 右键菜单：新增的三项 ----------
 captured: dict[str, object] = {}
