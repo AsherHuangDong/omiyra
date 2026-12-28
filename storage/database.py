@@ -22,6 +22,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -851,6 +852,18 @@ def cancel_requested(conn: sqlite3.Connection, task_id: str) -> bool:
     return bool(row and row[0])
 
 
+def _event_id(task_id: str, seq: int) -> str:
+    """事件主键：拿整个 task_id 的短哈希，不再只取后 8 位。
+
+    任务号形如 `item-20261229-030235-0127`，后 8 位只有「分秒 + 序号」，
+    03:02:35 和 13:02:35 这种不同小时的任务会算出同一个事件 id，插第二条就撞
+    `UNIQUE constraint failed: task_event.id`（日志里那行「⚠ 任务记录失败（event）」）。
+    哈希整串就不可能撞，且长度固定、可读性不受影响。
+    """
+    digest = hashlib.sha1(str(task_id).encode("utf-8")).hexdigest()[:10]
+    return f"ev-{digest}-{int(seq):04d}"
+
+
 def append_task_event(conn: sqlite3.Connection, task_id: str, event_type: str,
                       message: str = "", old_status: Optional[str] = None,
                       new_status: Optional[str] = None,
@@ -862,7 +875,7 @@ def append_task_event(conn: sqlite3.Connection, task_id: str, event_type: str,
         row = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM task_event WHERE task_id=?",
                            (task_id,)).fetchone()
         seq = int(row[0] or 0) + 1
-        event_id = f"ev-{task_id[-8:]}-{seq:04d}"
+        event_id = _event_id(task_id, seq)
         conn.execute(
             "INSERT INTO task_event(id, task_id, seq, event_type, old_status, new_status, "
             "message, details_json, created_at) VALUES (?,?,?,?,?,?,?,?,?)",

@@ -103,6 +103,18 @@ def test_schema() -> None:
     check("B7 事件按 seq 有序返回",
           [e["seq"] for e in db.list_task_events(conn, "t-1")] == [1, 2])
 
+    # v1.14.3：任务号后 8 位只有「分秒+序号」，不同小时的任务曾算出同一个事件 id，
+    # 第二条插入就撞 UNIQUE constraint failed: task_event.id
+    db.insert_task(conn, {"id": "item-20261229-030235-0127", "task_type": "item", "title": "甲"})
+    db.insert_task(conn, {"id": "item-20261229-130235-0127", "task_type": "item", "title": "乙"})
+    id_a = db.append_task_event(conn, "item-20261229-030235-0127", "step", "上午那轮")["id"]
+    id_b = db.append_task_event(conn, "item-20261229-130235-0127", "step", "下午那轮")["id"]
+    check("B7b 后 8 位相同的两个任务事件不撞号", id_a != id_b, f"{id_a} / {id_b}")
+    check("B7c 两个任务各自都留下了事件",
+          len(db.list_task_events(conn, "item-20261229-030235-0127")) == 1
+          and len(db.list_task_events(conn, "item-20261229-130235-0127")) == 1,
+          "事件条数不对")
+
     op = db.insert_file_operation(conn, {"operation_type": "replace",
                                          "source_path": "a.mp4", "target_path": "b.mp4"})
     db.update_file_operation(conn, op, status="TARGET_VERIFIED")

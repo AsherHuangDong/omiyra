@@ -375,6 +375,85 @@ def safe_name(text: str, limit: int = 90) -> str:
     return text[:limit] or "未命名"
 
 
+def new_episode_no(path, item: dict) -> int:
+    """新素材该算第几集。
+
+    素材名是「剧名-N.mp4」，末尾那个 -N 才是集数。不能把这个名字整串交给
+    merge_core.parse_episode_number：剧名里带「第3期」「第2季」时它会先认到那个数字
+    （`抖阴旅行性爱大比拼第3期-2` 会被认成第 3 集），于是成片名写 1-2、账本却记第 3 集，
+    下次检查就变成「本地领先 1 集」的假警报。
+    """
+    stem = Path(str(path or "")).stem
+    name = safe_name(item.get("name") or "")
+    if name and stem.startswith(name):
+        m = re.match(r"^[-_\s]*(\d{1,4})$", stem[len(name):])
+        if m:
+            return int(m.group(1))
+    try:
+        info = merge_core().parse_episode_number(stem)
+        return int(getattr(info, "number", 0) or 0)
+    except Exception:      # noqa: BLE001 —— 认不出就当没有集数
+        return 0
+
+
+def merged_file_span(item: dict) -> int:
+    """按本程序的成片命名「剧名1-N.mp4」读出这部片子实际有几集，认不出返回 0。
+
+    成片名是合并那一刻按「旧集数 + 新集数」写下的，是磁盘上最直接的事实；
+    账本/存档里的 have_upto 只是二手记录，两者冲突时以文件名里的 N 为准。
+    """
+    raw = str(item.get("merged_file") or "")
+    if not raw:
+        return 0
+    stem = Path(raw).stem
+    name = safe_name(item.get("name") or "")
+    if not name or not stem.startswith(name):
+        return 0
+    m = re.match(r"^1\s*-\s*(\d{1,4})$", stem[len(name):].strip())
+    return int(m.group(1)) if m else 0
+
+
+def reconcile_have_upto(item: dict, log: Optional[Callable] = None) -> int:
+    """把「本地追到第几集」跟成片名对齐，返回修正后的集数。
+
+    只修一种情况：剧名里带「第N期 / 第N季 / 第N部」时，那个 N 曾被当成集数记进
+    have_upto（`抖阴旅行性爱大比拼第3期` 的 2 集片子记成 3 集），而成片名里的 1-N
+    才是盘上真实集数。除此之外一律不动：记录比成片少不往上抬，源真跳号（账本里有
+    洞）也不硬压——那会把已经合进成片的集当成没下过，下次又下一遍。
+    """
+    have = int(item.get("have_upto") or 0)
+    span = merged_file_span(item)
+    if not span or have <= span:
+        return have
+    # 剧名里那个数字正好等于记录的集数，才说明是"剧名数字被当集数"这一种错
+    try:
+        title_ep = int(getattr(merge_core().parse_episode_number(safe_name(item.get("name") or "")),
+                               "number", 0) or 0)
+    except Exception:      # noqa: BLE001
+        title_ep = 0
+    if title_ep != have:
+        return have
+    try:
+        from engine import episodes as _ep
+        rows = _ep.load(str(item.get("id") or ""))
+    except Exception:      # noqa: BLE001
+        rows = []
+    if rows and len(rows) != span:
+        return have
+    item["have_upto"] = span
+    if log:
+        log(f"  集数修正：成片 {Path(str(item.get('merged_file'))).name} 只有 {span} 集，"
+            f"本地原本记 {have} 集，已改为 {span}")
+    try:
+        from engine import episodes as _ep
+        fixed = _ep.renumber_dense(str(item.get("id") or ""), span)
+        if fixed and log:
+            log(f"  集账本已按连续编号重排（{fixed} 集）")
+    except Exception:      # noqa: BLE001 —— 账本修不了不影响追更
+        pass
+    return span
+
+
 def human_size(num: float) -> str:
     for unit in ("B", "KB", "MB", "GB", "TB"):
         if abs(num) < 1024 or unit == "TB":
@@ -3599,13 +3678,20 @@ def merge_incremental(old_file: Optional[Path], new_files: list[Path], item: dic
         start = item.get("have_upto") or 0
         end = start
         for path in new_files:
-            info = core.parse_episode_number(path.stem)
-            if info.number is not None:
-                end = max(end, int(info.number))
+            no = new_episode_no(path, item)
+            if no:
+                end = max(end, int(no))
         if core_parts[1]:
             m = re.match(r"(\d+)\s*-\s*(\d+)", core_parts[1])
             if m:
                 start, end = int(m.group(1)), int(m.group(2))
+        # 兜底：成片名里的「1-N」就是这部片子实际几集。素材名认错集号时（剧名带「第3期」），
+        # 绝不能让 have_upto 比盘上真集数还大，否则下次检查就报「本地领先 1 集」。
+        span = merged_file_span({"name": item.get("name"), "merged_file": str(final_path)})
+        if span:
+            if int(end) != span:
+                log(f"  ⚠ 集号对不上：记录算到第 {int(end)} 集，成片名是 1-{span}，按成片名记 {span} 集")
+            start, end = 1, span
 
         # 集级账本：这一刻手里有每段的真实时长，是唯一能把"缺哪一集"记准的时机。
         # 旧成片有账本就沿用（只补新集），没有就按集数均分占位（标 estimate，不当真）。
@@ -3625,8 +3711,7 @@ def merge_incremental(old_file: Optional[Path], new_files: list[Path], item: dic
                                          "source": "estimate", "verified": 0,
                                          "note": "旧成片按集数均分"})
             for idx, path in enumerate(new_files):
-                info = core.parse_episode_number(path.stem)
-                no = getattr(info, "number", None)
+                no = new_episode_no(path, item)
                 if not no:
                     continue
                 pos = (1 if by_old else 0) + idx
@@ -3637,7 +3722,14 @@ def merge_incremental(old_file: Optional[Path], new_files: list[Path], item: dic
                 segments.append({"episode_no": int(no), "duration": dur,
                                  "source": "merge", "verified": 1})
             if segments and item.get("id"):
-                rows = ep_engine.rows_from_segments(final_path, sorted(segments, key=lambda s: int(s["episode_no"])))
+                ordered = sorted(segments, key=lambda s: int(s["episode_no"]))
+                if span and len(ordered) == span:
+                    want = list(range(1, span + 1))
+                    if [int(s["episode_no"]) for s in ordered] != want:
+                        for index, seg in enumerate(ordered, 1):
+                            seg["episode_no"] = index
+                        log(f"  集号按合并顺序校正为 1-{span}（与成片名对齐）")
+                rows = ep_engine.rows_from_segments(final_path, ordered)
                 wrote = ep_engine.write(str(item["id"]), rows)
                 log(f"  集级账本：记下 {wrote} 集（可用于定位缺集）")
         return final_path, int(start), int(end)
@@ -4282,7 +4374,7 @@ def run_item(item: dict, cfg: dict, state: dict, log: Callable,
         return _finish(result)
 
     log(f"  {check.note}")
-    have = int(item.get("have_upto") or 0)
+    have = reconcile_have_upto(item, log)
 
     # 多源：这次选中的可能就是另一个源，采纳它，下次也默认用它（集数一样时不会再摇摆）
     chosen_id = (check.source_id or "").strip()
@@ -4596,12 +4688,21 @@ def run_all(cfg: dict, state: dict, log: Callable,
         # 先跟磁盘对账：成片被改名合并过的话，清单要跟上真实文件，别守着旧路径
         merged = dedupe_items(cfg, log)
         moved = reconcile_items(cfg, log=log)
-        if merged or moved:
+        # 再把「本地到第几集」跟成片名对齐：历史上有素材名里的「第3期」被当成集数，
+        # 记成 3 集而盘上只有 2 集，检查时就冒出「本地领先 1 集」的假警报
+        healed = 0
+        for _it in items:
+            _before = int(_it.get("have_upto") or 0)
+            if reconcile_have_upto(_it) != _before:
+                healed += 1
+        if merged or moved or healed:
             save_config(cfg, keep_disk_settings=True)
             if merged:
                 log(f"  合并重复条目 {len(merged)} 条")
             if moved:
                 log(f"  成片位置按磁盘更新 {len(moved)} 条")
+            if healed:
+                log(f"  集数按成片名修正 {healed} 条")
             items = ([i for i in cfg["items"] if i["id"] == only_id] if only_id
                      else [i for i in cfg["items"] if i.get("enabled")])
         workers = int(cfg["settings"].get("detail_workers") or 6)

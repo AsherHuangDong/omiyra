@@ -169,6 +169,31 @@ def missing(rows: list[dict], upto: int) -> list[int]:
     return [n for n in range(1, int(upto) + 1) if n not in have]
 
 
+def renumber_dense(asset_id: str, upto: int) -> int:
+    """把账本压成连续的 1..upto（按每段的起始秒排序），返回改了几集。
+
+    只在「账本行数正好等于成片集数」时才动手：那说明不是真的缺集，只是编号被认错了
+    （素材名里带「第3期」被当成第 3 集那类）。行数不一致就原样留着，缺集是真实信息。
+    """
+    try:
+        upto = int(upto or 0)
+        if upto <= 0:
+            return 0
+        rows = load(asset_id)
+        if len(rows) != upto:
+            return 0
+        ordered = sorted(rows, key=lambda r: float(r.get("start_sec") or 0))
+        if [int(r["episode_no"]) for r in ordered] == list(range(1, upto + 1)):
+            return 0
+        for index, row in enumerate(ordered, 1):
+            row["episode_no"] = index
+            row["note"] = row.get("note") or "集号已按合并顺序校正"
+        write(asset_id, ordered)
+        return len(ordered)
+    except Exception:      # noqa: BLE001 —— 账本修不了不该把追更搞挂
+        return 0
+
+
 def summary(rows: list[dict]) -> dict:
     """给界面/报告用的一行摘要。"""
     if not rows:

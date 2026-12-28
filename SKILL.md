@@ -107,6 +107,7 @@ description: 使用与维护「己间 OMIYRA（原视频追更管家）」——
   **别把 `D:\tools\telegram-downloader\bin\tgsearch.exe` 换回旧版**：2026-12-28 起新版在会话库被占用时会
   自动改用只读快照（stderr 会有一行「会话库被其它进程占用，改用只读快照继续」），旧版会 `open bolt: timeout`。
 - **页脚数字**：报「行」和报「条目」是两个口径，永远不要只给一个裸数字；`engine/status.py` 是唯一口径来源。
+- **集数怎么数**：新素材只认文件名末尾的 `-N`（`new_episode_no`），剧名里的「第N期 / 第N季 / 第N部」**不是集数**——`merge_core.parse_episode_number` 会把它们认成集号，导致成片名 `1-2`、账本记第 3 集、检查报「本地领先 1 集」。合并收尾用 `merged_file_span` 按 `剧名1-N` 兜底，开跑前 `reconcile_have_upto` 自愈这类历史记录（只修「剧名数字 == 记录且成片名更小」，记录偏小不往上抬）。改这块必跑 `tests/test_episode_numbering.py`。
 - **合并安全闸**：新片不存在 / 0 字节 / 比旧片小 → 保留旧片并写日志，绝不覆盖。
 - **不碰用户自己的视频**：只有 `merged_file` / `output_dir` / `material_dir` 下的旧片才允许删。
 - **exe 路径**：onefile 下 `__file__` 是临时目录，数据必须写 `TOOL_DIR`（exe 旁边），资源取 `RES_DIR`。
