@@ -233,6 +233,28 @@ def t6_engine_exit_code() -> None:
     assert vu._engine_exit_code({"started": False, "reason": "别的怪原因"}) == 3, "其它原因保留 3"
 
 
+def t7_lock_skip_is_zero_exit() -> None:
+    """实证：跨进程锁真被占住时，闸门如实回「已有任务在跑」，计划任务退出码是 0。
+
+    这条走的是真锁文件（`.running.lock` 里写本进程 PID），不是构造假 dict，
+    所以能证明「并发跳过」这条路本身就回 0，而不只是映射表写对了。
+    """
+    import video_updater as vu
+    from engine import scheduler as sched
+
+    lock = core.RunLock(core.LOCK_FILE)
+    lock.__enter__()                      # 自己先占住，等于「上一轮还在跑」
+    try:
+        got = sched.run_guarded({}, {}, lambda *a, **k: None)
+    finally:
+        lock.__exit__(None, None, None)
+    assert got.get("started") is False, f"锁被占时不该开跑，实际 {got}"
+    assert "已有任务在跑" in str(got.get("reason") or ""), f"原因要如实写出来，实际 {got}"
+    code = vu._engine_exit_code(got)
+    assert code == 0, f"并发跳过必须是 0（否则计划任务又显示红叉），实际 {code}"
+    assert not core.LOCK_FILE.exists(), "测完必须把锁文件清掉，别留给下一轮"
+
+
 def main() -> int:
     check("W1 一轮跑完留下 run + item 两层任务", t1_run_and_item_tasks)
     check("W2 task_of / forget 能按条目找回任务号", t2_item_task_of_lookup)
@@ -240,11 +262,12 @@ def main() -> int:
     check("W4 没有录制器时完全静默", t4_no_recorder_is_silent)
     check("W5 重试复用同一个任务号（不多建行）", t5_retry_reuses_one_task)
     check("W6 计划任务退出码：并发跳过算成功、出错算 1", t6_engine_exit_code)
+    check("W7 真占锁时 run_guarded 回跳过、退出码 0", t7_lock_skip_is_zero_exit)
     print()
     if FAILED:
-        print(f"共 6 项，失败 {len(FAILED)} 项")
+        print(f"共 7 项，失败 {len(FAILED)} 项")
         return 1
-    print("共 6 项，失败 0 项")
+    print("共 7 项，失败 0 项")
     return 0
 
 
