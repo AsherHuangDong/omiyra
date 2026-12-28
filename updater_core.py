@@ -156,7 +156,7 @@ def _verify_output_file(path: Path, cfg: dict, log: Callable,
         ffprobe = ""
     want_sha = bool(settings.get("checksum_output"))
     floor = int(min_bytes if min_bytes is not None
-                else (settings.get("min_output_bytes") or 1024))
+                else (settings.get("min_output_bytes") or DEFAULT_MIN_OUTPUT_BYTES))
     result = mod.verify_file(
         path, ffprobe=ffprobe,
         min_bytes=floor,
@@ -244,6 +244,16 @@ CONFIG_FILE = TOOL_DIR / "watchlist.json"
 STATE_FILE = TOOL_DIR / "state.json"
 LOG_DIR = TOOL_DIR / "logs"
 TMP_DIR = TOOL_DIR / ".work"
+
+# v1.14.0 默认值校准：原来的「条目失败重试 = 0」等于"一次不成就记失败"，
+# 遇到会话库被占用这种瞬时故障，当天不会自愈、第二天照旧失败；
+# 「最小成片字节数 = 1024」则等于 1 KB 就算成片合格，坏片几乎判不出来。
+DEFAULT_ITEM_RETRIES = 2
+DEFAULT_MIN_OUTPUT_BYTES = 5 * 1024 * 1024
+# 旧默认值：只在一次性升级时用来识别"用户没动过这一项"
+_OLD_DEFAULT_ITEM_RETRIES = 0
+_OLD_DEFAULT_MIN_OUTPUT_BYTES = 1024
+
 
 def _first_existing(candidates: list[Path], env_key: str = "") -> Path:
     """按顺序挑第一个存在的路径；一个都没有就返回第一个（后面会报缺依赖）。
@@ -578,7 +588,9 @@ class ProgressBoard:
             "done": 0,
             "global_pct": 0.0,
             "current": {},
-            "stats": {"ok": 0, "updated": 0, "failed": 0, "skipped": 0, "new_episodes": 0},
+            # ahead = 本地集数比源还多（源回退/换源后的错位），不能算进"已最新"
+            "stats": {"ok": 0, "updated": 0, "failed": 0, "skipped": 0,
+                      "new_episodes": 0, "ahead": 0},
             "items": [],
             "finished": False,
             "summary": "",
@@ -632,6 +644,8 @@ class ProgressBoard:
     def item_done(self, result: dict) -> None:
         status = str(result.get("status") or "ok")
         new = int(result.get("new") or 0)
+        message = result.get("message") or ""
+        ahead = message.startswith("本地领先")
         with self._lock:
             self.data["done"] = int(self.data["done"]) + 1
             stats = self.data["stats"]
@@ -640,11 +654,13 @@ class ProgressBoard:
             elif new:
                 stats["updated"] += 1
                 stats["new_episodes"] += new
+            elif ahead:
+                # 本地比源多：单列一桶，既不算失败也不算"已最新"
+                stats["ahead"] += 1
             elif status == "skip":
                 stats["skipped"] += 1
             else:
                 stats["ok"] += 1
-            message = result.get("message") or ""
             self.data["items"].append({
                 "id": result.get("id"),
                 "name": result.get("name") or "",
@@ -780,6 +796,13 @@ def default_config() -> dict:
             # v1.13.0：每轮追更开跑前自动快照一次（索引库 + 清单），最多留 10 份，
             # 十分钟内已备过就跳过。备份失败不影响这一轮。
             "auto_backup": True,
+            # v1.14.0：瞬时失败（会话库被占、站点抽风）当天能自愈，默认重试 2 次，
+            # 退避 30/60/120 秒；写 0 仍然等于"一次不成就记失败"。
+            "item_retries": DEFAULT_ITEM_RETRIES,
+            # 成片小于这个字节数就当坏片（5 MB 起步；1 KB 会把空壳文件放过去）
+            "min_output_bytes": DEFAULT_MIN_OUTPUT_BYTES,
+            # 设置项默认值升级到第几版了（load_config 里一次性把"没动过的旧默认值"抬上来）
+            "settings_rev": 1,
         },
         "items": [],
     }
@@ -869,9 +892,37 @@ def load_config() -> dict:
     base = default_config()["settings"]
     for key, val in base.items():
         cfg["settings"].setdefault(key, val)
+    _upgrade_settings(cfg["settings"])
     cfg.setdefault("items", [])
     cfg["_rev"] = config_rev(cfg)
     return cfg
+
+
+def _upgrade_settings(settings: dict) -> None:
+    """把"用户没动过"的危险默认值抬到新默认值（一次性，只抬不改写用户的选择）。
+
+    判定依据是值还等于旧默认值：0 次重试、1024 字节判坏片。用户真把某项
+    调成别的数就不动它；抬过一次就记 `settings_rev`，之后不再重复。
+    """
+    try:
+        rev = int(settings.get("settings_rev") or 0)
+    except (TypeError, ValueError):
+        rev = 0
+    if rev >= 1:
+        return
+    try:
+        retries = int(settings.get("item_retries"))
+    except (TypeError, ValueError):
+        retries = None
+    if retries == _OLD_DEFAULT_ITEM_RETRIES:
+        settings["item_retries"] = DEFAULT_ITEM_RETRIES
+    try:
+        floor = int(settings.get("min_output_bytes"))
+    except (TypeError, ValueError):
+        floor = None
+    if floor is None or floor <= _OLD_DEFAULT_MIN_OUTPUT_BYTES:
+        settings["min_output_bytes"] = DEFAULT_MIN_OUTPUT_BYTES
+    settings["settings_rev"] = 1
 
 
 class ConfigBusy(RuntimeError):
@@ -2637,6 +2688,12 @@ def _tg_search_once(chat: str, query: str, cfg: dict, limit: int,
             raise RuntimeError(f"Telegram 限流了（{detail[:80]}），过一会儿再检查")
         if "登录" in detail or "AUTH" in up or "SESSION" in up or "NOT LOGGED" in up:
             raise RuntimeError(f"Telegram 下载器还没登录：{detail[:120]}")
+        if "打开会话存储" in detail or "OPEN BOLT" in up or "BOLT" in up:
+            # 会话库是 bbolt 独占锁：下载器开着时另一个进程要等锁。
+            # 新版 tgsearch 会复制一份快照继续跑，走到这里说明连快照都没拿到。
+            raise RuntimeError(
+                "Telegram 会话库被下载器占用，这次没拿到快照（下载器可能正在写会话）。"
+                "稍后点「重试选中」即可；反复出现就先关掉下载器再检查")
         raise RuntimeError(f"频道搜索失败：{detail or '没有输出'}")
     data = read_json(out, {})
     if not isinstance(data, dict):
@@ -2889,6 +2946,8 @@ def _check_telegram_search(item: dict, cfg: dict, log: Callable, chat: str,
             note += f"，待补 {len(fresh)} 集"
         elif max_ep > have:
             note += f"，但第 {have + 1} 集之后都下不了"
+        elif max_ep < have:
+            note += f"，本地领先 {have - max_ep} 集（频道只到第 {max_ep} 集）"
         else:
             note += "，已是最新"
         if dropped:
@@ -3068,6 +3127,8 @@ def _check_telegram_scan(item: dict, cfg: dict, log: Callable, chat: str,
         note = f"频道里「{title_hit or item.get('name')}」到第 {max_ep} 集，本地第 {have} 集"
         if max_ep > have:
             note += f"，待补 {max_ep - have} 集"
+        elif max_ep < have:
+            note += f"，本地领先 {have - max_ep} 集（频道只到第 {max_ep} 集）"
         else:
             note += "，已是最新"
         res = CheckResult(latest=max_ep, note=note, new_messages=fresh,
@@ -4255,6 +4316,15 @@ def run_item(item: dict, cfg: dict, state: dict, log: Callable,
             return _finish(result)
         if not fresh:
             item["last_message_id"] = max(last_seen, newest)
+            latest_ch = int(getattr(check, "latest", 0) or 0)
+            if latest_ch and latest_ch < have:
+                # 频道里能认出来的集数比本地少：本地领先，不是"已最新"
+                note = f"本地领先 {have - latest_ch} 集（频道只到第 {latest_ch} 集）"
+                item["last_result"] = note
+                record.update({"last_check": item["last_check"], "last_result": note})
+                result.update(status="skip", message=note)
+                log(f"  {note}")
+                return _finish(result)
             item["last_result"] = "已是最新"
             record.update({"last_check": item["last_check"], "last_result": "已是最新"})
             result.update(message="已是最新")
@@ -4380,6 +4450,25 @@ def run_item(item: dict, cfg: dict, state: dict, log: Callable,
         downloaded = renamed
     else:
         latest = int(check.latest or 0)
+        if not latest:
+            # 站点这次没给出集数：不能跟着说"已是最新"（那是猜的），照实写检查备注
+            note = check.note or "站点没给出最新集数"
+            item["last_result"] = note
+            record.update({"last_check": item["last_check"],
+                           "last_result": note})
+            result.update(status="skip", message=note)
+            log(f"  {note}")
+            return _finish(result)
+        if latest < have:
+            # 逐集对齐：本地比源还多集（换源/源回退后常见），绝不能说"已是最新"。
+            # 这种情况不下载、不合并，但要如实报出来，让清单上那一行能看出异常。
+            note = f"本地领先 {have - latest} 集（源只到第 {latest} 集）"
+            item["last_result"] = note
+            record.update({"last_check": item["last_check"], "last_upto": have,
+                           "last_result": note})
+            result.update(status="skip", message=note)
+            log(f"  {note}：本地第 {have} 集，站点第 {latest} 集，没有可补的新集")
+            return _finish(result)
         if latest <= have:
             item["last_result"] = "已是最新"
             record.update({"last_check": item["last_check"], "last_upto": have,
@@ -4562,6 +4651,9 @@ def run_all(cfg: dict, state: dict, log: Callable,
 
         lock = threading.RLock()
         last_save = [0.0]
+        # 条目 id → 这一轮给它建的任务号。重试时复用它，避免"一条失败三次"
+        # 在任务表里留下三行（v1.14.0 起默认重试 2 次，这点必须先处理）。
+        item_tids: dict[str, str] = {}
 
         def _save_maybe(force: bool = False) -> None:
             """并发跑的时候不必每条都写盘：2 秒内合并成一次，收尾再强制写。"""
@@ -4573,7 +4665,8 @@ def run_all(cfg: dict, state: dict, log: Callable,
                 save_config(cfg, keep_disk_settings=True)
                 save_state(state)
 
-        def _one(item: dict, pos: int, show_current: bool = True) -> dict:
+        def _one(item: dict, pos: int, show_current: bool = True,
+                 reuse_task: str | None = None, attempt: int = 1) -> dict:
             with lock:
                 log("")
                 log(f"【{pos}/{total}】{item['name']}（{item.get('kind')}）")
@@ -4586,7 +4679,17 @@ def run_all(cfg: dict, state: dict, log: Callable,
             _tk = _task_status()
             _item_tid = None
             if rec is not None and _tm is not None and _tk is not None:
-                _item_tid = rec.create_item(run_task, item, status=_tk.PREPARING)
+                if reuse_task:
+                    # 重试走同一个任务号：FAILED → PENDING 是状态机允许的转换，
+                    # run_item 随后会把它推到 PREPARING；每次尝试留一条事件
+                    _item_tid = reuse_task
+                    with contextlib.suppress(Exception):
+                        rec.step(_item_tid, _tk.PENDING, "retry_attempt",
+                                 f"第 {attempt} 次尝试（上一次失败，退避后重试）")
+                else:
+                    _item_tid = rec.create_item(run_task, item, status=_tk.PREPARING)
+                if _item_tid:
+                    item_tids[str(item.get("id"))] = _item_tid
 
             # 任务进度写库要节流：合并进度一秒能回调几十次，不能每次都开事务
             _last_task_progress = [0.0, -1.0]
@@ -4651,10 +4754,16 @@ def run_all(cfg: dict, state: dict, log: Callable,
                     _save_maybe()
             results.sort(key=lambda r: order.get(str(r.get("id")), 0))
         else:
-            # 条目失败重试：默认 0 次（保持原来"一次不成就记失败"的手感），
-            # 用户可以在 settings 里把 item_retries 调大，退避 30/60/120… 秒。
-            max_retries = max(0, int(cfg["settings"].get("item_retries") or 0))
+            # 条目失败重试：v1.14.0 起默认 2 次（会话库被占用、站点抽风这类
+            # 瞬时故障当天能自愈），退避 30/60/120… 秒。写 0 仍然等于不重试。
+            try:
+                max_retries = max(0, int(cfg["settings"].get(
+                    "item_retries", DEFAULT_ITEM_RETRIES)))
+            except (TypeError, ValueError):
+                max_retries = DEFAULT_ITEM_RETRIES
             sched = _sched_mod() if max_retries else None
+            # item_retries 是"重试几次"，调度器算的是"总共尝试几次"：+1 对齐
+            attempt_cap = max_retries + 1
             for pos, item in enumerate(items, 1):
                 # 取消只在下一条目边界生效：正在跑的那条不打断，避免半个文件
                 if rec is not None and run_task and rec.cancel_requested(run_task):
@@ -4666,20 +4775,22 @@ def run_all(cfg: dict, state: dict, log: Callable,
                                   f"跳过 {len(items) - pos + 1} 条")
                     break
                 res = _one(item, pos)
-                # 失败重试（只有用户把 item_retries 调大才会走到这里）
+                # 失败重试（v1.14.0 起默认 2 次，走同一个任务号，只留一行）
                 attempt = 1
                 while (sched is not None and str(res.get("status")) == "error"
-                       and attempt <= max_retries):
-                    plan = sched.retry_plan(attempt, max_retries)
+                       and attempt < attempt_cap):
+                    plan = sched.retry_plan(attempt, attempt_cap)
                     if not plan.get("should_retry"):
                         break
-                    log(f"  ↻ 第 {attempt} 次失败，{plan['delay_seconds']} 秒后重试")
+                    log(f"  ↻ 第 {attempt} 次重试（{plan['delay_seconds']} 秒后）")
                     if _sleep_cancellable(plan["delay_seconds"], run_task, rec):
                         cancelled = True
                         log("  等待重试期间收到取消请求，不再重试")
                         break
                     attempt += 1
-                    res = _one(item, pos, show_current=False)
+                    res = _one(item, pos, show_current=False,
+                               reuse_task=item_tids.get(str(item.get("id"))),
+                               attempt=attempt)
                 results.append(res)
                 board.item_done(res)
                 _save_maybe(force=True)
@@ -4691,7 +4802,13 @@ def run_all(cfg: dict, state: dict, log: Callable,
 
         updated = [r for r in results if r.get("new")]
         failed = [r for r in results if r.get("status") == "error"]
+        # 本地领先（本地比源多集）既不算更新也不算失败，但它必须出现在汇总里：
+        # 以前这类条目被算进"已最新"，用户看到"本地 15 集 / 源最新 12 集 / 已是最新"
+        ahead = [r for r in results
+                 if str(r.get("message") or "").startswith("本地领先")]
         summary = f"检查 {len(results)} 部，更新 {len(updated)} 部"
+        if ahead:
+            summary += f"，本地领先 {len(ahead)} 部"
         if failed:
             summary += f"，失败 {len(failed)} 部"
         state["last_run"] = now_text()

@@ -61,9 +61,12 @@ description: 使用与维护「视频追更管家」——按剧名每天自动�
   - 下载合并：`run_item` → 下载 → `merge_with_videomerger` → 自检 → 原位替换
   - 垃圾回收：`gc_work_dir(max_age_hours=0)`、`gc_logs`、`delete_forever`、`scan_recycle_bin` / `purge_recycle_bin` / `purge_task_exists` / `run_purge_task` / `register_purge_task`
 - `engine/episodes.py`（v1.10.0 集级账本）：`write` / `load` / `missing` / `summary` / `rows_from_segments` / `record_merge` / `estimate_from_duration` / `rebuild_from_logs`。`episode` 表（schema v7，只增不改）；界面是清单页右键「看集表…」（`EpisodeLedgerDialog`）
-- `engine/family.py`（v1.11.0 版本族谱）：`parts` / `build` / `family_of` / `describe` / `conflicts`。基名 = `normalize_title(strip_season(split_title_tag(name)[0]))`，版本标记与季各自独立成条；界面是清单页右键「看族谱…」（`FamilyDialog`），体检报「同族重复」。**改 `split_title_tag` 必跑 `tests/test_family_tree.py`**
+- `engine/family.py`（v1.11.0 版本族谱）：`parts` / `build` / `family_of` / `describe` / `conflicts`。基名 = `normalize_title(strip_season(split_title_tag(name)[0]))`，版本标记与季各自独立成条；界面是清单页右键「同剧多版本…」（`FamilyDialog`，v1.14.0 从「看族谱」改名），体检报「同族重复」。**改 `split_title_tag` 必跑 `tests/test_family_tree.py`**
 - `engine/pending.py`（v1.12.0 待跑队列）：`add` / `take` / `drop` / `clear` / `label`。运行中新增的条目不另起 worker，进 `App.pending_ids`，本轮结束由 `_run_next_pending()` 接上；队列只在界面内存里，`stop_task` 会清空
+- `engine/status.py`（v1.14.0 唯一条目状态口径）：`failure_summary(conn, cfg)` / `failure_entries` / `latest_item_tasks` / `item_state` / `ahead_text` / `display_note` / `filter_items` / `humanize_note` / `STATE_FILTERS`。**总览卡、任务页页脚、运行监控的失败数只能调它**——以前三处各算一次，18 / 8 / 5 同屏。本地集数 > 源最新一律显示「本地领先 N 集」，不许写「已是最新」。改判定必跑 `tests/test_status_aggregate.py` + `tests/test_list_filter_ui.py`
 - 存储安全（v1.13.0）：`updater_core.read_json_checked` / `CONFIG_STATUS` / `config_status()` / `_salvage_config` / `_stash_broken_config`；`write_json(path, data, durable=, keep_bak=)`。**改清单读写必跑 `tests/test_config_safety.py`**——清单读不出来时绝不能用空配置写回磁盘（那是老 bug，133 条会瞬间清零）。自动备份入口 `video_updater.auto_backup()`，开关 `settings.auto_backup`
+- 危险默认值与重试（v1.14.0）：`DEFAULT_ITEM_RETRIES=2` / `DEFAULT_MIN_OUTPUT_BYTES=5MB`，`_upgrade_settings` 只在"值仍等于旧默认值"时抬一次并记 `settings_rev=1`。重试走**同一个任务号**（`item_tids` + `rec.step(...PENDING, "retry_attempt")`），不要在任务表里为每次尝试新建行
+- `storage/library.py` 的就地修复：`relocate_file(conn, old, new)` 只改 `file_record` 的路径/大小/状态，不碰磁盘文件；新路径已有记录时合并成一条（`path_key` 唯一约束）。界面入口是媒体库右键「重新定位文件…」
 - `gui.py`：`App`（三标签页）、`SmartAddDialog`（一个剧名 + 资源库）、`center_window()`、`_silent_gc()`（启动静默清理）、`setup_daily()` / `register_task()` / `query_task_time()`
 - `app.py`：`--engine` 转发到 `video_updater.main()`，并把 `None` 的 stdout/stderr 接到 devnull
 

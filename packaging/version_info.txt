@@ -19,12 +19,12 @@ VSVersionInfo(
         [
           StringStruct('CompanyName', '己间 OMIYRA'),
           StringStruct('FileDescription', '己间 OMIYRA · 本地追更与媒体资产客户端'),
-          StringStruct('FileVersion', '1.13.0'),
+          StringStruct('FileVersion', '1.14.0'),
           StringStruct('InternalName', 'OMIYRA'),
           StringStruct('LegalCopyright', 'Copyright (c) 2026 己间 OMIYRA'),
           StringStruct('OriginalFilename', 'OMIYRA.exe'),
           StringStruct('ProductName', '己间 OMIYRA'),
-          StringStruct('ProductVersion', '1.13.0')
+          StringStruct('ProductVersion', '1.14.0')
         ]
       )
     ]),

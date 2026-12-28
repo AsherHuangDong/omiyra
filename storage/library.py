@@ -11,8 +11,10 @@
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import sqlite3
 import subprocess
 import time
 from pathlib import Path
@@ -338,6 +340,62 @@ def files_of(conn, asset_id: str) -> list[dict]:
 def missing_files(conn) -> list[dict]:
     return [dict(r) for r in conn.execute(
         "SELECT * FROM file_record WHERE file_status='MISSING' ORDER BY file_path")]
+
+
+def relocate_file(conn, old_path, new_path) -> dict:
+    """把索引里的一条文件记录指到新位置（缺失行的就地修复）。
+
+    只改 `file_record`：路径、path_key、大小、状态回 OK。不动磁盘上的文件。
+    新路径如果已经被另一条记录占着（同一文件被扫过两次），就把旧的缺失记录删掉，
+    免得两条记录抢同一个 path_key（`path_key` 上有唯一约束）。
+    """
+    new_path = Path(new_path)
+    if not new_path.exists():
+        return {"ok": False, "detail": f"新位置不存在：{new_path}"}
+    new_key = db.norm_key(new_path)
+    ts = db.now_text()
+    size = None
+    with contextlib.suppress(OSError):
+        size = new_path.stat().st_size
+    old_key = db.norm_key(Path(old_path)) if old_path else ""
+    row = conn.execute(
+        "SELECT id FROM file_record WHERE path_key=?", (old_key,)).fetchone() if old_key else None
+    clash = conn.execute(
+        "SELECT id FROM file_record WHERE path_key=?", (new_key,)).fetchone()
+    try:
+        with conn:
+            if row is not None:
+                fid = str(row["id"])
+                if clash is not None and str(clash["id"]) != fid:
+                    # 新路径已有记录：删旧的那条（它指的是已经不存在的文件）
+                    conn.execute("DELETE FROM file_record WHERE id=?", (fid,))
+                    conn.execute(
+                        "UPDATE file_record SET file_status='OK', updated_at=? WHERE id=?",
+                        (ts, str(clash["id"])))
+                    return {"ok": True, "detail": "新位置已有记录，已合并到那一条"}
+                conn.execute(
+                    "UPDATE file_record SET file_path=?, path_key=?, size_bytes=?, "
+                    "file_status='OK', updated_at=? WHERE id=?",
+                    (str(new_path), new_key, size, ts, fid))
+                return {"ok": True, "detail": f"已指向 {new_path.name}"}
+            # 旧路径在索引里没有（用户删过/换过库）：直接补一条记录，挂到同资产的后面
+            ref = conn.execute(
+                "SELECT asset_id FROM file_record WHERE file_path LIKE ? LIMIT 1",
+                (f"%{new_path.name}",)).fetchone()
+            asset = ref["asset_id"] if ref else None
+            db.upsert_file(conn, {
+                "id": "f-" + hashlib.sha1(new_key.encode("utf-8")).hexdigest()[:16],
+                "asset_id": asset,
+                "file_path": str(new_path),
+                "path_key": new_key,
+                "size_bytes": size,
+                "file_status": "OK",
+                "last_verified_at": ts,
+                "created_at": ts,
+            })
+        return {"ok": True, "detail": f"索引里原来没有这一条，已补上 {new_path.name}"}
+    except sqlite3.IntegrityError as exc:
+        return {"ok": False, "detail": f"路径冲突：{exc}"}
 
 
 def duplicate_groups(conn, min_count: int = 2) -> list[dict]:

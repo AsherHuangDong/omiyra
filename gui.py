@@ -44,6 +44,7 @@ from engine import episodes as ep_engine
 from engine import verify as verify_mod
 from engine import family as family_mod
 from engine import pending as pending_mod
+from engine import status as status_mod
 # 界面层：颜色/字号/间距令牌与全部 ttk 样式都收在 ui.theme 里（A 方案·渐进换皮）
 from ui import theme as ui_theme
 from ui import widgets as ui_w
@@ -95,6 +96,10 @@ ACT_LEVEL_ALL = "全部级别"
 ACT_TYPE_ALL = "全部类型"
 ACT_LEVELS = {ACT_LEVEL_ALL: "", "信息": "info", "警告": "warn", "错误": "error"}
 ACT_LIMIT = 500
+
+# 任务页筛选：与 engine/overview 的三个任务桶同义，只做显示分类
+TASK_FILTER_ALL = "全部"
+TASK_FILTERS = (TASK_FILTER_ALL, "失败待处理", "正在执行", "等待处理", "已完成")
 
 # 添加条目时可选的自定义资源库（显示文案 → core.smart_search 的 mode）
 RES_JUHE = "聚合影库（默认）"
@@ -629,11 +634,17 @@ class App:
         for i in range(4):
             cards.columnconfigure(i, weight=1, uniform="metric")
         self.ov = {}
+        # 卡的容器也留一份：总览上的「N 个文件已找不到」「N 条失败待处理」
+        # 原来只是会变红的文字，点不进去——现在整张卡可点，直接落到能处理它的那一页
+        self._ov_boxes: dict[str, tk.Frame] = {}
         for i, (key, title) in enumerate((("library", "媒体库"), ("size", "占用空间"),
                                           ("watch", "追更清单"), ("task", "任务"))):
             box, value, sub, sub_label = self._metric_card(cards, title)
             box.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else m.gap_inline, 0))
             self.ov[key] = (value, sub, sub_label)
+            self._ov_boxes[key] = box
+        self._bind_card_click(self._ov_boxes["task"], self.goto_task_failed)
+        self._bind_card_click(self._ov_boxes["library"], self.goto_library_missing)
 
         # ── 二、左"最近入库" / 右"任务与最近活动"
         mid = ttk.Frame(page)
@@ -693,6 +704,34 @@ class App:
         self.ov_src_empty.place(relx=0.5, rely=0.5, anchor="center")
         ui_w.paint_tree_tags(self.ov_sources)
 
+    def _bind_card_click(self, box: tk.Misc, handler) -> None:
+        """整张指标卡（含卡里的三行文字）都可以点：子控件不单独绑，就点不动。"""
+        def _walk(widget) -> None:
+            with contextlib.suppress(tk.TclError):
+                widget.configure(cursor="hand2")
+                widget.bind("<Button-1>", lambda e: handler(), add="+")
+            for child in widget.winfo_children():
+                _walk(child)
+        _walk(box)
+
+    def goto_task_failed(self) -> None:
+        """总览 → 任务页：预置「失败待处理」筛选，并选中第一条失败行。"""
+        self.nb.select(self.tab_task)
+        with contextlib.suppress(Exception):
+            self._task_loaded_once = True
+            self._task_filter_state.set("失败待处理")
+            self._task_filter_kw.set("")
+            self._task_sel = ""          # 清掉旧选择，刷新后自动选中筛出来的第一行
+        self.refresh_tasks()
+
+    def goto_library_missing(self) -> None:
+        """总览 → 媒体库：切到「缺失文件」视图（那里才有就地修复的入口）。"""
+        self.nb.select(self.tab_library)
+        with contextlib.suppress(Exception):
+            self._lib_loaded_once = True
+            self.lib_view.set("缺失文件")
+        self.refresh_library()
+
     def refresh_overview(self) -> None:
         """读一次聚合数据刷新总览。任何异常都只落在本页提示里，不影响其它页。"""
         from engine import overview as ov_mod
@@ -711,9 +750,16 @@ class App:
 
         T = ui_theme
         lib, tasks, wl = data["library"], data["tasks"], data["watchlist"]
+        # 失败口径只有一个：按条目去重、以最近一条任务状态为准（engine/status.py）。
+        # 这里不再用 task 表的累计失败行数——那是"历史有多少次失败"，不是"现在有几条要处理"。
+        try:
+            fails = status_mod.failure_summary(conn, self.cfg)
+        except Exception:  # noqa: BLE001
+            fails = {"count": 0, "items": [], "reasons": {}}
+        self._ov_fail_count = int(fails.get("count") or 0)
         self.ov["library"][0].set(f"{lib['assets']} 部 · {lib['files']} 个文件")
         if lib["missing"]:
-            self.ov["library"][1].set(f"{lib['missing']} 个文件已找不到")
+            self.ov["library"][1].set(f"{lib['missing']} 个文件已找不到 · 点这里查看")
             self.ov["library"][2].configure(foreground=T.DANGER)
         else:
             self.ov["library"][1].set("索引与实际文件一致")
@@ -725,10 +771,10 @@ class App:
         self.ov["watch"][0].set(f"{wl['enabled']}/{wl['total']}")
         self.ov["watch"][1].set(f"其中 {wl['auto_merge']} 部会自动并入成片")
 
-        bad = tasks["failed"]
+        bad = self._ov_fail_count
         self.ov["task"][0].set(f"{tasks['running']} 在跑 · {tasks['waiting']} 等待")
-        self.ov["task"][1].set(f"{bad} 条失败待处理" if bad else
-                               f"历史完成 {tasks['completed']} 条")
+        self.ov["task"][1].set(f"{bad} 条失败待处理 · 点这里查看" if bad else
+                               f"没有失败待处理 · 历史完成 {tasks['completed']} 条")
         self.ov["task"][2].configure(foreground=T.DANGER if bad else T.INK_DIM)
 
         # 最近入库
@@ -744,8 +790,8 @@ class App:
 
         # 任务一句话 + 最近活动
         self.ov_task_line.set(
-            f"正在执行 {tasks['running']} · 等待 {tasks['waiting']} · 失败 {bad}"
-            f"　（累计 {tasks['total']} 条任务）")
+            f"正在执行 {tasks['running']} · 等待 {tasks['waiting']}"
+            f"　（历史累计 {tasks['total']} 条任务；当前待处理见上面那张卡）")
         self.ov_activity.delete(*self.ov_activity.get_children())
         for row in data["activity"]:
             level = str(row.get("level") or "")
@@ -771,10 +817,31 @@ class App:
 
     # ---------------------------------------------------------------- 清单页
     def _build_list_tab(self) -> None:
+        self._list_refresh_job = None
         # 页脚先 pack（固定高度的行要在 expand 容器之前占位），
         # 与媒体库同一套语言：左边说"这份清单多大"，右边说"现在显示什么"
         foot, self.list_hint_var, self.list_shown_var = ui_w.footer(self.tab_list)
         foot.pack(side="bottom", fill="x", pady=(ui_theme.px(self.tab_list, 8), 0))
+
+        # 筛选行：搜索（剧名/片源/频道）+ 状态。134 条靠滚动找一条的成本太高，
+        # 而且"这条到底失败没"以前只能自己看"上次结果"那一列
+        lbar = ttk.Frame(self.tab_list)
+        lbar.pack(fill="x", pady=(0, ui_theme.px(self.tab_list, 8)))
+        self.list_search = tk.StringVar()
+        ui_w.search_box(lbar, self.list_search, placeholder="搜索剧名、片源、频道",
+                        width=26).pack(side="left")
+        self.list_search.trace_add("write", lambda *_: self._schedule_list_refresh())
+        self.list_state = tk.StringVar(value="全部")
+        self.list_state_box = ttk.Combobox(
+            lbar, textvariable=self.list_state, width=10, state="readonly",
+            values=status_mod.STATE_FILTERS)
+        self.list_state_box.pack(side="left", padx=(ui_theme.px(self.tab_list, 8), 0))
+        self.list_state_box.bind("<<ComboboxSelected>>", lambda e: self.refresh_table())
+        # 失败条数做成可点的快捷键：日常最常做的事就是"先处理坏掉的那几条"
+        self.list_fail_btn = ttk.Button(lbar, text="", style="Ghost.TButton",
+                                        command=self._only_failed_items)
+        self.list_fail_btn.pack(side="right")
+
         # 整页只有一张表，用无标题边框容器（标签名已经在顶部导航上写过了）
         card, frame = ui_w.section(self.tab_list, padding=(8, 6))
         card.pack(fill="both", expand=True)
@@ -805,6 +872,8 @@ class App:
         # 行色收进 theme 令牌：这两处原来各写一遍裸十六进制，改主题时要满文件找
         self.tree.tag_configure("off", foreground=ui_theme.INK_DIM)
         self.tree.tag_configure("behind", foreground=ui_theme.WARN)
+        # 上次跑挂了：整行红字（放在最后，颜色优先于"停用"的灰）
+        self.tree.tag_configure("fail", foreground=ui_theme.DANGER)
         # 待跑队列里的条目：品牌浅蓝底，和"落后要更新"的橙色区分开
         self.tree.tag_configure("queued", background=ui_theme.BRAND_SOFT)
         self.list_empty = ui_w.empty_state(
@@ -859,7 +928,7 @@ class App:
         self.stats_row = ttk.Frame(body)
         self.stats_row.pack(anchor="w", pady=(m.gap_inline - 2, 0))
         self.stat_bits: list[tuple[ttk.Label, ttk.Label]] = []
-        for _i in range(6):
+        for _i in range(8):
             lbl = ttk.Label(self.stats_row, text="")
             sep = ttk.Label(self.stats_row, text="·", style="Meta.TLabel")
             self.stat_bits.append((lbl, sep))
@@ -1159,8 +1228,29 @@ class App:
         self._audit_line = ""      # 最近一次体检的结论，任务库刷新时优先显示它
         foot.pack(side="bottom", fill="x", pady=(ui_theme.px(page, 8), 0))
 
+        # 筛选栏：状态 + 剧名。总览卡点进来时会预置成「失败待处理」，
+        # 所以这里必须真的能把列表缩到那几条失败上（以前只能滚 200 行自己找）
+        fbar = ttk.Frame(page)
+        fbar.pack(fill="x", pady=(0, ui_theme.px(page, 6)))
+        ttk.Label(fbar, text="状态", style="Hint.TLabel").pack(side="left")
+        self._task_filter_state = tk.StringVar(value=TASK_FILTER_ALL)
+        self._task_filter_box = ttk.Combobox(
+            fbar, textvariable=self._task_filter_state, width=10, state="readonly",
+            values=TASK_FILTERS)
+        self._task_filter_box.pack(side="left", padx=(4, ui_theme.px(page, 10)))
+        self._task_filter_box.bind("<<ComboboxSelected>>", lambda e: self.refresh_tasks())
+        ttk.Label(fbar, text="剧名", style="Hint.TLabel").pack(side="left")
+        self._task_filter_kw = tk.StringVar()
+        tkw = ttk.Entry(fbar, textvariable=self._task_filter_kw, width=18)
+        tkw.pack(side="left", padx=(4, 6))
+        # 输入即筛（防抖 200ms），不必回车
+        self._task_filter_kw.trace_add("write", lambda *_: self._schedule_task_refresh())
+        self._task_fail_var = tk.StringVar(value="")
+        ttk.Label(fbar, textvariable=self._task_fail_var,
+                  style="Hint.TLabel").pack(side="right")
+
         card, frame = ui_w.section(page, padding=(8, 6))
-        card.pack(fill="both", expand=True, pady=(ui_theme.px(page, 8), 0))
+        card.pack(fill="both", expand=True, pady=(0, 0))
         columns = ("status", "type", "title", "progress", "started", "note")
         self.task_tree = ttk.Treeview(frame, columns=columns, show="headings",
                                       selectmode="browse", height=8)
@@ -1351,8 +1441,42 @@ class App:
             with contextlib.suppress(Exception):
                 os.startfile(str(path))
 
+    def _schedule_task_refresh(self) -> None:
+        """任务页筛选输入防抖：每敲一个字就重读库没必要，200ms 后再刷。"""
+        job = getattr(self, "_task_refresh_job", None)
+        if job:
+            with contextlib.suppress(Exception):
+                self.root.after_cancel(job)
+        self._task_refresh_job = self.root.after(200, self.refresh_tasks)
+
+    def _task_row_match(self, row: dict) -> bool:
+        """任务页当前筛选：状态档 + 剧名关键词（都在库里的行上判，不查第二次）。"""
+        from engine import overview as ov_mod
+        state = self._task_filter_state.get() if hasattr(self, "_task_filter_state") else TASK_FILTER_ALL
+        status = str(row.get("status") or "")
+        if state == "失败待处理" and status not in ov_mod.FAILED_STATUSES:
+            return False
+        if state == "正在执行" and status not in ov_mod.RUNNING_STATUSES:
+            return False
+        if state == "等待处理" and status not in ov_mod.WAITING_STATUSES:
+            return False
+        if state == "已完成" and status != "COMPLETED":
+            return False
+        kw = (self._task_filter_kw.get() if hasattr(self, "_task_filter_kw") else "").strip().lower()
+        if kw:
+            hay = f"{row.get('title') or ''} {row.get('status_note') or ''}".lower()
+            if kw not in hay:
+                return False
+        return True
+
     def refresh_tasks(self) -> None:
-        """从库里读最近的任务，按时间倒序铺到列表里。"""
+        """从库里读最近的任务，按时间倒序铺到列表里。
+
+        底部的"已完成 / 失败"是**历史任务行**的分布（一轮 134 部就是 134 行），
+        和总览卡上的"当前 N 条失败待处理"不是一件事，所以这里明确写"历史"，
+        并单独给出同一个当前待处理数——三处界面从此只有一个失败数字。
+        """
+        self._task_refresh_job = None
         try:
             from domain import task as dom_task
             label = dom_task.label
@@ -1363,6 +1487,9 @@ class App:
         except Exception as exc:  # noqa: BLE001
             self.task_hint_var.set(f"读任务库失败：{type(exc).__name__}: {exc}")
             return
+
+        rows_all = rows
+        rows = [row for row in rows_all if self._task_row_match(row)]
 
         self.task_tree.delete(*self.task_tree.get_children())
         self._task_rows.clear()
@@ -1387,7 +1514,9 @@ class App:
                 row.get("title") or "",
                 pct,
                 str(row.get("started_at") or "")[11:19] or str(row.get("created_at") or "")[11:19],
-                row.get("status_note") or "",
+                # 说明列也走人话：技术原文（open bolt: timeout）不该摊在界面上，
+                # 原文仍留在任务事件与日志里可查
+                status_mod.humanize_note(row.get("status_note") or ""),
             ), tags=(tag,) if tag else ())
 
         counts = {}
@@ -1395,11 +1524,28 @@ class App:
             counts[str(row.get("status"))] = counts.get(str(row.get("status")), 0) + 1
         if rows:
             bits = "，".join(f"{label(k)} {v}" for k, v in sorted(counts.items()))
+            if len(rows) != len(rows_all):
+                bits = f"筛出 {len(rows)}/{len(rows_all)} 条　·　{bits}"
             with contextlib.suppress(Exception):
-                self.task_shown_var.set(bits)
+                # 右边这组数字是"最近 200 行"的分布，和左边的"当前失败待处理"
+                # 不是一件事，所以明确标出是"近 200 行"
+                self.task_shown_var.set(f"近 200 行：{bits}")
         else:
             with contextlib.suppress(Exception):
-                self.task_shown_var.set("")
+                self.task_shown_var.set(
+                    f"筛出 0/{len(rows_all)} 条" if rows_all else "")
+        # 唯一口径的当前待处理数：和总览卡、运行监控是同一个数字
+        try:
+            fails = status_mod.failure_summary(self._task_conn(), self.cfg)
+            fail_n = int(fails.get("count") or 0)
+            reasons = fails.get("reasons") or {}
+            top = max(reasons.items(), key=lambda kv: kv[1]) if reasons else None
+        except Exception:  # noqa: BLE001
+            fail_n, top = 0, None
+        with contextlib.suppress(Exception):
+            self._task_fail_var.set(
+                f"当前 {fail_n} 条失败待处理" + (f"（多为：{top[0]}）" if top and fail_n else "")
+                if fail_n else "当前没有失败待处理")
         # 状态栏那一句话是共用的：任务库每隔几秒刷新一次，会把刚跑完的体检结论直接顶掉
         # （实测：点完「库体检」，状态栏闪一下就变回「最近 N 条任务」）。
         # 体检结论比"最近 N 条任务"更该占着，刷新到它时优先写它；体检进行中也不抢。
@@ -1407,9 +1553,10 @@ class App:
             pass
         elif getattr(self, "_audit_line", ""):
             self.task_hint_var.set(self._audit_line)
-        elif rows:
+        elif rows_all:
             self.task_hint_var.set(
-                f"最近 {len(rows)} 条任务　·　任务只描述过程，不替代磁盘上的文件")
+                f"最近 {len(rows_all)} 条任务（历史上限 200）　·　"
+                f"当前 {fail_n} 条失败待处理　·　任务只描述过程，不替代磁盘上的文件")
         else:
             self.task_hint_var.set("还没有任务记录：跑一次追更（或只检查）就会出现。")
         self._toggle_overlay(getattr(self, "task_empty", None), not rows)
@@ -1986,7 +2133,7 @@ class App:
         self.refresh_sources()
 
     def show_family_tree(self) -> None:
-        """选中条目的版本族谱：同基名的其他版本/季各是第几季、本地到第几集。"""
+        """选中条目的「同剧多版本」：同基名的其他版本/季各是第几季、本地到第几集。"""
         item = self.selected_item() or {}
         if not item:
             messagebox.showinfo(APP_TITLE, "先在清单里选一条", parent=self.root)
@@ -2527,6 +2674,40 @@ class App:
         with contextlib.suppress(OSError):
             subprocess.Popen(["explorer", "/select,", path])
 
+    def relocate_lib_file(self) -> None:
+        """把索引里这一条指到文件现在的位置（缺失行的就地修复入口）。
+
+        只改索引（`file_record` 的路径与状态），不移动、不改名、不删任何文件——
+        用户自己在资源管理器里挪过/改过名之后，这是最省事的对账方式。
+        """
+        sel = self.lib_tree.selection()
+        if not sel:
+            self.lib_hint_var.set("先在列表里选一条")
+            return
+        old = str(self._lib_paths.get(sel[0]) or "")
+        start_dir = str(Path(old).parent) if old else ""
+        if start_dir and not Path(start_dir).is_dir():
+            start_dir = ""
+        new = filedialog.askopenfilename(
+            title="这个文件现在在哪？（只更新索引，不会改动文件）",
+            initialdir=start_dir or None,
+            filetypes=[("视频文件", "*.mp4 *.mkv *.ts *.avi *.mov *.flv *.wmv *.m4v"),
+                       ("所有文件", "*.*")])
+        if not new:
+            return
+        try:
+            conn = self._lib_conn()
+            res = lib_media.relocate_file(conn, old, new)
+        except Exception as exc:  # noqa: BLE001
+            self.lib_hint_var.set(f"重新定位失败：{type(exc).__name__}: {exc}")
+            return
+        if not res.get("ok"):
+            self.lib_hint_var.set(f"没定位成：{res.get('detail') or '未知原因'}")
+            return
+        self.refresh_library()
+        self.lib_hint_var.set(
+            f"已把索引里的这一条指到 {Path(new).name}（只改索引，没动文件）")
+
     # ------------------------------------------------------------------ 清单
     @staticmethod
     def _sort_key(item: dict) -> tuple:
@@ -2539,10 +2720,28 @@ class App:
         return (0 if enabled else 1, 0 if behind else 1, -gap,
                 (item.get("name") or ""))
 
+    def _schedule_list_refresh(self) -> None:
+        """清单搜索输入防抖（输入即筛，不必回车）。"""
+        if self._list_refresh_job:
+            with contextlib.suppress(Exception):
+                self.root.after_cancel(self._list_refresh_job)
+        self._list_refresh_job = self.root.after(200, self.refresh_table)
+
+    def _only_failed_items(self) -> None:
+        """一键看失败：状态切到「失败待处理」；已经在这个筛选下就切回全部。"""
+        self.list_state.set("全部" if self.list_state.get() == "失败待处理" else "失败待处理")
+        self.refresh_table()
+
     def refresh_table(self) -> None:
+        self._list_refresh_job = None
         self.tree.delete(*self.tree.get_children())
         behind_n = 0
-        for item in sorted(self.cfg["items"], key=self._sort_key):
+        fail_n = 0
+        keyword = self.list_search.get() if hasattr(self, "list_search") else ""
+        state = self.list_state.get() if hasattr(self, "list_state") else "全部"
+        all_items = self.cfg["items"]
+        shown = status_mod.filter_items(all_items, keyword, state)
+        for item in sorted(shown, key=self._sort_key):
             if item.get("kind") == "telegram":
                 kind = "Telegram"
             else:
@@ -2560,14 +2759,20 @@ class App:
             have = int(item.get("have_upto") or 0)
             latest = int(item.get("source_latest") or 0)
             latest_text = f"{latest} 集" if latest else "未查到"
-            behind = bool(latest) and latest > have
+            st = status_mod.item_state(item)
+            behind = st == "behind"
             tags = []
             if not item.get("enabled"):
                 tags.append("off")
             if behind:
                 tags.append("behind")
                 behind_n += 1
-            note_text = item.get("last_result") or item.get("note") or ""
+            if st == "failure":
+                tags.append("fail")
+                fail_n += 1
+            # 「上次结果」按当下两个集数重算：本地比源多时不允许再写"已是最新"，
+            # 技术串（open bolt: timeout / Max retries）也换成人话，原文仍留在日志里
+            note_text = status_mod.display_note(item)
             # 队列里的条目在「上次结果」列直接写排队名次：添加完马上能看见"我在后面等"
             if str(item.get("id")) in (self.pending_ids or []):
                 tags.append("queued")
@@ -2583,15 +2788,20 @@ class App:
                 # 还没跑过检查时，把备注（比如自动匹配的「疑似…请核对」）显示出来
                 note_text,
             ), tags=tuple(tags))
-        self._toggle_overlay(getattr(self, "list_empty", None), not self.cfg["items"])
+        self._toggle_overlay(getattr(self, "list_empty", None), not shown)
         with contextlib.suppress(Exception):
-            self.nb.set_badge(self.tab_list, str(len(self.cfg["items"])))
-            total = len(self.cfg["items"])
-            enabled = sum(1 for i in self.cfg["items"] if i.get("enabled"))
+            self.nb.set_badge(self.tab_list, str(len(all_items)))
+            total = len(all_items)
+            enabled = sum(1 for i in all_items if i.get("enabled"))
+            shown_txt = f"显示 {len(shown)}/{total}" if len(shown) != total else f"共 {total}"
             self.list_hint_var.set(
-                f"清单 {total} 条 · 启用 {enabled} · 待更新 {behind_n}"
-                "　·　选中一行后右键可编辑 / 移除")
-            self.list_shown_var.set("")
+                f"清单 {total} 条 · 启用 {enabled} · 待更新 {behind_n} · 失败 {fail_n}"
+                "　·　选中一行后右键可检查 / 立即追更 / 编辑 / 移除")
+            self.list_shown_var.set(shown_txt)
+            if hasattr(self, "list_fail_btn"):
+                self.list_fail_btn.configure(
+                    text=(f"失败待处理 {fail_n} 条 · 点这里只看它们" if fail_n
+                          else "没有失败待处理"))
 
     def selected_item(self):
         sel = self.tree.selection()
@@ -2708,8 +2918,17 @@ class App:
             messagebox.showinfo(APP_TITLE, f"自动匹配完成，当前共有 {matched} 条填好片源。")
 
     def _focus_item(self, item_id: str) -> None:
-        """在清单里选中某一条并滚到眼前。"""
+        """在清单里选中某一条并滚到眼前。
+
+        清单有搜索/筛选之后，"新加的那条"可能被筛掉了——那就先清掉筛选再选，
+        否则用户点了添加却看不到刚加的条目（界面上像"没加上"）。
+        """
         try:
+            if not self.tree.exists(item_id):
+                with contextlib.suppress(Exception):
+                    self.list_search.set("")
+                    self.list_state.set("全部")
+                self.refresh_table()
             if self.tree.exists(item_id):
                 self.tree.selection_set(item_id)
                 self.tree.focus(item_id)
@@ -2752,6 +2971,31 @@ class App:
         self.refresh_table()
         self._focus_item(new["id"])
         self._start_or_queue(new["id"], name)
+
+    def _check_one_item(self, item_id) -> None:
+        """只检查这一条（不下载、不合并）：出了问题的条目先看清再说。"""
+        item_id = str(item_id or "")
+        item = next((i for i in self.cfg["items"] if str(i.get("id")) == item_id), None)
+        if item is None:
+            self.status_var.set("这一条已经不在清单里了")
+            return
+        pid = core.running_pid()
+        if pid:
+            messagebox.showinfo(APP_TITLE,
+                                f"任务正在运行（PID {pid}），先等它结束再单独检查这一条。")
+            return
+        self.status_var.set(f"正在检查「{item.get('name')}」…")
+        self.start_task(check_only=True, only_id=item_id)
+
+    def _run_one_item(self, item_id) -> None:
+        """立即追更这一条：空闲就开跑，正在跑就进待跑队列（和「添加」同一条链路）。"""
+        item_id = str(item_id or "")
+        item = next((i for i in self.cfg["items"] if str(i.get("id")) == item_id), None)
+        if item is None:
+            self.status_var.set("这一条已经不在清单里了")
+            return
+        name = str(item.get("name") or item_id)
+        self._start_or_queue(item_id, name)
 
     def _start_or_queue(self, item_id: str, name: str, extra: str = "") -> None:
         """有空跑就立刻跑这一条；正在跑就排到队尾，本轮结束后自动接上。"""
@@ -2864,8 +3108,14 @@ class App:
             item = self.selected_item() or {}
             menu.add_command(label=str(item.get("name") or "—"), state="disabled")
             menu.add_separator()
+            # 就地处理：不用开任务页跑整轮，也不用删了重加
+            menu.add_command(label="检查这一条",
+                             command=lambda i=item.get("id"): self._check_one_item(i))
+            menu.add_command(label="立即追更",
+                             command=lambda i=item.get("id"): self._run_one_item(i))
+            menu.add_separator()
             menu.add_command(label="看集表…", command=self.show_episode_ledger)
-            menu.add_command(label="看族谱…", command=self.show_family_tree)
+            menu.add_command(label="同剧多版本…", command=self.show_family_tree)
             menu.add_command(label="编辑…", state="disabled" if locked else "normal",
                              command=self.edit_item)
             menu.add_command(label="在资源管理器中显示",
@@ -2910,6 +3160,8 @@ class App:
             menu.add_command(label="打开文件", command=self.open_lib_file)
             menu.add_command(label="在资源管理器中显示", command=self.open_lib_dir)
             menu.add_command(label="复制路径", command=lambda p=path: self._copy_path(p))
+            # 缺失行原来只能标红、没有任何补救入口：点这里直接指到"文件现在在哪"
+            menu.add_command(label="重新定位文件…", command=self.relocate_lib_file)
             menu.add_separator()
             menu.add_command(label="加入追更清单", command=self.add_lib_to_list)
         try:
@@ -3390,12 +3642,26 @@ class App:
                              ui_theme.BRAND if stats["new_episodes"] else ui_theme.INK_DIM))
             parts.append(f"已最新 {stats.get('ok', 0)} 部")
             bits.append((f"已最新 {stats.get('ok', 0)} 部", ui_theme.INK_DIM))
+            if stats.get("ahead"):
+                # 本地比源多集的那几条：既不是"已最新"也不是失败，单独报出来
+                parts.append(f"本地领先 {stats['ahead']} 部")
+                bits.append((f"本地领先 {stats['ahead']} 部", ui_theme.WARN))
             if stats.get("skipped"):
                 parts.append(f"跳过 {stats['skipped']} 部")
                 bits.append((f"跳过 {stats['skipped']} 部", ui_theme.INK_DIM))
             if stats.get("failed"):
-                parts.append(f"失败 {stats['failed']} 部")
-                bits.append((f"失败 {stats['failed']} 部", ui_theme.DANGER))
+                parts.append(f"本次失败 {stats['failed']} 部")
+                bits.append((f"本次失败 {stats['failed']} 部", ui_theme.DANGER))
+            # 当前待处理（按条目去重）：跑完才显示，和总览卡、任务页是同一个数字
+            if not running:
+                try:
+                    pending_n = int(status_mod.failure_summary(
+                        self._task_conn(), self.cfg).get("count") or 0)
+                except Exception:  # noqa: BLE001
+                    pending_n = 0
+                parts.append(f"当前待处理 {pending_n} 条")
+                bits.append((f"当前待处理 {pending_n} 条",
+                             ui_theme.DANGER if pending_n else ui_theme.OK))
             self.stats_var.set("　·　".join(parts))
             self._paint_stats([(t, c) for t, c in bits])
         else:
@@ -4410,13 +4676,17 @@ class EpisodeLedgerDialog:
 
 
 class FamilyDialog:
-    """版本族谱：同一个基名下的所有版本与季（各自独立追更，但同属一部）。"""
+    """同剧多版本：同一个基名下的所有版本与季（各自独立追更，但同属一部）。
+
+    原来叫「版本族谱」——"族谱"是内部概念，用户看不出它是"同一部剧的
+    各种写法/季各追到第几集"，所以界面上一律改成「同剧多版本」。
+    """
 
     def __init__(self, app: "App", item: dict) -> None:
         self.app = app
         self.item = item
         self.win = tk.Toplevel(app.root)
-        self.win.title(f"族谱 · {item.get('name') or '—'}")
+        self.win.title(f"同剧多版本 · {item.get('name') or '—'}")
         self.win.transient(app.root)
 
         # 高度跟着条目数走：只有两条的小族不该撑出大半屏空白
@@ -4436,7 +4706,7 @@ class FamilyDialog:
         self.warn_var = tk.StringVar()
         self.warn_label = ttk.Label(head, textvariable=self.warn_var, style="Warn.TLabel")
         self.warn_label.pack(anchor="w", pady=(3, 0))
-        ttk.Label(head, text="同一版本的不同写法算同族；版本或季不同就是各自独立的一条，"
+        ttk.Label(head, text="同名不同写法算同一部；版本或季不同就是各自独立的一条，"
                             "集数各算各的。",
                   style="Hint.TLabel").pack(anchor="w", pady=(3, 0))
 
@@ -4479,7 +4749,7 @@ class FamilyDialog:
         self.tree.delete(*self.tree.get_children())
         if not fam:
             self.empty.place(relx=0.5, rely=0.45, anchor="center")
-            self.head_var.set("没有族谱信息")
+            self.head_var.set("没有同一部剧的其它版本或季")
             return
         self.empty.place_forget()
         me = str(self.item.get("id") or "")
@@ -4500,7 +4770,7 @@ class FamilyDialog:
             ), tags=tuple(tags))
         seasons = "、".join(f"第 {s} 季" for s in fam["seasons"])
         tags_txt = "、".join(fam["tags"]) if fam["tags"] else "无（同名不同季）"
-        self.head_var.set(f"「{fam['base']}」同族 {len(fam['members'])} 条　·　"
+        self.head_var.set(f"「{fam['base']}」同一部共 {len(fam['members'])} 条　·　"
                           f"季：{seasons}　·　版本：{tags_txt}")
         dupes = fam["dupes"]
         if dupes:
@@ -4838,9 +5108,10 @@ class SettingsDialog:
         "telegram_max_per_run": ("每轮最多补几集", 0, 99,
                                  "频道一次放出几十集时别拉满带宽；0 = 不限。"),
         "item_retries": ("条目失败重试", 0, 5,
-                         "单条失败后自动重试次数，退避 30/60/120 秒。0 = 不重试。"),
+                         "单条失败后自动重试次数，退避 30/60/120 秒。默认 2；写 0 = 不重试。"),
         "min_output_bytes": ("最小成片字节数", 1024, 52428800,
-                             "低于它视为坏片，不替换旧片。默认 1024（约 1 KB）。"),
+                             "低于它视为坏片，不替换旧片。默认 5242880（约 5 MB）；"
+                             "调回 1024 等于不设防，不建议。"),
     }
 
     def __init__(self, app: "App") -> None:

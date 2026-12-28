@@ -52,12 +52,14 @@ class FakeBoard:
         self.events.append(("finish", summary))
 
 
-def _run(items, tmpdir, with_recorder: bool = True, dry_run: bool = True, hook=None):
+def _run(items, tmpdir, with_recorder: bool = True, dry_run: bool = True, hook=None,
+         retries: int = 0):
     """跑一轮 run_all。返回 (库连接, 录制器, 日志)。
 
     所有会写真实文件的收尾动作都被拦掉，只有任务库落在 tmpdir 里。
+    默认 `item_retries=0`：这一套验的是"单次尝试"的接线（重试另见 W5）。
     """
-    cfg = {"items": items, "settings": {}}
+    cfg = {"items": items, "settings": {"item_retries": int(retries)}}
     state = {"items": {}}
     monkey = []
     for name in ("save_config", "save_state", "gc_work_dir", "clear_detail_cache"):
@@ -179,16 +181,58 @@ def t4_no_recorder_is_silent():
         assert state["items"]["i1"]["last_result"].startswith("失败"), "失败仍要写回条目状态"
 
 
+def t5_retry_reuses_one_task():
+    """条目重试（v1.14.0 默认 2 次）走同一个任务号：任务表仍只有 run + item 两行。
+
+    退避等待换成 0 秒，免得测试真的睡 30/60 秒。
+    """
+    class FakeSched:
+        @staticmethod
+        def retry_plan(attempts, max_retries=3):
+            return {"should_retry": int(attempts) < int(max_retries),
+                    "delay_seconds": 0, "attempts": attempts,
+                    "max_retries": max_retries}
+
+    with tempfile.TemporaryDirectory() as tmp:
+        orig_catalog, orig_sched, orig_sleep = (core.check_catalog, core._sched_mod,
+                                                core._sleep_cancellable)
+        core.check_catalog = _neuter_network()
+        core._sched_mod = lambda: FakeSched
+        core._sleep_cancellable = lambda seconds, run_task, rec: False
+        rec = None
+        try:
+            cfg, state, rec, logs = _run(
+                [{"id": "i1", "name": "测试剧", "enabled": True, "kind": "youzi"}],
+                tmp, retries=2)
+        finally:
+            core.check_catalog, core._sched_mod, core._sleep_cancellable = (
+                orig_catalog, orig_sched, orig_sleep)
+        path = os.path.join(tmp, "library.db")
+        rec.close()
+        conn = db.open_db(path)
+        rows = db.list_tasks(conn)
+        assert len(rows) == 2, f"重试不该多建任务行，实际 {len(rows)} 行：{[r['id'] for r in rows]}"
+        item_row = [r for r in rows if r["task_type"] == "item"][0]
+        assert item_row["status"] == "FAILED", f"三次都失败，item 应为 FAILED，实际 {item_row['status']}"
+        evs = db.list_task_events(conn, item_row["id"])
+        kinds = [str(e.get("event_type") or "") for e in evs]
+        assert "retry_attempt" in kinds, f"重试要留事件，实际 {kinds}"
+        conn.close()
+        retried = sum(1 for line in logs if "次重试" in line)
+        assert retried == 2, f"应重试 2 次（共 3 次尝试），实际日志 {retried} 次：{logs}"
+
+
 def main() -> int:
     check("W1 一轮跑完留下 run + item 两层任务", t1_run_and_item_tasks)
     check("W2 task_of / forget 能按条目找回任务号", t2_item_task_of_lookup)
     check("W3 取消在条目之间生效", t3_cancel_between_items)
     check("W4 没有录制器时完全静默", t4_no_recorder_is_silent)
+    check("W5 重试复用同一个任务号（不多建行）", t5_retry_reuses_one_task)
     print()
     if FAILED:
-        print(f"共 4 项，失败 {len(FAILED)} 项")
+        print(f"共 5 项，失败 {len(FAILED)} 项")
         return 1
-    print("共 4 项，失败 0 项")
+    print("共 5 项，失败 0 项")
     return 0
 
 

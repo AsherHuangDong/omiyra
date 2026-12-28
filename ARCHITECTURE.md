@@ -362,6 +362,27 @@ match_queries        生成搜索用的多组关键词
 （库用 SQLite Backup API 一致性快照，清单直接复制），保留 10 份、
 十分钟内跳过、失败只记一行不阻断。开关是 `settings.auto_backup`（默认 true）。
 
+### 10.3 条目状态与失败口径（v1.14.0 · `engine/status.py`）
+
+同一件事（"昨天是不是有失败、有几条"）以前在三处各算一次，三种口径：总览按 `task`
+表状态累计、任务页按最近 200 行的状态分布、监控页读本轮 `progress.json` 统计。
+结果是 18 / 8 / 5 三个数字同屏。现在只有一个函数：`failure_summary(conn, cfg)`。
+
+| 概念 | 规则 |
+| --- | --- |
+| 失败待处理 | 每个条目取**最近一条** item 任务（`task_type='item'`，按 id 倒序）的状态，落在 `FAILED / NEEDS_ATTENTION / NEEDS_RECOVERY` 记一条；同一条目多源失败只算一条 |
+| 没有任务记录 | 回落 `item.last_result` 的失败前缀（`失败：` / `检查失败` / `频道搜索失败` / `下载失败` / `合并失败`） |
+| 逐集对齐 | 源 > 本地 = 待更新；源 = 本地 = 已是最新；**本地 > 源 = 「本地领先 N 集（源只到第 N 集）」**（`ahead_text`） |
+| 界面文案 | `display_note(item)` 按当下两个数字重算，本地领先时不允许再显示"已是最新"；技术串经 `humanize_note` 换人话，原文仍在日志 |
+| 清单筛选 | `filter_items(items, keyword, state)`，关键词匹配剧名/片源/频道/地址，状态四档 `STATE_FILTERS` |
+
+三个界面（总览卡、任务页页脚、运行监控统计）全部调这一个模块；`ProgressBoard` 里
+本地领先单独记 `ahead` 桶，不并进 `ok`。
+
+危险默认值的一次性抬升也在这里配：`DEFAULT_ITEM_RETRIES=2`、
+`DEFAULT_MIN_OUTPUT_BYTES=5MB`，由 `updater_core._upgrade_settings` 只在
+"值仍等于旧默认值"时抬一次并记 `settings_rev=1`。
+
 ---
 
 ## 11. 定时任务
