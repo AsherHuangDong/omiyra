@@ -1,5 +1,24 @@
 # 更新记录
 
+## v1.14.6（2026-12-29 · 改名后索引里的文件名不再留旧名；目录对照不再全量哈希）
+
+### 修复
+- **`storage/library.py: relocate_file()` 改路径时连 `filename` / `extension` 一起改**：
+  上一版拆条把 `F:\girls\有五个姐姐的我\有五个姐姐的我第一二季1-10.mp4` 改名成「…第一季1-10.mp4」
+  后，`file_record.file_path` 已指向新名，`filename` 列却还留着旧名「…第一二季1-10.mp4」——
+  媒体库/导出只要按 `filename` 取名字，改名的痕迹又露出来了（名实不符换个地方回来）。
+  现在三处（`file_path` / `path_key` / `filename`+`extension`）一起走。
+- 新增 `storage/library.py: repair_filenames(conn)`：按 `file_path` 尾名校正历史漏改的行，
+  跑一次幂等。装机库当时 1 行不一致（`f-1a2ae1b166d-37260`），已就地修正。
+
+### 口径
+- **目录对照不再对成片全量哈希**：字节数直接取索引库 `file_record.size_bytes`，SHA 只在
+  「本轮新生成或改名」的文件上算一次。索引库 `checksum` 列目前 158/158 全空（库内合计 451.9 GB），
+  没有现成 SHA 可复用——要复用得先填，属后续工作，不在每轮取证里做。
+
+### 测试
+- `tests/test_v1146_relocate_filename.py`：9 项（改路径三处同步、旧名不再留存、repair 幂等）。
+
 ## v1.14.5（2026-12-29 · 集级账本补齐到 134/134；「第一二季」按季拆条；exe 命令行不再静默开界面）
 
 ### 修复

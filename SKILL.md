@@ -159,3 +159,8 @@ description: 使用与维护「己间 OMIYRA（原视频追更管家）」——
   立刻跑第二轮看新增条目 0 且成片哈希不变。只给「`--preflight` exit 0」会被判不通过。
 - 换机器从零验证：临时目录 `git clone` → `pip install -r requirements.txt` → `python video_updater.py --status`
   → `python app.py --preflight`，不依赖开发目录与已装环境。
+
+- **改名/移库后三处一起走**：`file_path`、`path_key`、`filename`+`extension`。只改前两个会让界面
+  露出旧文件名（1.14.6 才修）。历史漏改用 `storage/library.py: repair_filenames(conn)` 幂等修正。
+- **目录对照别对成片全量哈希**：几十 GB 的成片按字节数核对（取 `file_record.size_bytes`），SHA 只对
+  本轮新生成/改名的文件算一次；索引库 `checksum` 列目前是空的，没有现成 SHA 可复用。

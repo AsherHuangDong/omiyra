@@ -426,9 +426,10 @@ def relocate_file(conn, old_path, new_path) -> dict:
                         (ts, str(clash["id"])))
                     return {"ok": True, "detail": "新位置已有记录，已合并到那一条"}
                 conn.execute(
-                    "UPDATE file_record SET file_path=?, path_key=?, size_bytes=?, "
-                    "file_status='OK', updated_at=? WHERE id=?",
-                    (str(new_path), new_key, size, ts, fid))
+                    "UPDATE file_record SET file_path=?, path_key=?, filename=?, extension=?, "
+                    "size_bytes=?, file_status='OK', updated_at=? WHERE id=?",
+                    (str(new_path), new_key, new_path.name, new_path.suffix.lower(),
+                     size, ts, fid))
                 return {"ok": True, "detail": f"已指向 {new_path.name}"}
             # 旧路径在索引里没有（用户删过/换过库）：直接补一条记录，挂到同资产的后面
             ref = conn.execute(
@@ -448,6 +449,29 @@ def relocate_file(conn, old_path, new_path) -> dict:
         return {"ok": True, "detail": f"索引里原来没有这一条，已补上 {new_path.name}"}
     except sqlite3.IntegrityError as exc:
         return {"ok": False, "detail": f"路径冲突：{exc}"}
+
+
+def repair_filenames(conn) -> int:
+    """把 `filename` / `extension` 校正成 `file_path` 的尾名，返回修正行数。
+
+    历史版本的 `relocate_file()` 改了 `file_path`/`path_key` 却漏改 `filename`，
+    界面上就会露出旧文件名（改名前/后名字对不上）。只动这两列，不动磁盘。
+    """
+    ts = db.now_text()
+    fixed = 0
+    with conn:
+        for r in conn.execute(
+                "SELECT id, file_path, filename, extension FROM file_record").fetchall():
+            path = Path(r["file_path"] or "")
+            if not str(path):
+                continue
+            want_name, want_ext = path.name, path.suffix.lower()
+            if r["filename"] != want_name or (r["extension"] or "") != want_ext:
+                conn.execute(
+                    "UPDATE file_record SET filename=?, extension=?, updated_at=? WHERE id=?",
+                    (want_name, want_ext, ts, str(r["id"])))
+                fixed += 1
+    return fixed
 
 
 def duplicate_groups(conn, min_count: int = 2) -> list[dict]:
