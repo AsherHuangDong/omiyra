@@ -125,6 +125,21 @@ description: 使用与维护「己间 OMIYRA（原视频追更管家）」——
 - **不碰用户自己的视频**：只有 `merged_file` / `output_dir` / `material_dir` 下的旧片才允许删。
 - **exe 路径**：onefile 下 `__file__` 是临时目录，数据必须写 `TOOL_DIR`（exe 旁边），资源取 `RES_DIR`。
 - **弹窗居中**：所有 `Toplevel` 用 `center_window(win, w, h, parent)`，不要依赖默认坐标。
+- **exe 上跑命令行要认入口**：`app.py` 只把 `CLI_FLAGS` 里的参数（`--check/--status/--init/
+  --match/--item/--backup/--restore/--list-backups/--managed/--forget-missing/--purge-bin/
+  --install-purge-task/--quiet`）和 `--engine` 转给引擎，其余落到 `gui.main()`。v1.14.5 前只认
+  `--engine`，于是 `OMIYRA.exe --check --item <id>` 会静默弹一个窗口——**进程不退、日志一字不写**，
+  很容易被当成卡死（真机上就这么误判过一轮）。老版本 exe 一律写成
+  `OMIYRA.exe --engine --check --item <id> --quiet`。
+- **体检要指对库**：`tools/audit_library.py` 的 `--root` 决定读哪份 `library.db`（v1.14.5 起
+  一进来就设 `OMIYRA_DB`）。不指就是源码目录那份，报告数字会和装机库对不上（32/134 vs 134/134）。
+- **集级账本**：`--rebuild-ledger` 只认 `logs\` 里还留着的合并记录，跑第二遍零变化（幂等，
+  549 行 → 549 行）。一条账本都没有的条目用 `episodes.estimate_from_duration()`
+  按集数均分补（`source='estimate'`、`verified=0`）——它只声称"有几集"，不许当逐集精确数据用。
+- **按季拆条目：先改盘上文件名，再改清单**。`run_item` 在 `merged_file` 不存在时会按
+  `剧名*` 在同目录兜底认底片；顺序反了，新加的第二季条目首轮合并会把第一季的大成片认成
+  自己的底片（`有五个姐姐的我第一二季` 就是这么踩的：拆条后第一季 10/10「已是最新」、
+  第二季「发现 10 个新集」才算真的分开）。
 
 ## 交付与验证习惯
 

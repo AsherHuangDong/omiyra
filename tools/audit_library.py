@@ -43,9 +43,11 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     root = Path(args.root)
+    # 账本在索引库里；`--root` 指哪份数据，就只读/只写哪份库。
+    # 这一行以前只在 --rebuild-ledger 时设置，导致「不带 --rebuild-ledger 的体检」
+    # 悄悄读了源码目录那份 library.db（装好的库 134/134，报告却写 32/134）。
+    os.environ["OMIYRA_DB"] = str(root / "library.db")
     if args.rebuild_ledger:
-        # 账本在索引库里；让它跟着这次体检的数据目录走（别人的库不该被写）
-        os.environ["OMIYRA_DB"] = str(root / "library.db")
         cfg0 = load_cfg(root)
         names = {str(i.get("name")): str(i.get("id")) for i in (cfg0.get("items") or []) if i.get("id")}
         from engine import episodes as ep_mod

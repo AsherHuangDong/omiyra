@@ -12,6 +12,27 @@ from __future__ import annotations
 import os
 import sys
 
+# 引擎/维护类参数：带上这些参数说明用户想要"跑一次命令"，不是"开界面"。
+# v1.14.5 前只在第一个参数是 `--engine` 时才转发，所以 `OMIYRA.exe --check --item X`
+# 会静悄悄开出一个界面窗口（进程不退、日志一个字不写），上一次排查「闪一下就多一个窗口」
+# 有一半是这条造成的。`--diag/--preflight/--set-aumid/--inspect` 由各自分支先处理。
+CLI_FLAGS = {
+    "--check", "--status", "--init", "--match", "--item", "--backup", "--restore",
+    "--list-backups", "--managed", "--forget-missing", "--purge-bin",
+    "--install-purge-task", "--quiet",
+}
+
+
+def _cli_args(argv: list[str]) -> list[str] | None:
+    """要跑引擎就返回引擎参数，要开界面就返回 None。"""
+    if not argv:
+        return None
+    if argv[0] == "--engine":
+        return argv[1:]
+    if argv[0] in CLI_FLAGS:
+        return argv
+    return None
+
 
 def _fix_std_streams() -> None:
     """打包成无控制台 exe 后 stdout/stderr 是 None，print 会抛异常。
@@ -27,10 +48,11 @@ def _fix_std_streams() -> None:
 def main() -> int:
     _fix_std_streams()
     argv = sys.argv[1:]
-    if argv and argv[0] == "--engine":
-        sys.argv = [sys.argv[0]] + argv[1:]
+    cli = _cli_args(argv)
+    if cli is not None:
+        sys.argv = [sys.argv[0]] + cli
         import video_updater
-        return int(video_updater.main(argv[1:]) or 0)
+        return int(video_updater.main(cli) or 0)
     if argv and argv[0] == "--diag":
         # 打包成无控制台 exe 后 print 无处可去，所以诊断结果写进 diag.txt：
         #   OMIYRA.exe --diag   →  TOOL_DIR\diag.txt
