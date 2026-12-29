@@ -64,6 +64,8 @@ SRC_NAMES = {"youzi": "柚子短剧", "yeguo": "野果短剧"}
 ALL_EXT_LABEL = "全部格式"
 # 媒体库「状态」筛选：全部 / 只看缺失 / 只看同名同大小的疑似重复
 LIB_VIEW_ALL = "全部"
+# 媒体库刷新时按磁盘对账的最小间隔（秒）：边打字边 stat 没必要，5 秒足够"实时"
+LIB_RECONCILE_EVERY = 5.0
 # 媒体库排序下拉：「标题 ↑」→ (列 key, 是否降序)。表头点击与下拉共用这一份映射，
 # 两边不会出现"表头按季排、下拉写着标题"这种各说各话。
 LIB_SORT_ITEMS = (
@@ -2508,6 +2510,20 @@ class App:
                                   anchor=anchor,
                                   command=lambda k=key: self.sort_library(k))
 
+    def _lib_reconcile(self, conn) -> dict:
+        """按磁盘现状对账索引库（节流），失败不阻断列表。返回本次/上次的对账结果。"""
+        now = time.monotonic()
+        last = getattr(self, "_lib_reconciled_at", 0.0)
+        if now - last < LIB_RECONCILE_EVERY and getattr(self, "_lib_last_rec", None):
+            return self._lib_last_rec
+        self._lib_reconciled_at = now
+        try:
+            rec = lib_media.reconcile_files(conn)
+        except Exception as exc:  # noqa: BLE001
+            rec = {"error": f"{type(exc).__name__}: {exc}"}
+        self._lib_last_rec = rec
+        return rec
+
     def refresh_library(self) -> None:
         self._lib_refresh_job = None
         tree = self.lib_tree
@@ -2520,6 +2536,10 @@ class App:
         except Exception as exc:  # noqa: BLE001
             self.lib_hint_var.set(f"索引库打不开：{exc}")
             return
+
+        # 「实时反映真实磁盘」就靠这一步：进页面/每次刷新都按磁盘对账（每条记录一次 stat，
+        # 5 秒内只算一次）。不改磁盘，只把库里已经和磁盘对不上的记录改成现状。
+        rec = self._lib_reconcile(conn)
 
         view = self.lib_view.get()
         if view == "疑似重复":
@@ -2556,7 +2576,7 @@ class App:
         sort_col, sort_desc = self._lib_sort
         rows = lib_media.list_assets(
             conn, query=query, ext=ext,
-            status="missing" if view == "缺失文件" else "",
+            status="missing" if view == "缺失文件" else "present",
             sort=LIB_SORT_OF_COLUMN.get(sort_col, sort_col), desc=sort_desc)
         self._paint_lib_headings()
         for r in rows:
@@ -2574,11 +2594,30 @@ class App:
                 self._lib_paths[iid] = sample
         counts = db_lib.table_counts(conn)
         lack = len(lib_media.missing_files(conn))
+        try:
+            on_disk = int(conn.execute(
+                "SELECT COUNT(*) FROM file_record WHERE file_status='OK'").fetchone()[0])
+        except Exception:  # noqa: BLE001
+            on_disk = -1
+        stamp = str((rec or {}).get("at") or "")
         self.lib_hint_var.set(
-            f"索引 {counts.get('asset', 0)} 部 / {counts.get('file_record', 0)} 个文件"
-            f" · 缺失 {lack}" + (f" · 只看 {ext}" if ext else ""))
+            f"磁盘上 {on_disk} 个成片 · 条目 {counts.get('asset', 0)} 部"
+            f" · 缺失 {lack}" + (f" · 只看 {ext}" if ext else "")
+            + (f" · 已按磁盘对账 {stamp[11:19]}" if stamp else ""))
         self.lib_shown_var.set(f"共 {len(rows)} 部 · {self._lib_sort_name()}")
-        self._toggle_overlay(getattr(self, "lib_empty", None), not rows)
+        empty = getattr(self, "lib_empty", None)
+        if not rows and empty is not None:
+            # 空列表也要说清"为什么空"：搜不到 / 没有缺失 / 磁盘上的片子还没进索引
+            if query:
+                empty.set_text(f"没有标题含「{query}」的条目", "换个关键词，或清空搜索框看全部")
+            elif view == "缺失文件":
+                empty.set_text("没有缺失的文件", "索引里登记的文件都在磁盘上")
+            elif lack:
+                empty.set_text("磁盘上的成片还没进索引",
+                               f"另有 {lack} 条记录指向的文件已经不在了，切到「缺失文件」可核对")
+            else:
+                empty.set_text("媒体库里还没有内容", "点「扫描索引」建立索引（只读磁盘，不改动任何文件）")
+        self._toggle_overlay(empty, not rows)
 
     def scan_library_async(self) -> None:
         """扫描放后台线程：界面照常能切页、能操作，完成后回到主线程刷新。"""

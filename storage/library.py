@@ -255,6 +255,172 @@ def prune_orphan_assets(conn) -> int:
     return cur.rowcount
 
 
+RECONCILE_EVERY = 5.0        # 秒：界面两次"按磁盘对账"之间的最小间隔
+
+
+def reconcile_files(conn, log: Optional[Callable] = None, rename_claim: bool = True) -> dict:
+    """按磁盘现状对账 `file_record`——**不重扫目录树**，每条记录只做一次 stat。
+
+    为什么要有：`scan_and_ingest()` 只在手动「扫描索引」时对账，于是用户在资源管理器里
+    改名、合并、删掉成片之后，库里的旧记录会一直以「● 正常」的样子挂在媒体库列表上
+    （看到的是一部已经不存在的片子）。这里把对账搬到每次刷新页面的路径上：
+    文件没了→`MISSING`，回来了→`OK`，大小变了就地更新。
+
+    三步，全部只改索引、绝不碰磁盘：
+    1. 存在性：stat 一遍，缺的标 `MISSING`、回来的复位 `OK`；
+    2. 改名认领：同一目录里"同大小、同扩展名、新名字还没登记"的文件认成同一条记录
+       （挪了个地方/改了名，不该变成"一条缺失 + 一条新增"）；
+    3. 认领孤儿：`asset_id` 为空或指向不存在资产的文件记录（`record_verify()` 校验写下的
+       合并成片就属于这种），按文件名解析出的剧名/季挂到已有资产上；没有就建一条本地资产。
+       不给这一步，合并好的 1-N 成片会"在库里但不在任何条目下"，媒体库看不见它。
+    """
+    log = log or (lambda *a, **k: None)
+    started = time.time()
+    ts = db.now_text()
+    rows = [dict(r) for r in conn.execute(
+        "SELECT id, asset_id, file_path, path_key, filename, extension, size_bytes, file_status "
+        "FROM file_record")]
+    known = {str(r["path_key"] or "") for r in rows}
+
+    keep: list[tuple[dict, int]] = []
+    gone: list[dict] = []
+    for r in rows:
+        try:
+            st = Path(str(r["file_path"] or "")).stat()
+        except OSError:
+            gone.append(r)
+            continue
+        keep.append((r, int(st.st_size)))
+
+    revived = resized = renamed = missing = 0
+    claimed_ids: set[str] = set()
+    with conn:
+        for r, size in keep:
+            if r["file_status"] == "MISSING":
+                revived += 1
+                conn.execute(
+                    "UPDATE file_record SET file_status='OK', size_bytes=?, last_verified_at=?, "
+                    "updated_at=? WHERE id=?", (size, ts, ts, str(r["id"])))
+            elif int(size) != int(r["size_bytes"] or 0):
+                # 大小对不上：同名文件被换过内容，别让界面继续报旧体积
+                resized += 1
+                conn.execute("UPDATE file_record SET size_bytes=?, updated_at=? WHERE id=?",
+                             (size, ts, str(r["id"])))
+
+        if rename_claim and gone:
+            listings: dict[str, list[tuple[Path, int]]] = {}
+            for r in gone:
+                old = Path(str(r["file_path"] or ""))
+                size = int(r["size_bytes"] or 0)
+                if size <= 0:
+                    continue
+                folder = str(old.parent).lower()
+                if folder not in listings:
+                    items: list[tuple[Path, int]] = []
+                    with contextlib.suppress(OSError):
+                        for entry in old.parent.iterdir():
+                            with contextlib.suppress(OSError):
+                                if entry.is_file():
+                                    items.append((entry, int(entry.stat().st_size)))
+                    listings[folder] = items
+                hit = None
+                for cand, csize in listings[folder]:
+                    key = db.norm_key(cand)
+                    if key in known or csize != size:
+                        continue
+                    if cand.suffix.lower() != old.suffix.lower():
+                        continue
+                    hit = cand
+                    break
+                if hit is None:
+                    continue
+                key = db.norm_key(hit)
+                conn.execute(
+                    "UPDATE file_record SET file_path=?, path_key=?, filename=?, extension=?, "
+                    "size_bytes=?, file_status='OK', last_verified_at=?, updated_at=? WHERE id=?",
+                    (str(hit), key, hit.name, hit.suffix.lower(), size, ts, ts, str(r["id"])))
+                known.add(key)
+                claimed_ids.add(str(r["id"]))
+                renamed += 1
+
+        for r in gone:
+            if str(r["id"]) in claimed_ids or r["file_status"] == "MISSING":
+                continue
+            missing += 1
+            conn.execute(
+                "UPDATE file_record SET file_status='MISSING', last_verified_at=?, updated_at=? "
+                "WHERE id=?", (ts, ts, str(r["id"])))
+
+    # 认领孤儿记录：先修好状态再做，免得把刚标成 MISSING 的又挂到资产上当成"有片"
+    orphans = [dict(x) for x in conn.execute(
+        "SELECT id, asset_id, file_path FROM file_record "
+        "WHERE asset_id IS NULL OR asset_id NOT IN (SELECT id FROM asset)")]
+    adopted = 0
+    if orphans:
+        pairs = existing_asset_ids(conn)
+        assets_have = {r["id"]: int(r["have_upto"] or 0)
+                       for r in conn.execute("SELECT id, have_upto FROM asset")}
+        bump: dict[str, int] = {}
+        with conn:
+            for r in orphans:
+                path = Path(str(r["file_path"] or ""))
+                parsed = _parse(path)
+                if parsed:
+                    title = str(parsed["name"])
+                    season = int(parsed["season"] or 1)
+                    aid = pairs.get((title, season)) or asset_id_for(title, season)
+                    if aid not in assets_have:
+                        db.upsert_asset(conn, {
+                            "id": aid, "title": title, "season": season, "media_type": "video",
+                            "kind": "local", "have_upto": int(parsed["end"]), "enabled": True,
+                            "status": "active",
+                            "meta_json": json.dumps({"from": "library-reconcile",
+                                                     "episodes": [parsed["start"], parsed["end"]]},
+                                                    ensure_ascii=False),
+                        })
+                        assets_have[aid] = int(parsed["end"])
+                    pairs[(title, season)] = aid
+                    bump[aid] = max(bump.get(aid, 0), int(parsed["end"]))
+                else:
+                    title = path.stem
+                    aid = pairs.get((title, 1)) or loose_asset_id(db.norm_key(path))
+                    if aid not in assets_have:
+                        db.upsert_asset(conn, {
+                            "id": aid, "title": title, "season": 1, "media_type": "video",
+                            "kind": "local", "have_upto": 0, "enabled": True, "status": "active",
+                            "meta_json": json.dumps({"from": "library-reconcile", "unparsed": True},
+                                                    ensure_ascii=False),
+                        })
+                        assets_have[aid] = 0
+                    pairs[(title, 1)] = aid
+                conn.execute("UPDATE file_record SET asset_id=?, updated_at=? WHERE id=?",
+                             (aid, ts, str(r["id"])))
+                adopted += 1
+            for aid, end in bump.items():
+                if int(assets_have.get(aid, 0)) < int(end):
+                    conn.execute("UPDATE asset SET have_upto=?, updated_at=? WHERE id=?",
+                                 (int(end), ts, aid))
+
+    pruned = prune_orphan_assets(conn)
+    db.set_setting(conn, "library_reconciled_at", json.dumps(ts))
+    rep = {
+        "checked": len(rows),
+        "present": len(keep),
+        "missing": missing,
+        "revived": revived,
+        "resized": resized,
+        "renamed": renamed,
+        "adopted": adopted,
+        "pruned": pruned,
+        "at": ts,
+        "seconds": round(time.time() - started, 2),
+    }
+    if missing or revived or resized or renamed or adopted or pruned:
+        log(f"[媒体库] 按磁盘对账：新标缺失 {missing}、复活 {revived}、认出改名 {renamed}、"
+            f"认领文件 {adopted}、改大小 {resized}、清空壳 {pruned}，用时 {rep['seconds']}s")
+    return rep
+
+
 def probe_metadata(conn, ffprobe: str = "", limit: int = 200, log: Optional[Callable] = None) -> dict:
     """给还没元数据的文件补时长/分辨率（P2.6）。失败留空，绝不阻断入库。"""
     log = log or (lambda *a, **k: None)
@@ -325,6 +491,7 @@ def list_assets(conn, query: str = "", ext: str = "", status: str = "", limit: i
                COUNT(f.id) AS files,
                GROUP_CONCAT(f.file_path, '|') AS all_paths,
                SUM(CASE WHEN f.file_status='MISSING' THEN 1 ELSE 0 END) AS missing,
+               SUM(CASE WHEN f.file_status='OK' THEN 1 ELSE 0 END) AS ok_files,
                MAX(f.duration) AS duration,
                MAX(f.width) AS width, MAX(f.height) AS height
         FROM asset a LEFT JOIN file_record f ON f.asset_id = a.id
@@ -346,6 +513,10 @@ def list_assets(conn, query: str = "", ext: str = "", status: str = "", limit: i
         rows = [r for r in rows if r["id"] in keep or (r["files"] == 0)]
     if status == "missing":
         rows = [r for r in rows if (r["missing"] or 0) > 0]
+    elif status == "present":
+        # 「全部」= 磁盘上真有成片的条目。零文件（只有追更清单条目）和"文件全丢"的
+        # 都不进这一档：媒体库要对着磁盘说话，追更清单另有一页。
+        rows = [r for r in rows if (r["ok_files"] or 0) > 0]
 
     def _key(r: dict) -> tuple:
         title = (r.get("title") or "").lower()

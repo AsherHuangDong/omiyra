@@ -128,7 +128,17 @@ description: 使用与维护「己间 OMIYRA（原视频追更管家）」——
 - **bbolt 独占**：两个 `tgsearch` 进程同时开会都超时；并发只能靠 `-batch -jobs` 在进程内做。
   **别把 `D:\tools\telegram-downloader\bin\tgsearch.exe` 换回旧版**：2026-12-28 起新版在会话库被占用时会
   自动改用只读快照（stderr 会有一行「会话库被其它进程占用，改用只读快照继续」），旧版会 `open bolt: timeout`。
+- **媒体库必须跟着磁盘走（v1.15.2）**：列表只 `SELECT` 库里的行就是「假正常」——
+  在资源管理器里改名/合并/删掉的片子会一直以「● 正常」挂着。`refresh_library()` 现在先跑
+  `storage/library.py: reconcile_files()`：① 每条记录 `stat` 一次，没了→`MISSING`、回来→`OK`、
+  大小变了就地更新；② 同目录同大小同扩展名且新名字没登记的文件认成**改名**（不产生"一缺失一新增"）；
+  ③ `asset_id` 为空的文件记录（`record_verify()` 写下的合并成片全是这种）按文件名挂回对应资产
+  并把 `have_upto` 提到实际集数。默认视图 `list_assets(status="present")` 只列"盘上真有片"的条目，
+  「缺失文件」视图才留给对不上的。改这块必跑 `tests/test_v1152_library_reconcile.py`。
+  **别把对账塞进 `refresh_library` 之外的地方单独跑**：界面、右键修复、扫描三处必须同一条路径。
 - **页脚数字**：报「行」和报「条目」是两个口径，永远不要只给一个裸数字；`engine/status.py` 是唯一口径来源。
+  媒体库页脚同理：写「磁盘上 N 个成片 · 条目 M 部 · 缺失 K」（v1.15.2 前写的是
+  「索引 145 部 / 160 个文件 · 缺失 5」，把清单条目算成了片子、缺失数也和磁盘实测对不上）。
 - **集数怎么数**：新素材只认文件名末尾的 `-N`（`new_episode_no`），剧名里的「第N期 / 第N季 / 第N部」**不是集数**——`merge_core.parse_episode_number` 会把它们认成集号，导致成片名 `1-2`、账本记第 3 集、检查报「本地领先 1 集」。合并收尾用 `merged_file_span` 按 `剧名1-N` 兜底，开跑前 `reconcile_have_upto` 自愈这类历史记录（只修「剧名数字 == 记录且成片名更小」，记录偏小不往上抬）。改这块必跑 `tests/test_episode_numbering.py`。
 - **清单是权威、索引库是投影**：`watchlist.json` 的 `have_upto` 是判定用的唯一口径，`library.db` 的
   `asset.have_upto` 必须跟它一致。历史上扫描入库用的是 `MAX(have_upto, ?)`（只升不降），清单却会被
