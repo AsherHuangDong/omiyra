@@ -1783,6 +1783,69 @@ def _cached_detail(catalog, source_id: str, url: str, ttl: float = _DETAIL_TTL):
     return detail
 
 
+def _juhe_season_episodes(seasons: list, title: str, name: str) -> tuple[object, int]:
+    """多季页面该报哪一季的集数：剧名/页内季名写了第 N 季就报那一季，否则报最多的那季。
+
+    「有五个姐姐的我 · 第3季」这种一页装三季的，整页 24 集对加第 3 季的人没有意义；
+    和检查时选季同一个口径才不会自相矛盾（检查也是按季取集数）。
+    """
+    want = season_from_name(name) or season_from_name(title)
+    if want:
+        for s in seasons:
+            if season_from_name(str(getattr(s, "name", "") or "")) == want:
+                return s, want
+    return max(seasons, key=lambda s: len(s.episodes)), 0
+
+
+def _juhe_annotate_counts(cands: list[dict], catalog, say: Callable, name: str = "",
+                          workers: int = 4) -> None:
+    """给聚合影库的候选补上「共几集」，就在结果表里显示出来。
+
+    影库搜索只回标题和链接，集数得读剧集页才知道。每一部多读一次页面即可
+    （最多 8 条、4 路并发，1 秒级），读不到就留空——宁可显示「—」，也不编一个集数。
+    多季页面报「剧名点明的那一季」的集数，没点明才报最多的一季。
+    """
+    todo = [c for c in cands
+            if str(c.get("kind") or "") == "youzi" and str(c.get("url") or "").strip()]
+    if not todo:
+        return
+
+    def one(cand: dict) -> tuple[dict, str]:
+        try:
+            detail = _cached_detail(catalog, str(cand.get("source") or ""),
+                                    str(cand.get("url") or ""))
+        except Exception as exc:      # noqa: BLE001 - 单个页面读不到不能拖垮整次搜索
+            return cand, f"{type(exc).__name__}: {exc}"[:120]
+        seasons = [s for s in (detail.seasons or []) if getattr(s, "episodes", None)]
+        if not seasons:
+            return cand, "剧集页里一集都没解析出来"
+        picked, want = _juhe_season_episodes(seasons, str(cand.get("title") or ""), name)
+        picks = [int(getattr(e, "index", 0) or 0) for e in picked.episodes]
+        latest = max([i for i in picks if i > 0], default=0)
+        count = len(picked.episodes)
+        if not count:
+            return cand, "剧集页里一集都没解析出来"
+        cand["episodes"] = count
+        cand["latest"] = latest
+        cand["seasons"] = len(seasons)
+        label = str(cand.get("source_label") or cand.get("source") or "")
+        bits = [label]
+        if len(seasons) > 1:
+            total = sum(len(s.episodes) for s in seasons)
+            # 集数一列已经写了这一季的集数，详情列只补充「整页其实几季几集」
+            bits.append(f"第 {want} 季，整页 {len(seasons)} 季 {total} 集" if want
+                        else f"{len(seasons)} 季，最多的一季 {count} 集")
+        if latest and latest != count:
+            bits.append(f"到第 {latest} 集")
+        cand["detail"] = "｜".join(bits)
+        return cand, ""
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(workers))) as pool:
+        for cand, problem in pool.map(one, todo):
+            if problem:
+                say(f"    {cand.get('title') or '?'} 的集数没读到：{problem}")
+
+
 def _sources_stale(item: dict, days: float = 7) -> bool:
     """候选源列表是否需要刷新（没建过、或超过一周没更新）。"""
     if item.get("kind") == "telegram" or not item.get("url"):
@@ -5567,6 +5630,8 @@ def smart_search(title: str, cfg: dict, log: Optional[Callable] = None,
         if not out["candidates"]:
             out["notes"].append(f"聚合影库没有「{name}」")
         else:
+            # 结果表里要能直接看到集数：每部多读一次剧集页（读不到就留「—」）
+            _juhe_annotate_counts(out["candidates"], catalog, say, name=name)
             say(f"  聚合影库找到 {len(out['candidates'])} 条相近的")
 
     # 2) 兜底：只有 auto 才去清单里已追的频道搜（选了「聚合影库」就只查影库，不越界）

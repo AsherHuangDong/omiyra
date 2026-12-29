@@ -122,6 +122,9 @@ description: 使用与维护「己间 OMIYRA（原视频追更管家）」——
 - **季号别串**：`_tg_group_hits()` 会剔掉「正文明写第 N 季、且与条目不同季」的命中（`_tg_season_ok`）。
   以前频道里第二季的 10 集会算进第三季的进度，第三季明明 3 集会显示 10 集。正文没写季号的仍放行。
   改这块必跑 `tests/test_v1150_global_search.py`。
+- **影库候选的集数**：添加条目的「集数」一列，影库候选要 `_juhe_annotate_counts()` 额外读剧集页
+  （`_cached_detail`，≤8 条 4 路并发）才有数；多季页面按「剧名点明的第 N 季」报，没点明报最多的一季。
+  读不到就留「—」，**不要拿整页总数或磁盘上的集数顶上**。改这块必跑 `tests/test_v1151_juhe_episode_counts.py`。
 - **bbolt 独占**：两个 `tgsearch` 进程同时开会都超时；并发只能靠 `-batch -jobs` 在进程内做。
   **别把 `D:\tools\telegram-downloader\bin\tgsearch.exe` 换回旧版**：2026-12-28 起新版在会话库被占用时会
   自动改用只读快照（stderr 会有一行「会话库被其它进程占用，改用只读快照继续」），旧版会 `open bolt: timeout`。

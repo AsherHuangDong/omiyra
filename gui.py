@@ -4328,8 +4328,8 @@ class SmartAddDialog:
         self.tv = ttk.Treeview(self.tv_box, columns=cols, show="headings", height=8,
                                selectmode="browse")
         for col, text, width, anchor in (
-                ("source", "来源", 100, "w"), ("title", "搜到的剧名", 250, "w"),
-                ("ep", "集数", 70, "center"), ("detail", "在哪个频道/站点", 170, "w"),
+                ("source", "来源", 100, "w"), ("title", "搜到的剧名", 220, "w"),
+                ("ep", "集数", 96, "center"), ("detail", "在哪个频道/站点", 230, "w"),
                 ("score", "相似度", 60, "center")):
             self.tv.heading(col, text=text)
             self.tv.column(col, width=width, anchor=anchor)
@@ -4454,11 +4454,10 @@ class SmartAddDialog:
         self.hits = list(res.get("candidates") or [])
         self.local = res.get("local")
         for cand in self.hits:
-            latest = cand.get("latest")
             self.tv.insert("", "end", values=(
                 cand.get("source_label") or cand.get("source") or "",
                 cand.get("title") or "",
-                f"第 {latest} 集" if latest else "—",
+                self._episode_text(cand),
                 cand.get("detail") or "",
                 f"{float(cand.get('score') or 0):.2f}",
             ))
@@ -4513,6 +4512,18 @@ class SmartAddDialog:
                 self.status.configure(
                     text=f"清单里有相近的「{near.get('name')}」（相似度 {near_score:.2f}）。"
                          f"要接着它追就在清单里编辑那一条；确认是另一部再添加")
+
+    @staticmethod
+    def _episode_text(cand: dict) -> str:
+        """集数一列：影库候选报「共 N 集」，Telegram 候选报「第 N 集」（区间在旁列）。
+
+        影库的集数要额外读一次剧集页，读不到时留空显示「—」——不拿别的数字顶上。
+        """
+        total = int(cand.get("episodes") or 0)
+        latest = int(cand.get("latest") or 0)
+        if str(cand.get("kind") or "") != "telegram" and total:
+            return f"共 {total} 集"
+        return f"第 {latest} 集" if latest else "—"
 
     # ------------------------------------------------------------------ 添加
     def _add(self) -> None:
