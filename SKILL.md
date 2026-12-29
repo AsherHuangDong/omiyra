@@ -18,6 +18,8 @@ description: 使用与维护「己间 OMIYRA（原视频追更管家）」——
 
 核心承诺：**合并后的成片位置不变、命名不变、不产生副本**。
 
+当前版本 **1.14.6**（`brand.py` 的 `VERSION`，与 `packaging\version_info.txt` 同步）；GitHub Release 上 1.14.4 / 1.14.5 / 1.14.6 均已挂 `OMIYRA.exe` + `.sha256`。
+
 ## 固定环境（动手前先 `Test-Path` 核对）
 
 - 工程根：`C:\Users\黄东\Doubao\chats\2026-12-26\new-chat-1\视频追更管家`（对外发布仓库 `AsherHuangDong/omiyra`）
