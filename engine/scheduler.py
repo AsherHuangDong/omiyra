@@ -149,6 +149,25 @@ class RunGate:
 _RUN_GATE = RunGate()
 
 
+def sync_library_from_watchlist(cfg: dict, log: Callable) -> None:
+    """把清单的集数口径写回索引库（清单权威、库是投影）。任何异常都不许挡住追更。
+
+    只在索引库已经存在时动手：全新装机还没建库，擅自建一个空库反而多出一个口径。
+    这样测试里（仓库根没有 library.db）也不会被写脏。
+    """
+    try:
+        from pathlib import Path
+
+        from storage import database as _db
+        from storage import library as lib_media
+
+        if not Path(_db.DB_PATH).exists():
+            return
+        lib_media.sync_assets_from_watchlist(cfg.get("items") or [], log=log)
+    except Exception:  # noqa: BLE001 —— 口径对齐失败不该影响这一轮追更
+        pass
+
+
 def run_guarded(cfg: dict, state: dict, log: Callable, progress: Optional[Callable] = None,
                 dry_run: bool = False, only_id: str = "",
                 recorder=None) -> dict:
@@ -166,9 +185,12 @@ def run_guarded(cfg: dict, state: dict, log: Callable, progress: Optional[Callab
             rec = tasks_mod.TaskRecorder(sink=log)
             own_recorder = True
         with tasks_mod.session(rec if rec is not None else tasks_mod.active()):
+            sync_library_from_watchlist(cfg, log)
             results = core.run_all(cfg, state, log, progress=progress,
                                    dry_run=dry_run, only_id=only_id,
                                    recorder=rec)
+            # 跑完再对齐一次：这一轮新追到的集数也要立刻反映到媒体库，不能等下一轮
+            sync_library_from_watchlist(cfg, log)
         return {"started": True, "results": results}
     except Exception as exc:  # noqa: BLE001
         return {"started": True, "error": str(exc)}

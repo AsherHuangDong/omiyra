@@ -190,6 +190,58 @@ def scan_and_ingest(conn, root: Optional[Path] = None, log: Optional[Callable] =
     return report
 
 
+def sync_assets_from_watchlist(items: Iterable[dict], db_path=None,
+                               log: Optional[Callable] = None) -> dict:
+    """把追更清单的「剧名 / 季 / 本地集数 / 启停」写回索引库：清单是权威，库是它的投影。
+
+    为什么要有：清单和库各自更新过集数，而库的扫描路径用的是 `MAX(have_upto, ?)`
+    （只升不降），清单却能往下修（逐集对齐纠错），于是同一个条目会同时存在
+    「清单 16 集 / 媒体库 15 集」两个数字；手动添加的条目还可能压根没进库。
+    这里按清单整条覆盖（含往回修），并把缺失的补上；只写清单里出现的 id，
+    绝不碰扫描出来的 `file-` / `lib-` 资产。
+    """
+    log = log or (lambda *a, **k: None)
+    rows: list[dict] = []
+    for it in items:
+        aid = str(it.get("id") or "").strip()
+        title = str(it.get("name") or "").strip()
+        if not aid or not title:
+            continue
+        rows.append({
+            "id": aid,
+            "title": title,
+            "season": int(it.get("season") or 1),
+            "kind": it.get("kind") or "youzi",
+            "have_upto": int(it.get("have_upto") or 0),
+            "enabled": bool(it.get("enabled", True)),
+            "source_id": it.get("source_id") or "",
+        })
+    if not rows:
+        return {"written": 0, "inserted": 0, "updated": 0}
+
+    conn = db.connect(Path(db_path) if db_path else None)
+    try:
+        before = {r["id"]: (int(r["have_upto"] or 0), r["title"], int(r["season"] or 1),
+                            r["status"] or "active", r["media_type"] or "video")
+                  for r in conn.execute("SELECT id, title, season, have_upto, status, media_type FROM asset")}
+        inserted = updated = 0
+        for r in rows:
+            old = before.get(r["id"])
+            if old is None:
+                inserted += 1
+            elif old[0] != r["have_upto"] or old[1] != r["title"] or old[2] != r["season"]:
+                updated += 1
+            # 已有的状态与媒体类型不归这里管，原样带回去，免得把 broken/ignored 冲掉
+            r["status"] = old[3] if old else "active"
+            r["media_type"] = old[4] if old else "video"
+        db.upsert_assets_many(conn, rows)
+    finally:
+        conn.close()
+    if inserted or updated:
+        log(f"  索引库按清单对齐：改 {updated} 条、补 {inserted} 条")
+    return {"written": len(rows), "inserted": inserted, "updated": updated}
+
+
 def prune_orphan_assets(conn) -> int:
     """清掉扫描产生、但已经没有任何文件挂着的空壳资产（只动索引，不碰磁盘）。
 

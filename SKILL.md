@@ -115,6 +115,12 @@ description: 使用与维护「己间 OMIYRA（原视频追更管家）」——
   自动改用只读快照（stderr 会有一行「会话库被其它进程占用，改用只读快照继续」），旧版会 `open bolt: timeout`。
 - **页脚数字**：报「行」和报「条目」是两个口径，永远不要只给一个裸数字；`engine/status.py` 是唯一口径来源。
 - **集数怎么数**：新素材只认文件名末尾的 `-N`（`new_episode_no`），剧名里的「第N期 / 第N季 / 第N部」**不是集数**——`merge_core.parse_episode_number` 会把它们认成集号，导致成片名 `1-2`、账本记第 3 集、检查报「本地领先 1 集」。合并收尾用 `merged_file_span` 按 `剧名1-N` 兜底，开跑前 `reconcile_have_upto` 自愈这类历史记录（只修「剧名数字 == 记录且成片名更小」，记录偏小不往上抬）。改这块必跑 `tests/test_episode_numbering.py`。
+- **清单是权威、索引库是投影**：`watchlist.json` 的 `have_upto` 是判定用的唯一口径，`library.db` 的
+  `asset.have_upto` 必须跟它一致。历史上扫描入库用的是 `MAX(have_upto, ?)`（只升不降），清单却会被
+  逐集对齐往下修，于是同一个条目出现「清单 16 集 / 媒体库 15 集」。1.14.4 起由
+  `storage/library.py: sync_assets_from_watchlist()` 按清单整条覆盖（允许往下修、补缺失条目、
+  不碰 `file-`/`lib-` 扫描资产、不冲 `broken` 状态），并挂在 `engine/scheduler.py: run_guarded()`
+  的跑前/跑后各一次；索引库不存在时跳过（不建空库）。改这块必跑 `tests/test_v1144_lib_sync.py`。
 - **合并安全闸**：新片不存在 / 0 字节 / 比旧片小 → 保留旧片并写日志，绝不覆盖。
 - **不碰用户自己的视频**：只有 `merged_file` / `output_dir` / `material_dir` 下的旧片才允许删。
 - **exe 路径**：onefile 下 `__file__` 是临时目录，数据必须写 `TOOL_DIR`（exe 旁边），资源取 `RES_DIR`。
@@ -132,5 +138,9 @@ description: 使用与维护「己间 OMIYRA（原视频追更管家）」——
 - 发版顺序：改 `brand.py` 的 `VERSION` 与 `packaging\version_info.txt` → CHANGELOG 条目 → 全量回归 →
   打包（onedir + `-OneFile`）→ 装机 → git commit/tag/push → Release 挂 `OMIYRA.exe` + `OMIYRA.exe.sha256`。
 - 截图存档放 `.work\`，用 `--tab <页>` 起窗 + `.work\shot_window.py` 抓（原生 tk 菜单/弹窗抓不到）。
+- **追更对齐要拿行为证据，不能只回退出码**：照 `docs/VERIFY-追更行为取证.md` 走——
+  先按源站 `season-N/episode-K/` 链接冻结「剧名-季-集」预期 → 跑前给成片拍字节数+SHA-256 底片 →
+  跑一轮 → 回四项数字（季集各出现一次 / 每季只一份成片 / 重复条目 0 / 汇总==去重）→
+  立刻跑第二轮看新增条目 0 且成片哈希不变。只给「`--preflight` exit 0」会被判不通过。
 - 换机器从零验证：临时目录 `git clone` → `pip install -r requirements.txt` → `python video_updater.py --status`
   → `python app.py --preflight`，不依赖开发目录与已装环境。
