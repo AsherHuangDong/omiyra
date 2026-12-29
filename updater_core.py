@@ -2653,9 +2653,51 @@ def _tg_norm(s: str) -> str:
     return re.sub(r"[\s《》#、·,，:：|｜()（）\[\]【】\-—_]+", "", str(s or "")).lower()
 
 
+def _tg_subseq(short: str, long: str) -> bool:
+    """短名字的每个字是否**按原顺序**散落在长名字里（中间被插进几个字）。
+
+    v1.15.3 加：条目名常比频道正文少一段。用户记的是「琼明暗黑版」，正文写的是
+    「琼明神女录暗黑版」——不是子串、前 5 字也不同、字数又不到 6 走不了相似度，
+    三条老规则全都够不着，于是搜到了消息也判成「不是这部剧」。
+    约束：短名至少 4 字（2~3 字的「妈妈」这类太宽，会串剧），多出来的字不超过 6 个。
+    """
+    a, b = (short, long) if len(short) <= len(long) else (long, short)
+    if len(a) < 4:
+        return False
+    extra = len(b) - len(a)
+    if extra <= 0 or extra > 6:
+        return False
+    it = iter(b)
+    return all(ch in it for ch in a)
+
+
+def _tg_span_match(text: str, want: str, slack: int = 6) -> str:
+    """在正文里截出「want 的字按序出现、中间只多插了不超过 slack 个字」的那一段。
+
+    正文常常不写书名号（`琼明神女录 暗黑版 第1集`），条目名又比它少一段，
+    这时没有候选名可以比对，只能从正文里把这一段原样抠出来当剧名。
+    广告号的长文案里两端的字离得很远，跨度超过 len(want)+slack 就不认，避免串到无关消息。
+    """
+    if len(want) < 4 or not text:
+        return ""
+    limit = len(want) + slack
+    for start, ch in enumerate(text):
+        if ch != want[0]:
+            continue
+        pos, i = start, 0
+        while pos < len(text) and i < len(want):
+            if text[pos] == want[i]:
+                i += 1
+            pos += 1
+        if i == len(want) and (pos - start) <= limit:
+            return text[start:pos]
+    return ""
+
+
 def _tg_same(a: str, b: str) -> bool:
     """两个剧名是不是同一部。条目名常带频道后缀（`…黄果`），正文只写剧名，所以允许多字前缀互认；
-    频道小编还常写错一个字（`我的同体育老师妈妈`），长度相近、整体高度相似也算同一部。"""
+    频道小编还常写错一个字（`我的同体育老师妈妈`），长度相近、整体高度相似也算同一部；
+    条目名比正文少了中间一段（`琼明暗黑版` / `琼明神女录暗黑版`）按逐字子序列认。"""
     if not a or not b:
         return False
     if a == b:
@@ -2664,6 +2706,8 @@ def _tg_same(a: str, b: str) -> bool:
         return True
     n = min(len(a), len(b))
     if n >= 5 and a[:n] == b[:n]:
+        return True
+    if _tg_subseq(a, b):
         return True
     if n >= 6 and abs(len(a) - len(b)) <= 1:
         return difflib.SequenceMatcher(None, a, b).ratio() >= 0.88
@@ -2964,6 +3008,12 @@ def _tg_group_hits(hits: list[dict], name: str) -> dict[str, dict]:
         if not ok and want:
             # 书名号里写法不同，或者干脆不写书名号：正文里出现完整剧名也算
             ok = len(want) >= 4 and want in _tg_norm(text)
+        if not ok and want:
+            # 正文没书名号、条目名又少一段（「琼明暗黑版」/「琼明神女录 暗黑版 第1集」）：
+            # 按「字按序出现、中间只多插几个字」截出正文里那一段，当成正文剧名。
+            span = _tg_span_match(_tg_norm(text), want)
+            if span:
+                cand, ok = span, True
         if not ok:
             continue
         exact = bool(want) and ((bool(cand) and _tg_norm(cand) == want)
@@ -3064,14 +3114,60 @@ def _tg_title_score(cand: str, want: str) -> float:
     return difflib.SequenceMatcher(None, a, b).ratio()
 
 
+def _tg_title_suggestions(hits: list[dict], name: str,
+                          limit: int = 3) -> list[dict]:
+    """从命中消息里挑出「正文剧名」，按跟条目名的相似度排序，供认不出时给用户提示。
+
+    只收带视频的命中（广告号的长文案一律没有视频），正文剧名优先取书名号里的，
+    没收书名号就用 `_tg_span_match` 从正文里抠。
+    """
+    want = _tg_norm(name)
+    if not want:
+        return []
+    seen: dict[str, dict] = {}
+    for hit in hits or []:
+        if not isinstance(hit, dict):
+            continue
+        album = [m for m in (hit.get("album") or []) if _tg_is_video(m)]
+        if not album and not _tg_is_video(hit):
+            continue
+        text = str(hit.get("text") or "")
+        titles: list[str] = []
+        tm = re.search(r"《\s*([^》]{1,80}?)\s*》", text)
+        if tm:
+            titles = [p.strip() for p in re.split(r"[/|｜、,，]", tm.group(1)) if p.strip()]
+        if not titles:
+            span = _tg_span_match(_tg_norm(text), want)
+            if span:
+                titles = [span]
+        for t in titles:
+            key = _tg_norm(t)
+            if not key or key == want:
+                continue
+            score = _tg_title_score(t, name)
+            if score < 0.45:
+                continue
+            rec = {"title": t, "score": round(score, 3),
+                   "chat_title": str(hit.get("chatTitle") or ""),
+                   "chat": _tg_chat_ref(hit)}
+            cur = seen.get(key)
+            if cur is None or rec["score"] > cur["score"]:
+                seen[key] = rec
+    return sorted(seen.values(), key=lambda r: -r["score"])[:limit]
+
+
 def _tg_locate_chat(item: dict, cfg: dict, log: Callable, title: str,
-                    queries: Optional[list[str]] = None) -> str:
+                    queries: Optional[list[str]] = None,
+                    hint: Optional[dict] = None) -> str:
     """条目没填频道时：在全部会话里按剧名搜，认出哪个会话有这部剧并写回条目。
 
     下载器前端本来就是这么搜的（`chatId = 0` → messages.searchGlobal），只是
     tgsearch 以前强制 `-chat`，追更这边也跟着要求必填。这里把跨会话结果按
     chatId 分桶，每桶跑一遍现有的「剧名 + 集数」解析，按（剧名相似度、最大集数、
     集数条数）挑最像的一桶锁定，之后照原单频道流程走。
+
+    `hint`（可选）回填「认不出」时的线索：正文里更像的剧名与它所在频道，
+    由调用方拼进错误说明，省得用户只看到一句「没认出」。
     """
     queries = (queries or _tg_queries(title))[:2]
     limit = max(10, min(100, int(cfg["settings"].get("telegram_search_limit") or 100)))
@@ -3079,6 +3175,7 @@ def _tg_locate_chat(item: dict, cfg: dict, log: Callable, title: str,
     if not queries:
         return ""
     buckets: dict[int, dict] = {}
+    all_hits: list[dict] = []
     for q in queries:
         log(f"  没填频道，在全部会话里搜「{q}」…")
         try:
@@ -3090,6 +3187,7 @@ def _tg_locate_chat(item: dict, cfg: dict, log: Callable, title: str,
         for hit in page.get("hits") or []:
             if not isinstance(hit, dict):
                 continue
+            all_hits.append(hit)
             try:
                 cid = int(hit.get("chatId") or 0)
             except (TypeError, ValueError):
@@ -3122,6 +3220,17 @@ def _tg_locate_chat(item: dict, cfg: dict, log: Callable, title: str,
             best_id, best_key = cid, key
     if not best_id:
         log("    全部会话里没认出这部剧属于哪个频道")
+        if hint is not None:
+            sugg = _tg_title_suggestions(all_hits, title)
+            if sugg:
+                top = sugg[0]
+                hint["suggest"] = top["title"]
+                hint["chat_title"] = top["chat_title"]
+                hint["chat"] = top["chat"]
+                hint["others"] = [s["title"] for s in sugg[1:]]
+                log(f"    正文里更接近的剧名是「{top['title']}」"
+                    f"（{top['chat_title'] or top['chat']}）"
+                    f"——如果是同一部，把条目名改成它；不是就自己填频道")
         return ""
     best = buckets[best_id]
     item["telegram_chat"] = best["chat"]
@@ -3213,6 +3322,14 @@ def _check_telegram_search(item: dict, cfg: dict, log: Callable, chat: str,
         if dropped:
             note += (f"（第 {'、'.join(str(e) for e in dropped)} 集频道里只有几分钟的片段，"
                      f"先按片段跳过，要完整得另找源）")
+        if mine and (not _tg_chain_ok(mine) or max_ep <= 1):
+            # 集数表 1..N 有缺口，或者整个频道只见到第 1 集：别让「到第 1 集」看着像追齐了
+            shown = sorted(mine)
+            head = "、".join(str(e) for e in shown[:5]) + ("…" if len(shown) > 5 else "")
+            if max_ep <= 1:
+                note += "（频道里目前只见到第 1 集，后面的还没发）"
+            else:
+                note += f"（频道里第 1–{max_ep} 集不全，见到的只有第 {head} 集）"
         res = CheckResult(latest=max_ep, note=note, new_messages=fresh,
                           title=item.get("name") or "")
         res.latest_msg = max(int(mine[e]["id"]) for e in mine)
@@ -3243,8 +3360,17 @@ def check_telegram(item: dict, cfg: dict, log: Callable,
     title = str(item.get("name") or "").strip()
     if not chat:
         # 频道可以留空：先在全部会话里按剧名找到这部剧在哪个频道，再走原流程。
-        chat = _tg_locate_chat(item, cfg, log, title)
+        hint: dict = {}
+        chat = _tg_locate_chat(item, cfg, log, title, hint=hint)
         if not chat:
+            sugg = str(hint.get("suggest") or "")
+            if sugg:
+                where = str(hint.get("chat_title") or hint.get("chat") or "")
+                by = f"（在 {where}）" if where else ""
+                return CheckResult(
+                    error="没填频道，全部会话里也没认出这部剧属于哪个频道"
+                          f"；正文里更接近的剧名是「{sugg}」{by}"
+                          "——如果是同一部就把条目名改成它，不是就自己填频道再检查")
             return CheckResult(
                 error="没填频道，全部会话里也没认出这部剧属于哪个频道"
                       "（编辑条目填个频道，或把剧名写全一点再检查）")
