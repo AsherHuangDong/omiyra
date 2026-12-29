@@ -2674,6 +2674,27 @@ def _tg_is_video(media: dict) -> bool:
     return Path(str(media.get("file") or "")).suffix.lower() in VIDEO_EXTS
 
 
+def _tg_is_global(ref: str) -> bool:
+    """「没指定频道」= 空串或 "0"：让 tgsearch 在全部会话里搜（messages.searchGlobal）。"""
+    s = str(ref or "").strip()
+    return s in ("", "0")
+
+
+def _tg_chat_ref(hit: dict) -> str:
+    """从一条命中反推这个会话怎么填进 `telegram_chat`。
+
+    有用户名就用 `t.me/用户名`（浏览器能打开，tdl / tgsearch 都认）；
+    没有用户名（私有频道、群）退成数字 ID，两边的参数都能解析。
+    """
+    user = str(hit.get("chatUsername") or "").strip()
+    if user:
+        return "t.me/" + user
+    cid = hit.get("chatId")
+    if isinstance(cid, int) and cid:
+        return str(cid)
+    return str(cid or "").strip()
+
+
 def _tg_search(chat: str, query: str, cfg: dict, limit: int = 100,
                timeout: int = 120) -> dict:
     """调用 Telegram 下载器自带的频道搜索，返回它的结果 JSON。
@@ -2702,7 +2723,8 @@ def tg_prefetch_searches(pairs: list[tuple[str, str]], cfg: dict,
     实测 5 条：逐条起 5 个进程 19.2 秒，一个进程 3 路 7.2 秒。
     失败不抛异常：逐条处理时会自己再搜一次。
     """
-    todo = [(str(c), str(q)) for c, q in pairs if c and q]
+    # chat 允许为空：空 = 跨全部会话搜（清单里没填频道的条目就是这样问的）
+    todo = [(str(c or ""), str(q)) for c, q in pairs if q]
     todo = [p for p in todo if p not in _TG_SEARCH_MEM]
     if len(todo) < 2:
         return 0
@@ -2757,8 +2779,15 @@ def _tg_search_once(chat: str, query: str, cfg: dict, limit: int,
         out.unlink()
     env = dict(os.environ)
     env.setdefault("PYTHONIOENCODING", "utf-8")
-    cmd = [str(exe), "-chat", chat, "-q", query, "-limit", str(limit),
-           "-timeout", str(timeout), "-out", str(out)]
+    ref = str(chat or "").strip()
+    if _tg_is_global(ref):
+        # 没填频道：让 tgsearch 走 messages.searchGlobal，在账号能访问的
+        # 全部会话里搜；每条命中自带 chatId/chatTitle，由调用方挑会话。
+        cmd = [str(exe), "-global", "-q", query, "-limit", str(limit),
+               "-timeout", str(timeout), "-out", str(out)]
+    else:
+        cmd = [str(exe), "-chat", ref, "-q", query, "-limit", str(limit),
+               "-timeout", str(timeout), "-out", str(out)]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
                               errors="replace", timeout=timeout + 30, env=env,
@@ -2832,6 +2861,17 @@ def _tg_put_ep(mine: dict[int, dict], ep: int, vid: dict, exact: bool = False) -
                 "size": int(vid.get("size") or 0)}
 
 
+def _tg_season_ok(text: str, want_season: int) -> bool:
+    """正文里明写了「第 N 季」且与条目不是同一季时，这条命中不算这部剧的这一季。
+
+    频道里常把一部剧的第 2、3 季发在同一个频道，正文又都写着剧名，不分开的话
+    「第二季到第 10 集」会被算成第三季的进度，第三季就会显示 10 集、待补数字全错。
+    正文没写季号的一律放行（老行为），只有明写且对不上才剔。
+    """
+    got = season_from_name(text)
+    return not got or got == want_season
+
+
 def _tg_group_hits(hits: list[dict], name: str) -> dict[str, dict]:
     """把搜索结果按「正文里的剧名」分组，每组 = 频道里的一条片源线。
 
@@ -2840,11 +2880,14 @@ def _tg_group_hits(hits: list[dict], name: str) -> dict[str, dict]:
     每组各成一候选：{归一名: {"title": 展示名, "eps": {集: rec}, "hits": 命中条数}}。
     """
     want = _tg_norm(name)
+    want_season = season_from_name(name)
     groups: dict[str, dict] = {}
     for hit in hits or []:
         if not isinstance(hit, dict):
             continue
         text = str(hit.get("text") or "")
+        if want_season and not _tg_season_ok(text, want_season):
+            continue
         album = [m for m in (hit.get("album") or []) if _tg_is_video(m)]
         if not album and _tg_is_video(hit):
             album = [hit]
@@ -2958,6 +3001,76 @@ def _tg_title_score(cand: str, want: str) -> float:
     return difflib.SequenceMatcher(None, a, b).ratio()
 
 
+def _tg_locate_chat(item: dict, cfg: dict, log: Callable, title: str,
+                    queries: Optional[list[str]] = None) -> str:
+    """条目没填频道时：在全部会话里按剧名搜，认出哪个会话有这部剧并写回条目。
+
+    下载器前端本来就是这么搜的（`chatId = 0` → messages.searchGlobal），只是
+    tgsearch 以前强制 `-chat`，追更这边也跟着要求必填。这里把跨会话结果按
+    chatId 分桶，每桶跑一遍现有的「剧名 + 集数」解析，按（剧名相似度、最大集数、
+    集数条数）挑最像的一桶锁定，之后照原单频道流程走。
+    """
+    queries = (queries or _tg_queries(title))[:2]
+    limit = max(10, min(100, int(cfg["settings"].get("telegram_search_limit") or 100)))
+    seconds = int(cfg["settings"].get("telegram_search_timeout") or 60)
+    if not queries:
+        return ""
+    buckets: dict[int, dict] = {}
+    for q in queries:
+        log(f"  没填频道，在全部会话里搜「{q}」…")
+        try:
+            page = _tg_search("", q, cfg, limit, seconds)
+        except Exception as exc:      # noqa: BLE001 - 定位不成就让调用方报错，别抛穿
+            log(f"    {exc}")
+            continue
+        per: dict[int, list[dict]] = {}
+        for hit in page.get("hits") or []:
+            if not isinstance(hit, dict):
+                continue
+            try:
+                cid = int(hit.get("chatId") or 0)
+            except (TypeError, ValueError):
+                cid = 0
+            if cid:
+                per.setdefault(cid, []).append(hit)
+        for cid, hits in per.items():
+            found, hit_title = _tg_parse_hits(hits, title)
+            if not found:
+                continue
+            slot = buckets.setdefault(cid, {"eps": {}, "title": hit_title or title,
+                                            "chat": _tg_chat_ref(hits[0]),
+                                            "chat_title": str(hits[0].get("chatTitle") or ""),
+                                            "hits": 0})
+            _tg_merge_eps(slot["eps"], found)
+            slot["hits"] += len(hits)
+            if _tg_title_score(hit_title or title, title) > _tg_title_score(slot["title"], title):
+                slot["title"] = hit_title or title
+
+    best_id = 0
+    best_key: Optional[tuple] = None
+    for cid, slot in buckets.items():
+        if not slot["eps"] or not slot["chat"]:
+            continue
+        score = _tg_title_score(slot["title"], title)
+        if score < 0.6:            # 名字不像的不算「这部剧」，宁可让用户自己填频道
+            continue
+        key = (round(score, 6), max(slot["eps"]), len(slot["eps"]))
+        if best_key is None or key > best_key:
+            best_id, best_key = cid, key
+    if not best_id:
+        log("    全部会话里没认出这部剧属于哪个频道")
+        return ""
+    best = buckets[best_id]
+    item["telegram_chat"] = best["chat"]
+    item["tg_chat_id"] = int(best_id)
+    item["telegram_chat_title"] = best["chat_title"]
+    extra = len(buckets) - 1
+    log(f"    认出来了：「{best['chat_title']}」里有「{best['title']}」{len(best['eps'])} 集"
+        f"（到第 {max(best['eps'])} 集），已把频道填成 {best['chat']}"
+        + (f"（另有 {extra} 个会话也有相近的，按最像的锁定）" if extra > 0 else ""))
+    return str(best["chat"])
+
+
 def _check_telegram_search(item: dict, cfg: dict, log: Callable, chat: str,
                            title: str) -> Optional[CheckResult]:
     """用频道搜索找这部剧。返回 None 表示搜索用不了，让调用方退回整段导出。"""
@@ -3064,9 +3177,14 @@ def check_telegram(item: dict, cfg: dict, log: Callable,
     """先搜再定位：用下载器自带的频道搜索按剧名让服务端筛，
     搜不到（或工具不在）才退回「整段导出最近若干条 + 本地筛」。"""
     chat = str(item.get("telegram_chat") or "").strip()
-    if not chat:
-        return CheckResult(error="还没填 Telegram 频道")
     title = str(item.get("name") or "").strip()
+    if not chat:
+        # 频道可以留空：先在全部会话里按剧名找到这部剧在哪个频道，再走原流程。
+        chat = _tg_locate_chat(item, cfg, log, title)
+        if not chat:
+            return CheckResult(
+                error="没填频道，全部会话里也没认出这部剧属于哪个频道"
+                      "（编辑条目填个频道，或把剧名写全一点再检查）")
     if tgsearch_exe(cfg).exists():
         res = _check_telegram_search(item, cfg, log, chat, title)
         if res is not None:
@@ -3095,7 +3213,7 @@ def _check_telegram_scan(item: dict, cfg: dict, log: Callable, chat: str,
                          title: str,
                          progress: Optional[Callable] = None) -> CheckResult:
     if not chat:
-        return CheckResult(error="还没填 Telegram 频道")
+        return CheckResult(error="没填频道，也没在全部会话里认出这部剧属于哪个频道")
     limit = int(cfg["settings"].get("telegram_limit") or 1000)
     if limit > 1200:
         # 实测：翻 3000 条会被 Telegram 限速，tdl 闷头等、界面看着就是卡死。1200 条够判最新集。
@@ -4743,8 +4861,10 @@ def run_all(cfg: dict, state: dict, log: Callable,
             pairs: list[tuple[str, str]] = []
             for it in tg_items:
                 qs = _tg_queries(it.get("name") or "")
-                if it.get("telegram_chat") and qs:
-                    pairs.append((str(it["telegram_chat"]), qs[0]))
+                if qs:
+                    # 空频道也塞进去：那条会走「全部会话里搜」，同样是一个进程内的
+                    # 一次搜索，批量跑完逐条处理时直接取缓存，省掉每条 8 秒的等待
+                    pairs.append((str(it.get("telegram_chat") or ""), qs[0]))
             if len(pairs) > 1:
                 log("")
                 log(f"Telegram 频道检查：{len(pairs)} 条（一个进程内并发搜，最多 3 路）…")
@@ -5264,28 +5384,55 @@ def _tg_search_candidates(chat: str, name: str, cfg: dict, say: Callable,
     queries = _tg_queries(name)[:max(1, int(query_limit))]
     if not queries:
         return []
-    say(f"  在 Telegram 频道 {chat} 里搜「{queries[0]}」…")
+    global_mode = _tg_is_global(chat)
+    if global_mode:
+        say(f"  没填频道：在全部 Telegram 会话里搜「{queries[0]}」…")
+    else:
+        say(f"  在 Telegram 频道 {chat} 里搜「{queries[0]}」…")
     with contextlib.suppress(Exception):
-        tg_prefetch_searches([(chat, q) for q in queries], cfg, say, jobs=3)
+        tg_prefetch_searches([("" if global_mode else chat, q) for q in queries],
+                             cfg, say, jobs=3)
 
     merged: dict[str, dict] = {}
-    chat_title = str(chat)
-    chat_id = ""
     for query in queries:
         try:
-            page = _tg_search(chat, query, cfg, limit, seconds)
+            page = _tg_search("" if global_mode else chat, query, cfg, limit, seconds)
         except Exception as exc:      # noqa: BLE001
             say(f"    搜不了：{exc}")
             break
-        chat_title = str(page.get("chatTitle") or chat_title)
-        chat_id = page.get("chatId") or chat_id
-        if not page.get("hits"):
+        hits = page.get("hits") or []
+        if not hits:
             continue
-        for key, group in _tg_group_hits(page["hits"], name).items():
+        if global_mode:
+            # 跨会话搜：先按会话分桶，每个会话各出一条候选，用户自己挑用哪个频道
+            buckets: dict[int, list[dict]] = {}
+            for hit in hits:
+                if not isinstance(hit, dict):
+                    continue
+                try:
+                    cid = int(hit.get("chatId") or 0)
+                except (TypeError, ValueError):
+                    cid = 0
+                if cid:
+                    buckets.setdefault(cid, []).append(hit)
+            groups_iter: list[tuple[str, dict, str, str, object]] = []
+            for cid, chat_hits in buckets.items():
+                ref = _tg_chat_ref(chat_hits[0])
+                bucket_title = str(chat_hits[0].get("chatTitle") or ref)
+                for key, group in _tg_group_hits(chat_hits, name).items():
+                    groups_iter.append((f"{cid}|{key}", group, ref, bucket_title, cid))
+        else:
+            page_title = str(page.get("chatTitle") or chat)
+            page_id = page.get("chatId") or ""
+            groups_iter = [(key, group, chat, page_title, page_id)
+                           for key, group in _tg_group_hits(hits, name).items()]
+        for key, group, ref, g_chat_title, g_chat_id in groups_iter:
             if not group["eps"]:
                 continue
             slot = merged.setdefault(key, {"title": group["title"], "eps": {},
-                                           "query": query, "hits": 0})
+                                           "query": query, "hits": 0,
+                                           "chat": ref, "chat_title": g_chat_title,
+                                           "chat_id": g_chat_id})
             _tg_merge_eps(slot["eps"], group["eps"])
             slot["hits"] += int(group.get("hits") or 0)
             if _tg_title_score(group["title"], name) > _tg_title_score(slot["title"], name):
@@ -5304,12 +5451,12 @@ def _tg_search_candidates(chat: str, name: str, cfg: dict, say: Callable,
             continue
         span = f"{eps[0]}–{eps[-1]} 集" if eps[0] != eps[-1] else f"仅第 {eps[0]} 集"
         out.append({
-            "kind": "telegram", "chat": chat, "chat_title": chat_title,
-            "chat_id": chat_id, "query": group["query"],
+            "kind": "telegram", "chat": group["chat"], "chat_title": group["chat_title"],
+            "chat_id": group["chat_id"], "query": group["query"],
             "title": group["title"], "url": "",
             "latest": max(eps), "episodes": len(eps), "score": score,
             "source_label": "Telegram",
-            "detail": f"{chat_title}｜{span}（命中 {int(group['hits'])} 条）",
+            "detail": f"{group['chat_title']}｜{span}（命中 {int(group['hits'])} 条）",
         })
     out.sort(key=lambda c: (-float(c["score"]), -int(c["latest"])))
     if len(out) > 1:
@@ -5353,19 +5500,18 @@ def smart_search(title: str, cfg: dict, log: Optional[Callable] = None,
         return out
     mode = out["mode"]
 
-    # 选了 Telegram：只在指定频道里搜，不去影库
+    # 选了 Telegram：只搜 Telegram，不去影库；频道可以留空 = 在全部会话里搜
     if mode == "telegram":
         chat_ref = normalize_chat_ref(chat)
-        if not chat_ref:
-            out["notes"].append("选了 Telegram 就要填频道 ID 或用户名（@名字 / t.me/xxx / -100…）")
-            return out
         out["chat"] = chat_ref
         cands = _tg_search_candidates(chat_ref, name, cfg, say,
                                       max_candidates=max_candidates)
         if cands:
             out["candidates"].extend(cands)
-        else:
+        elif chat_ref:
             out["notes"].append(f"{chat_ref} 里没搜到「{name}」")
+        else:
+            out["notes"].append(f"全部会话里没搜到「{name}」的集数，填个频道再试")
         out["local"] = find_local_movie(name, cfg, say)
         return out
 

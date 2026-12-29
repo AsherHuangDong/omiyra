@@ -4106,7 +4106,7 @@ class ItemDialog:
         self.lbl_chat.grid(row=4, column=0, sticky="nw", **pad)
         self.ent_chat = ttk.Entry(body, textvariable=self.chat_var, width=44)
         self.ent_chat.grid(row=4, column=1, columnspan=3, sticky="we", **pad)
-        ttk.Label(body, text="填 @用户名 或频道 ID；首次检查只记基线，不补下历史",
+        ttk.Label(body, text="可留空：留空则首次检查时在全部已加入的频道里按剧名找，找到就记住那个频道",
                   style="Hint.TLabel").grid(row=5, column=1, columnspan=3, sticky="w", padx=12)
 
         self.lbl_match = ttk.Label(body, text="文件名关键字")
@@ -4188,9 +4188,6 @@ class ItemDialog:
         kind = self.kind_var.get()
         if kind == "youzi" and not self.url_var.get().strip():
             messagebox.showerror(APP_TITLE, "柚子短剧条目需要填剧集页链接。", parent=self.win)
-            return
-        if kind == "telegram" and not self.chat_var.get().strip():
-            messagebox.showerror(APP_TITLE, "Telegram 条目需要填频道。", parent=self.win)
             return
         try:
             season = int(self.season_var.get() or 0)
@@ -4289,7 +4286,7 @@ class SmartAddDialog:
                                     values=(RES_JUHE, RES_TG, RES_AUTO))
         self.cbo_res.pack(side="left", padx=(8, 12))
         self.cbo_res.bind("<<ComboboxSelected>>", lambda e: self._on_res_change())
-        self.lbl_chat = ttk.Label(row2, text="频道")
+        self.lbl_chat = ttk.Label(row2, text="频道（可留空）")
         self.var_chat = tk.StringVar(value="")
         self.ent_chat = ttk.Entry(row2, textvariable=self.var_chat)
 
@@ -4358,7 +4355,8 @@ class SmartAddDialog:
             self.ent_chat.pack(side="left", padx=(8, 0), fill="x", expand=True)
             self.ent_chat.focus_set()
             self.hint.configure(
-                text="在指定的 Telegram 频道里搜：填 @用户名、t.me/xxx 或 -100 开头的频道 ID。")
+                text="在 Telegram 里搜：可留空，留空就在全部已加入的频道里按剧名搜；"
+                     "也可以填 @用户名、t.me/xxx 或 -100 开头的频道 ID 只搜一个频道。")
         else:
             self.lbl_chat.pack_forget()
             self.ent_chat.pack_forget()
@@ -4397,13 +4395,6 @@ class SmartAddDialog:
             return
         mode = self._mode()
         chat = self.var_chat.get().strip()
-        if mode == "telegram" and not chat:
-            messagebox.showinfo(
-                APP_TITLE,
-                "资源库选了 Telegram，就要填频道：\n@用户名、t.me/xxx 或 -100 开头的频道 ID。",
-                parent=self.win)
-            self.ent_chat.focus_set()
-            return
         self.btn_search.configure(state="disabled")
         self._show_empty(True, "正在搜索…", "搜到后会一条条列在这里")
         self.tv.delete(*self.tv.get_children())
@@ -4413,7 +4404,7 @@ class SmartAddDialog:
         self.chk_local.configure(state="disabled")
         self.local_lbl.configure(text="搜索中…")
         if mode == "telegram":
-            self.status.configure(text=f"正在 {chat} 里搜…")
+            self.status.configure(text=f"正在 {chat} 里搜…" if chat else "正在全部 Telegram 会话里搜…")
         elif mode == "juhe":
             self.status.configure(text="正在聚合影库搜…")
         else:
@@ -4535,7 +4526,8 @@ class SmartAddDialog:
         if cand.get("kind") == "telegram":
             item["kind"] = "telegram"
             item["telegram_chat"] = core.normalize_chat_ref(str(cand.get("chat") or ""))
-            origin = "自选频道" if self._mode() == "telegram" else "已追频道里搜到"
+            origin = ("自选频道" if self.var_chat.get().strip() else "全部会话里搜到") \
+                if self._mode() == "telegram" else "已追频道里搜到"
             item["note"] = (f"{origin}：{cand.get('chat_title') or cand.get('chat')}"
                             f"｜频道里的标题：{cand.get('title')}")
         else:
