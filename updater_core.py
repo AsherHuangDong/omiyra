@@ -37,6 +37,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Iterable, Optional
+from urllib.parse import urlsplit
 
 import brand
 
@@ -1753,6 +1754,32 @@ def source_id_of_url(url: str) -> str:
             if dom in text:
                 return sid
     return ""
+
+
+def site_of_url(url: str) -> str:
+    """候选表「站点 / 频道」列：真实站点 + 站内定位，而不是来源品牌名。
+
+    以前这一列直接抄了「来源」（`SRC_LABELS`），于是两列永远一样（都是「柚子短剧」），
+    用户看到的是同一句话说两遍。真正能区分候选的是**它在哪个站、站内哪一页**：
+    `youzidj.com/dramas/floor-33` / `yeguodj.com/drama/detail/4775`。
+    只留"能定位到这一部"的那几段路径，短到能整列读完。
+    """
+    text = (url or "").strip()
+    if not text:
+        return ""
+    try:
+        sp = urlsplit(text)
+    except ValueError:
+        return text[:80]
+    host = (sp.netloc or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    segs = [seg for seg in (sp.path or "").split("/") if seg]
+    if not host:
+        return "/".join(segs) or text[:80]
+    keep = 2 if "/dramas/" in (sp.path or "") else 3
+    tail = "/".join(segs[:keep])
+    return f"{host}/{tail}" if tail else host
 
 
 def fix_item_source(item: dict) -> str:
@@ -5477,6 +5504,53 @@ def score_title(needle: str, hay: str) -> float:
     return difflib.SequenceMatcher(None, a_raw, b_raw).ratio()
 
 
+# 候选表「相似度」的季号折扣：同一部剧、季对不上时不能还给 1.00。
+# 以前这列直接调 `score_title`，而它一进门就 `strip_season`，于是「爱情公寓」搜到
+# 「爱情公寓 第三季」也是 1.00——用户看到一列全是 1.00，等于这列没有信息。
+SEASON_GAP_MIXED = 0.85      # 一边写了季、另一边没写（多半不是同一季）
+SEASON_GAP_DIFF = 0.75       # 两边都写了季，但季号不同
+SEASON_GAP_EDITION = 0.85    # 季号一致、但全名多了「特别篇 /（黄果版）」这类版本标记
+
+
+def season_gap_factor(typed: str, title: str) -> float:
+    """季号对不上的折扣系数。两边都没写季 = 同一季（1.0）。"""
+    a, b = season_from_name(typed), season_from_name(title)
+    if a == b:
+        return 1.0
+    if a and b:
+        return SEASON_GAP_DIFF
+    return SEASON_GAP_MIXED
+
+
+def score_candidate(typed: str, title: str) -> float:
+    """添加条目候选表里显示的相似度（与引擎匹配用的 `score_title` 分开）。
+
+    口径：
+    - 同名（含基名/版本写法差异）= **1.00**；
+    - 同一部剧、一边写季一边没写 = **0.85**（`爱情公寓` vs `爱情公寓 第三季`）；
+    - 两边都写季但季号不同 = **0.75**（`爱情公寓 第二季` vs `爱情公寓 第三季`）；
+    - 季号一致、但名字多了「特别篇（未删减版）」「（黄果版）」这类标记 = **0.85**
+      （同一部剧的另一个版本，不能再算"同名"）；
+    - 无关片名 = 走字面相似度，实测 < 0.60（`爱情公寓` vs `武林外传` = 0.00）。
+
+    只给候选表用：引擎侧 `match_items` / `find_similar_item` 仍用 `score_title`，
+    那边是"是不是同一部"的判定，不显示分数，不能被季号折扣带偏。
+    """
+    base = score_title(typed, title)
+    if base <= 0:
+        return 0.0
+    gap = season_gap_factor(typed, title)
+    if gap == 1.0 and normalize_title(typed) != normalize_title(title):
+        # 季号一致、全名却不一样：看是不是「同一部剧多挂了几个字」
+        # （特别篇 / 未删减版 / （黄果版）/ 第二季写成"2"…）。
+        # 基名互为前缀 = 同一部剧的另一个版本 → 不能算同名，给 0.85。
+        b_t = normalize_title(strip_season(typed))
+        b_s = normalize_title(strip_season(title))
+        if b_t and b_s and (b_t == b_s or b_t.startswith(b_s) or b_s.startswith(b_t)):
+            return round(min(1.0, max(base, SEASON_GAP_EDITION)), 4)
+    return round(base * gap, 4)
+
+
 def match_queries(name: str) -> list[str]:
     """站内搜索的关键词候选：先用全名，搜不到再退一步去掉版本后缀。
 
@@ -5778,7 +5852,7 @@ def smart_search(title: str, cfg: dict, log: Optional[Callable] = None,
         out["notes"].append(f"聚合影库加载失败：{exc}")
     if catalog is not None:
         seen: set[tuple[str, str]] = set()
-        found: list[tuple[float, object, object]] = []
+        found: list[tuple[float, float, object, object]] = []
         for query in match_queries(name):
             say(f"  在聚合影库搜「{query}」…")
             best_here = 0.0
@@ -5795,29 +5869,33 @@ def smart_search(title: str, cfg: dict, log: Optional[Callable] = None,
                     total_pages = max(total_pages, int(getattr(page, "pages", 1) or 1))
                     for section in page.sections:
                         for entry in section.items:
-                            score = round(score_title(name, entry.title), 4)
-                            if source.id == "youzi":
-                                score += 0.005
-                            best_here = max(best_here, score)
+                            # 展示分只认「剧名 + 季」的口径（同一部不同季要明显掉档）；
+                            # 柚子 +0.005 只用来给同分排序，**不进**给用户看的分数
+                            display = score_candidate(name, entry.title)
+                            rank = display + (0.005 if source.id == "youzi" else 0.0)
+                            best_here = max(best_here, rank)
                             key = (source.id, normalize_series_url(entry.url) or str(entry.url))
                             if key in seen:
                                 continue
                             seen.add(key)
-                            found.append((score, entry, source))
+                            found.append((rank, display, entry, source))
                 if best_here >= 0.86 or page_no >= total_pages:
                     break
             if best_here >= 0.99:
                 break
         found.sort(key=lambda x: x[0], reverse=True)
-        for score, entry, source in found:
-            if score < 0.80 or len(out["candidates"]) >= max_candidates:
+        for _rank, display, entry, source in found:
+            if display < 0.80 or len(out["candidates"]) >= max_candidates:
                 break
+            site = site_of_url(entry.url)
             out["candidates"].append({
                 "kind": "youzi", "source": source.id,
                 "source_label": SRC_LABELS.get(source.id, source.id),
                 "title": entry.title,
                 "url": normalize_series_url(entry.url) or str(entry.url),
-                "score": score, "detail": SRC_LABELS.get(source.id, source.id),
+                # 「来源」= 哪个片源品牌；「站点」= 这部剧真实落在哪个域名/哪一页（不重复）
+                "score": display, "detail": site or SRC_LABELS.get(source.id, source.id),
+                "site": site,
             })
         if not out["candidates"]:
             out["notes"].append(f"聚合影库没有「{name}」")

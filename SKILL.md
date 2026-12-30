@@ -18,7 +18,7 @@ description: 使用与维护「己间 OMIYRA（原视频追更管家）」——
 
 核心承诺：**合并后的成片位置不变、命名不变、不产生副本**。
 
-当前版本 **1.15.8**（`brand.py` 的 `VERSION`，与 `packaging\version_info.txt` 同步）；GitHub Release 上 1.14.4 / 1.14.5 / 1.14.6 均已挂 `OMIYRA.exe` + `.sha256`。1.15.x 目前只在源码与仓库里，**未重打包**（按验收单不装机）。
+当前版本 **1.15.9**（`brand.py` 的 `VERSION`，与 `packaging\version_info.txt` 同步）；GitHub Release 上 1.14.4 / 1.14.5 / 1.14.6 均已挂 `OMIYRA.exe` + `.sha256`。1.15.9 的 `dist-onefile\OMIYRA.exe` 已本地打包并记录 SHA256，装机版仍按验收单不动。
 
 ## 固定环境（动手前先 `Test-Path` 核对）
 
@@ -148,7 +148,7 @@ description: 使用与维护「己间 OMIYRA（原视频追更管家）」——
   Canvas 里的控件比该 Canvas 的矩形；**纵向超出且整页可滚**记 `scrolled_ok`
   （内容本来就该滚），横向一律硬失败。`Frame/TFrame` 也必须查——卡片被顶出窗口
   喊疼的正是 Frame，早期把它放进 `_SKIP_CLASSES` 就漏判了。
-- **取证必须进沙箱（v1.15.7，硬规矩）**：`--shot / --ui-selftest / --ui-assert /
+- **取证必须进沙箱（v1.15.7，硬规矩）**：`--shot / --shot-add / --ui-selftest / --ui-assert /
   --invisible / --quit-after / --dpi-scale` 任一出现时，**必须**同时给
   `--root <临时目录>`，否则 gui.py 直接打一行 JSON 并退出码 3，一个窗口都不开。
   `--root` 会把 `OMIYRA_ROOT`/`OMIYRA_TEST_MODE`/`OMIYRA_SANDBOX_ROOT` 三件事
@@ -177,6 +177,15 @@ description: 使用与维护「己间 OMIYRA（原视频追更管家）」——
 - **`--item` 只做条目级对账（v1.15.8）**：`record_verify` 写的 `file_record.asset_id` 为空，
   asset/file_record 的挂接要靠 `sync_assets_from_watchlist` + `reconcile_files`（界面同一路径），
   单独跑引擎不会有 `file_rows_on_disk`。
+- **候选表两个分数别混（v1.15.9）**：`updater_core.score_candidate(typed, title)` 是给
+  「添加追更条目」那张表**显示**用的（同名 1.00 / 一边有季 0.85 / 季号不同 0.75 /
+  版本后缀 0.85 / 无关 <0.60），`score_title()` 仍是引擎侧判定"是不是同一部"用的，
+  它进门先 `strip_season()`，所以带季也照样给 1.00——别再拿它往表上贴。
+  候选表第 4 列是 `site_of_url(url)`（`youzidj.com/dramas/<slug>`），不是 `SRC_LABELS` 品牌名。
+- **候选表抓图两条路（v1.15.9）**：`gui.py --shot-add <png> --root <沙箱>` 用固定假候选
+  画一次（不联网）；要对**旧版本**拍"改前"图，用 `py -3.12 tools/shot_add_dialog.py
+  --repo <那份仓库根> --out <png>`——它按 `--repo` 导入那个版本的 `gui.py`，
+  把 `core.smart_search` 换成假数据后走真 `_search → _done`，只读临时目录。
 - `app.py`：`--engine` 转发到 `video_updater.main()`，并把 `None` 的 stdout/stderr 接到 devnull
 
 ## 护栏（踩过的坑，勿回退）

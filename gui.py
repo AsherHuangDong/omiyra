@@ -4719,12 +4719,16 @@ class SmartAddDialog:
     搜到的候选列出来选一条；「旧成片 / 已经到第几集」自动从成片库认，认不到就从 0 开始。
     """
 
-    def __init__(self, parent: tk.Tk, cfg: dict) -> None:
+    ADD_DIALOG_W = 820       # 默认宽；候选多、名字长时 `_fit_cols()` 会按内容撑宽
+
+    def __init__(self, parent: tk.Tk, cfg: dict, on_built=None) -> None:
         self.result: dict | None = None
         self.cfg = cfg
         self.alive = True
         self.hits: list[dict] = []
         self.local: dict | None = None
+        self._rows: list[tuple] = []
+        self.col_fit: dict = {}
         # 搜索跑在后台线程，线程里只往队列丢消息，Tk 控件一律在主线程改
         # （子线程直接调 after 会报 "main thread is not in main loop"）
         self._queue: queue.Queue = queue.Queue()
@@ -4732,7 +4736,7 @@ class SmartAddDialog:
         self.win = tk.Toplevel(parent)
         self.win.title("添加追更条目")
         self.win.transient(parent)
-        center_window(self.win, 820, 540, parent)
+        center_window(self.win, self.ADD_DIALOG_W, 540, parent)
         self.win.grab_set()
         ui_theme.style_dialog(self.win)
         self.win.protocol("WM_DELETE_WINDOW", self._close)
@@ -4809,13 +4813,17 @@ class SmartAddDialog:
         self.tv_box.pack(fill="both", expand=True)
         self.tv = ttk.Treeview(self.tv_box, columns=cols, show="headings", height=8,
                                selectmode="browse")
-        for col, text, width, anchor in (
-                ("source", "来源", 100, "w"), ("title", "搜到的剧名", 220, "w"),
-                ("ep", "集数", 96, "center"), ("detail", "在哪个频道/站点", 230, "w"),
-                ("score", "相似度", 60, "center")):
-            self.tv.heading(col, text=text)
-            self.tv.column(col, width=width, anchor=anchor)
+        # 列的初值只当"最小值"用；真正宽度每轮由 `_fit_cols()` 按内容算
+        # （写死的 220px 会把「我在修仙世界当咸鱼的那些年第二季（黄果版）」切成半句）
+        self.specs = {"source": ("来源", 96, "w"), "title": ("搜到的剧名", 220, "w"),
+                      "ep": ("集数", 92, "center"), "detail": ("站点 / 频道", 240, "w"),
+                      "score": ("相似度", 64, "center")}
+        ui_w.configure_columns(
+            self.tv, self.specs, stretch=("title", "detail"))
         self.tv.pack(fill="both", expand=True)
+        # 放不下时显示 …（全文悬停可见），别让 Tk 把中文字硬切成半截
+        ui_w.attach_tree_elide(self.tv)
+        ui_w.attach_cell_tips(self.tv)
         self.tv.bind("<Double-1>", lambda e: self._add())
         # 空表格先给一句人话：不然一进来就是一片白，像界面没加载完
         self.tv_empty = ui_w.empty_state(
@@ -4824,6 +4832,8 @@ class SmartAddDialog:
         self.tv_empty.place(x=0, y=0, relwidth=1, relheight=1)
         self.tv.configure(show="")      # 还没有行，表头也别亮着
 
+        if on_built:                    # 取证钩子：窗口建好、还没进模态循环前回调一次
+            on_built(self)
         self.win.wait_window()
 
     # ------------------------------------------------------------------ 资源库
@@ -4935,14 +4945,16 @@ class SmartAddDialog:
             return
         self.hits = list(res.get("candidates") or [])
         self.local = res.get("local")
-        for cand in self.hits:
-            self.tv.insert("", "end", values=(
-                cand.get("source_label") or cand.get("source") or "",
-                cand.get("title") or "",
-                self._episode_text(cand),
-                cand.get("detail") or "",
-                f"{float(cand.get('score') or 0):.2f}",
-            ))
+        self._rows = [(
+            cand.get("source_label") or cand.get("source") or "",
+            cand.get("title") or "",
+            self._episode_text(cand),
+            cand.get("detail") or "",
+            f"{float(cand.get('score') or 0):.2f}",
+        ) for cand in self.hits]
+        for values in self._rows:
+            self.tv.insert("", "end", values=values)
+        self.tv.after_idle(self._fit_cols)
         if self.hits:
             self._show_empty(False)
             first = self.tv.get_children()[0]
@@ -4994,6 +5006,62 @@ class SmartAddDialog:
                 self.status.configure(
                     text=f"清单里有相近的「{near.get('name')}」（相似度 {near_score:.2f}）。"
                          f"要接着它追就在清单里编辑那一条；确认是另一部再添加")
+
+    def _fit_cols(self) -> None:
+        """按内容算列宽：整列读得完就整列读完，读不完才让「…」收尾。
+
+        以前列宽写死（剧名 220 / 站点 230），长剧名和长站点路径都被 Tk 从中间切掉，
+        连"是不是同一部"都看不全。现在先量「表头 + 每一格」要多宽：
+        1) 内容总量超过当前窗口就从 820 撑宽（最多到屏幕 92%，再把窗口收在屏内）；
+        2) 撑完还够就把余量按 45/55 分给剧名和站点；
+        3) 实在不够（超长剧名）才按比例摊，每列不低于需求的 55%，
+           摊完仍放不下的列记进 `col_fit["cut"]`（悬停能看到全文）。
+        """
+        cols = ("source", "title", "ep", "detail", "score")
+        head = {c: self.specs[c][0] for c in cols}
+        pad = ui_theme.px(self.tv, 22)
+        cell_pad = ui_theme.px(self.tv, 14)
+        need = {c: ui_w.measure_text(self.tv, head[c]) + pad for c in cols}
+        for row in self._rows:
+            for c, text in zip(cols, row):
+                need[c] = max(need[c], ui_w.measure_text(self.tv, str(text)) + cell_pad)
+
+        # 1) 内容比窗口宽：先把窗口撑到刚好放得下（不超过屏幕 92%）
+        want = int(sum(need.values())) + ui_theme.px(self.win, 64)
+        try:
+            cap = int(self.win.winfo_screenwidth() * 0.92)
+            cur = int(self.win.winfo_width())
+            target = min(max(want, self.ADD_DIALOG_W), cap)
+            if target > cur:
+                self.win.geometry(f"{target}x{max(int(self.win.winfo_height()), 420)}")
+                self.win.update_idletasks()
+        except Exception:      # noqa: BLE001 - 撑不动就按当前宽度摊，不影响出图
+            pass
+
+        avail = max(320, self.tv.winfo_width() - ui_theme.px(self.tv, 20))
+        fixed = {"ep": need["ep"], "score": need["score"]}
+        flex = ["source", "title", "detail"]
+        left = max(120, avail - sum(fixed.values()))
+        flex_need = sum(need[c] for c in flex)
+        widths = dict(fixed)
+        if flex_need <= left:
+            extra = left - flex_need
+            widths.update({c: need[c] for c in flex})
+            widths["title"] += int(extra * 0.45)
+            widths["detail"] += int(extra * 0.55)
+        else:
+            k = left / flex_need
+            for c in flex:
+                widths[c] = max(need[c] * 0.55, need[c] * k)   # 不许缩到半句以下
+        for c in cols:
+            self.tv.column(c, width=int(widths[c]),
+                           minwidth=int(min(widths[c], need[c] * 0.55)))
+        self.col_fit = {
+            "avail": int(avail),
+            "need": {c: int(need[c]) for c in cols},
+            "width": {c: int(self.tv.column(c, "width")) for c in cols},
+            "cut": [c for c in cols if self.tv.column(c, "width") < need[c]],
+        }
 
     @staticmethod
     def _episode_text(cand: dict) -> str:
@@ -6497,6 +6565,9 @@ def main() -> None:
                         help="按 96dpi 的 N 倍设 tk scaling，模拟 100%%/125%%/150%% 屏")
     parser.add_argument("--shot", default="",
                         help="布局稳定后把本窗口存成 PNG（本进程 PrintWindow）再退出")
+    parser.add_argument("--shot-add", default="",
+                        help="把「添加追更条目」候选表用固定假候选画出来存成 PNG"
+                             "（取证用：不联网、不写库），再退出")
     parser.add_argument("--shot-delay", type=int, default=1500,
                         help="等多久再抓图/自检（毫秒），默认 1500")
     parser.add_argument("--ui-selftest", default="",
@@ -6526,13 +6597,13 @@ def main() -> None:
     enable_dpi()
     # v1.15.7：取证/回归开关一律要求沙箱。没给 `--root` 就直跑，等于拿真实库做实验
     # （第 8 轮 6 条假条目就是这么进去的），这里直接拒绝，不给"忘了加"的机会。
-    evidence = (args.shot or args.ui_selftest or args.ui_assert or args.invisible
-                or args.quit_after or args.dpi_scale)
+    evidence = (args.shot or args.shot_add or args.ui_selftest or args.ui_assert
+                or args.invisible or args.quit_after or args.dpi_scale)
     if evidence and not _SANDBOX_ROOT:
         print(json.dumps({
             "guard": "sandbox-required",
-            "message": "取证/回归开关（--shot/--ui-selftest/--ui-assert/--invisible/"
-                       "--quit-after/--dpi-scale）必须配合 --root <临时目录> 使用，"
+            "message": "取证/回归开关（--shot/--shot-add/--ui-selftest/--ui-assert/"
+                       "--invisible/--quit-after/--dpi-scale）必须配合 --root <临时目录> 使用，"
                        "否则会写进真实 library.db",
             "db_path": str(db_lib.DB_PATH),
         }, ensure_ascii=False))
@@ -6556,6 +6627,71 @@ def main() -> None:
         root.after(250, lambda: SettingsDialog(app))
     if args.about:
         root.after(250, lambda: AboutDialog(app))
+
+    if args.shot_add:
+        # 候选表取证：固定假候选、走真实 SmartAddDialog（不联网、不写库），抓图后退出。
+        # 假候选里的分数/站点一律**调真函数**算（`score_candidate` / `site_of_url`），
+        # 所以改前/改后两张图只差代码本身，不差我手写的数字。
+        def _demo_res() -> dict:
+            typed = "爱情公寓"
+            score_fn = getattr(core, "score_candidate", core.score_title)
+            site_fn = getattr(core, "site_of_url", None)
+
+            def juhe(title: str, src: str, url: str, total: int) -> dict:
+                label = core.SRC_LABELS.get(src, src)
+                return {"kind": "youzi", "source": src, "source_label": label,
+                        "title": title, "url": url, "episodes": total,
+                        "score": round(float(score_fn(typed, title)), 4),
+                        # 老代码没有 site_of_url，退回老口径（detail = 来源名）
+                        "detail": (site_fn(url) if site_fn else label)}
+
+            cands = [
+                juhe("爱情公寓", "youzi", "https://youzidj.com/dramas/ipartment/", 36),
+                juhe("爱情公寓 第三季", "yeguo", "https://yeguodj.com/drama/detail/4775/", 24),
+                juhe("爱情公寓 第二季", "youzi", "https://youzidj.com/dramas/ipartment-s2/", 20),
+                juhe("爱情公寓 特别篇（未删减版）", "youzi",
+                     "https://youzidj.com/dramas/ipartment-special/", 4),
+                juhe("我在修仙世界当咸鱼的那些年第二季（黄果版）", "yeguo",
+                     "https://yeguodj.com/drama/detail/5177/", 60),
+                juhe("武林外传", "youzi", "https://youzidj.com/dramas/mylove/", 80),
+            ]
+            tg = "琼明神女录暗黑版"
+            cands.append({
+                "kind": "telegram", "source_label": "Telegram", "title": tg,
+                "chat": "t.me/huangguo", "chat_title": "AI短剧|黄果|红果|AI成人短剧",
+                "latest": 3, "episodes": 3,
+                "score": round(float(score_fn(typed, tg)), 4),
+                "detail": "AI短剧|黄果|红果|AI成人短剧（t.me/huangguo）｜命中 12 条",
+            })
+            return {"title": typed, "candidates": cands, "local": None, "notes": []}
+
+        def _open_add() -> None:
+            def _built(dlg) -> None:
+                dlg.name_var.set("爱情公寓")
+                dlg._done(_demo_res(), "")
+
+                def _grab() -> None:
+                    dlg.tv.update_idletasks()
+                    cap = ui_selftest.capture(dlg.win, args.shot_add)
+                    print(json.dumps({
+                        "shot_add": args.shot_add, "capture": cap,
+                        "cols": getattr(dlg, "col_fit", {}),
+                        "rows": [[str(v) for v in row] for row in dlg._rows],
+                    }, ensure_ascii=False))
+                    sys.stdout.flush()
+                    dlg._close()
+
+                dlg.win.after(max(400, int(args.shot_delay)), _grab)
+            SmartAddDialog(app.root, core.load_config(), on_built=_built)
+            app.on_close()
+
+        if args.invisible:
+            # 取证不抢屏幕：对话框也设成透明（PrintWindow 仍按内容画）
+            pass
+        root.after(260, _open_add)
+        root.after(max(900, int(args.shot_delay)) * 2 + 8000, app.on_close)
+        root.mainloop()
+        return
 
     if args.ui_selftest or args.shot or args.ui_assert:
         def _finish() -> None:
