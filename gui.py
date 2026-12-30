@@ -1164,8 +1164,37 @@ class App:
         if core.latest_log_path() is None:
             self.log_empty.place(relx=0.5, rely=0.45, anchor="center")
 
+        self.mon_paned = paned
+        self._mon_log_frame = log_frame
         paned.add(res_frame, weight=3)
         paned.add(log_frame, weight=2)
+        # v1.15.6：150% 下两块请求高度都超过可用高度，paned 按比例把"后面那块"
+        # 压到只剩两行（实测日志框 45px）。ttk 的 pane 没有 minsize，只能自己算 sash。
+        # 三处都绑：paned 自己尺寸变、两块内容变（表格/日志长起来）都会影响比例。
+        for _w in (paned, res_frame, log_frame):
+            _w.bind("<Configure>", lambda _e: self._fit_monitor_panes(), add="+")
+        for _ms in (240, 900, 1800):
+            self.root.after(_ms, self._fit_monitor_panes)
+
+    def _fit_monitor_panes(self) -> None:
+        """「实时日志」至少留 5 行高，别让它变成一条缝（用户拖过就尊重用户）。"""
+        paned = getattr(self, "mon_paned", None)
+        logf = getattr(self, "_mon_log_frame", None)
+        if paned is None or logf is None:
+            return
+        try:
+            total = int(paned.winfo_height())
+            if total <= 60:
+                return
+            floor = ui_theme.px(self.root, 112)          # 日志至少 4 行
+            res_floor = ui_theme.px(self.root, 104)
+            if total < floor + res_floor + 16:
+                return                                   # 窗口太矮，别硬掰
+            if int(logf.winfo_height()) >= floor:
+                return
+            paned.sashpos(0, max(res_floor, total - floor))
+        except Exception:  # noqa: BLE001
+            return
 
     # ---------------------------------------------------------------- 历史页
     def _build_history_tab(self) -> None:
