@@ -209,7 +209,8 @@ sqlite backup 工作副本上）。结论按三层分开，层与层之间不互
 | `L2_FILE_ONLY_LEDGER` | `size_ledger`、`size_disk: null` |
 | `L2_FILE_ONLY_DISK` | `size_ledger: null`、`size_disk` |
 | `L3_CONTENT_HASHED` | `size_ledger`、`size_disk`、`algorithm` |
-| `L3_CONTENT_HASH_MISSING` / `L3_CONTENT_SIZE_MISMATCH` | `size_ledger`、`size_disk`；`algorithm: null` |
+| `L3_CONTENT_HASH_MISSING` / `L3_CONTENT_SIZE_MISMATCH` | `size_ledger`、`size_disk`（文件不在磁盘时 `size_disk` 取 null）；`algorithm: null` |
+| `L3_CONTENT_UNREADABLE` | 补算时读不了 / 计算期间大小变动的条目跳过不写哈希，该码不产出证据条目，异常类型记在运行日志 |
 
 ## 5. 示例（节选）
 
