@@ -673,9 +673,12 @@ class App:
         right_card, right = ui_w.section(mid, "任务与最近活动")
         right_card.grid(row=0, column=1, sticky="nsew")
         self.ov_task_line = tk.StringVar(value="—")
-        tk.Label(right, textvariable=self.ov_task_line, background=T.CANVAS,
-                 foreground=T.INK, font=(T.FONT_UI, T.SIZE_BODY), anchor="w",
-                 justify="left").pack(fill="x", padx=T.px(right, 4), pady=(T.px(right, 2), 6))
+        # 这一行既要写"在跑/等待/失败"，也要在开跑前预检有异常时标出「体检异常」，
+        # 所以留一份 Label 引用（异常时整行转红，不只改字）。
+        self.ov_task_label = tk.Label(right, textvariable=self.ov_task_line, background=T.CANVAS,
+                                      foreground=T.INK, font=(T.FONT_UI, T.SIZE_BODY), anchor="w",
+                                      justify="left")
+        self.ov_task_label.pack(fill="x", padx=T.px(right, 4), pady=(T.px(right, 2), 6))
         cols = ("time", "level", "msg")
         self.ov_activity = ttk.Treeview(right, columns=cols, show="headings",
                                         selectmode="browse", height=6)
@@ -794,6 +797,20 @@ class App:
         self.ov_task_line.set(
             f"正在执行 {tasks['running']} · 等待 {tasks['waiting']}"
             f"　（历史累计 {tasks['total']} 条任务；当前待处理见上面那张卡）")
+        # 开跑前预检的结论（引擎写 precheck.json，界面只读）：异常就标「体检异常」并转红
+        try:
+            from engine import precheck as precheck_mod
+            pre_st = precheck_mod.read_status(core.TOOL_DIR)
+            pre_line = precheck_mod.status_line(pre_st)
+            if pre_line:
+                self.ov_task_line.set(f"{self.ov_task_line.get()}　·　{pre_line}")
+                bad_pre = bool(pre_st) and not pre_st.get("ok") and not pre_st.get("skipped")
+                self.ov_task_label.configure(foreground=T.DANGER if bad_pre else T.INK)
+            else:
+                self.ov_task_label.configure(foreground=T.INK)
+        except Exception:  # noqa: BLE001 —— 预检结论读不出来不该影响总览
+            with contextlib.suppress(Exception):
+                self.ov_task_label.configure(foreground=T.INK)
         self.ov_activity.delete(*self.ov_activity.get_children())
         for row in data["activity"]:
             level = str(row.get("level") or "")

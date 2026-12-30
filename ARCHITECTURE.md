@@ -396,6 +396,12 @@ match_queries        生成搜索用的多组关键词
 - 覆盖失败（已有任务权限更高）→ `_register_task_elevated`：写 `.work\set_daily_time.ps1`，`Start-Process pwsh -Verb RunAs` 提权重建。
 - 读回：`query_task_time` 解析 `schtasks /Query /TN ... /FO LIST /V` 的「开始时间」，`setup_daily` 成功后必须回读确认，不一致弹警告；状态栏 `_update_status_bar` 会同时显示"设定值 / 任务实际值"。
 - 历史 bug：引擎收尾整份写回 `settings` 把界面刚改的时间盖回 09:00 —— 已用 `keep_disk_settings=True` 根治，别改回去。
+- **开跑前预检（v1.15.4+）**：`run_guarded` 在 `sync_library_from_watchlist` / `core.run_all` **之前**
+  调 `engine\precheck.py: run()`（只读体检 `probe=False`，不弹窗、不阻塞）。判定口径写死：
+  硬性问题（`level != info`）或没人认领的成片 > 0 即异常；结论落 `<数据目录>\precheck.json`
+  （引擎子进程写、界面读，跨进程不靠内存），任务日志留一行 `⚠ 开跑前预检：体检异常 …`，
+  总览「任务一句话」后标 `体检异常` 并转红。60 秒内沿用上次结论；预检自身异常只落 `skipped`，
+  **绝不挡追更**。`precheck.json` 由 `.gitignore` 排除。
 
 ---
 

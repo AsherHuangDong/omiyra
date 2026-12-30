@@ -168,17 +168,36 @@ description: 使用与维护「己间 OMIYRA（原视频追更管家）」——
 - **集级账本**：`--rebuild-ledger` 只认 `logs\` 里还留着的合并记录，跑第二遍零变化（幂等，
   549 行 → 549 行）。一条账本都没有的条目用 `episodes.estimate_from_duration()`
   按集数均分补（`source='estimate'`、`verified=0`）——它只声称"有几集"，不许当逐集精确数据用。
-- **账本 ↔ 磁盘双向差集（v1.15.4）**：`--diff` 多出一节「A−B / B−A」。口径是
-  `episode.verified=1` 的记录才算「有文件依据」，`estimate` 行绝不参与文件差集（只单列），
-  否则同一部剧按集数均分的 N 行会被当成 N 个文件。磁盘侧只扫清单里出现过的 `output_dir`
-  （不递归，子目录是别条自己的 output_dir），跳过 `.part/.tmp/.building`。
-- **checksum 覆盖（v1.15.4）**：`--checksum-missing --limit N` 给 `file_record.checksum` 为空的
-  条目补 SHA-256，只补空值、算前算后都核对字节数，索引字节与实际不符就跳过不写。
-  默认不写库——不加这个参数，体检全程只读。
 - **按季拆条目：先改盘上文件名，再改清单**。`run_item` 在 `merged_file` 不存在时会按
   `剧名*` 在同目录兜底认底片；顺序反了，新加的第二季条目首轮合并会把第一季的大成片认成
   自己的底片（`有五个姐姐的我第一二季` 就是这么踩的：拆条后第一季 10/10「已是最新」、
   第二季「发现 10 个新集」才算真的分开）。
+- **账本 ↔ 磁盘双向差集（v1.15.4）**：加 `--diff` 才多出这一节，回答「这条账本记录指着的
+  文件还在不在」。口径写死：只有 `episode.verified=1` 才算「有文件依据」，
+  `source='estimate'`/`verified=0` 的行单列、绝不进文件差集（否则一部剧按集数均分的 N 行
+  会被当成 N 个文件）。磁盘侧只扫清单里出现过的 `output_dir`（不递归），跳过
+  `.part/.tmp/.building`。`file_record` 口径另出一版，用来找「索引里有、盘上没有」的死记录。
+- **checksum 补算（v1.15.4）**：`--checksum-missing --limit N`。只补空值（SQL 里也带
+  `checksum is null or ''` 条件），算前算后核对字节数，索引字节与实际不符就跳过不写；
+  不加这个参数体检全程只读。先在对副本上跑 `--limit 3` 看行为，再动装机库。
+- **`--batch` 默认 10 条、`--dry-run` 只报数（v1.15.4+）**：163 条 × 平均 3 GB ≈ 466 GB，
+  不设上限等于「一条命令读掉半块盘」。默认每次补 10 条，`--batch -1` 才是不限；
+  `--dry-run` 读装机库本身、不建工作副本、一条都不算——**先 dry-run 报数再动手**。
+- **进度文件是"绝不重算"的兜底（v1.15.4+）**：`.work\audit_checksum\progress.json` 记
+  `done{路径: {sha256,size}}`，每算一条原子写一次，打印口径是「已完成 N/总、本次补 M 条」。
+  副本被 `--fresh-copy` 重建或删掉时，从进度文件把哈希搬回去，**不再二次读那几个 GB**；
+  `size` 与磁盘现状不一致才重算。别把这个文件挪进装机库，也别把它当成 checksum 的替代。
+- **`--json` 与 markdown 同源（v1.15.4+）**：`tools\audit_library.py --json`（不带路径
+  = `tools\library-audit-<秒>.json`，`-` = stdout）。两边都从 `audit()` + `build_diff()` 取数，
+  数字不可能对不上。对账只比 `layers/diff/status_codes/audit/checksum/evidence`，
+  `metadata.generated_at` 是瞬时字段。schema 与新增字段见 `docs\evidence-schema.md` §7。
+- **开跑前预检（v1.15.4+）**：`engine\scheduler.py: run_guarded()` 在 `core.run_all()` **之前**
+  调 `precheck_before_run()` → `engine\precheck.py`（`probe=False`，只读、不弹窗）。
+  有硬性问题或没人认领的成片时，任务日志必有 `⚠ 开跑前预检：体检异常 …`，
+  结论写到 `<数据目录>\precheck.json`，总览页在「任务一句话」后标 **「体检异常」** 并转红。
+  60 秒内重复开跑沿用上次结论；预检自己挂了只留一行话，**绝不许挡住追更**。
+  `precheck.json` 是跨进程约定（引擎写、界面读），别改成弹窗，也别把 `ok` 判宽
+  （硬性问题 + 孤儿成片都为 0 才算正常）。
 
 ## 交付与验证习惯
 

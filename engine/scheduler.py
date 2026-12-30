@@ -168,6 +168,23 @@ def sync_library_from_watchlist(cfg: dict, log: Callable) -> None:
         pass
 
 
+def precheck_before_run(cfg: dict, log: Callable) -> dict:
+    """开跑前的只读预检。**任何情况下都不抛**：预检是"提醒"，不是"闸门"。
+
+    结论（正常/异常）都会写进任务日志；异常时界面上会标「体检异常」，
+    但本轮追更照常继续——挡住追更比漏检更糟。
+    """
+    try:
+        from engine import precheck as precheck_mod
+        return precheck_mod.run(cfg, log=log)
+    except Exception as exc:  # noqa: BLE001 —— 连模块都 import 不了也必须留话
+        try:
+            log(f"开跑前预检没能执行：{type(exc).__name__}: {exc}（本轮照常继续）")
+        except Exception:  # noqa: BLE001
+            pass
+        return {"ok": True, "skipped": True, "reason": str(exc)}
+
+
 def run_guarded(cfg: dict, state: dict, log: Callable, progress: Optional[Callable] = None,
                 dry_run: bool = False, only_id: str = "",
                 recorder=None) -> dict:
@@ -185,6 +202,8 @@ def run_guarded(cfg: dict, state: dict, log: Callable, progress: Optional[Callab
             rec = tasks_mod.TaskRecorder(sink=log)
             own_recorder = True
         with tasks_mod.session(rec if rec is not None else tasks_mod.active()):
+            # 开跑前先看一眼清单和磁盘对不对得上（只读、不阻塞、不弹窗）
+            precheck_before_run(cfg, log)
             sync_library_from_watchlist(cfg, log)
             results = core.run_all(cfg, state, log, progress=progress,
                                    dry_run=dry_run, only_id=only_id,

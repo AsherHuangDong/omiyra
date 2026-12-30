@@ -254,3 +254,62 @@ sqlite backup 工作副本上）。结论按三层分开，层与层之间不互
 - 工作副本是断点续跑的检查点：已算过的行绝不重算；中断后重跑只补剩余空值；
   `--fresh-copy` 可强制从装机库重新复制一份；
 - 两次审计对账标准：同一份库连续两次运行，`layers` 与 `evidence` 完全一致（diff = 0）。
+
+## 7. 机读报告（`--json`）与进度文件（v1.15.4+）
+
+### 7.1 `--json` 输出
+
+`python tools\audit_library.py --json [路径]`（不带路径 = `tools\library-audit-<秒>.json`，
+`--json -` = stdout）。**与 markdown 报告同源**：两边都从 `engine.audit.audit()` 与
+`engine.ledger_diff.build_diff()` 取数，不另算一遍，所以数字不可能对不上。
+
+在 §4 的三字段（`metadata` / `layers` / `evidence`）之外，额外输出：
+
+| 字段 | 内容 |
+| --- | --- |
+| `audit` | 清单体检结论：`total` / `enabled` / `with_file` / `problems` / `hard` / `info` / `kinds`（问题分类计数）/ `orphans` / `ledger` / `family` / `summary` |
+| `diff` | 双向差集明细：`verified_vs_disk` 与 `record_vs_disk` 各有完整 `matched` / `only_ledger` / `only_disk` 路径列表；另有磁盘侧 `count` / `bytes` / 读不了的目录 |
+| `checksum` | L3 覆盖：`total` / `missing` / `missing_bytes` / `algorithms` |
+| `status_codes` | `counts`（每个状态码几条证据）+ `enum`（按层列出合法枚举，来源 `LAYER_CODES`） |
+| `checksum_fill` | 仅当本次带 `--checksum-missing` 时出现：`dry_run` / `total` / `already_done` / `updated` / `reused` / `remaining` / 三类跳过数 / 工作副本与进度文件路径 |
+
+对账口径：`metadata.generated_at` 是瞬时字段，**只比 `layers` / `diff` / `status_codes` /
+`audit` / `checksum` / `evidence`**。同一份库连续两次运行，这部分必须完全一致。
+
+### 7.2 进度文件 `progress.json`
+
+位置：`<数据目录>\.work\audit_checksum\progress.json`（工作副本旁边，**不进装机库**）。
+
+```json
+{
+  "schema": 1,
+  "root": "C:\\Users\\me\\AppData\\Local\\Programs\\OMIYRA",
+  "total": 164,
+  "done": { "<归一化路径>": {"sha256": "…", "size": 73400320, "at": "2026-12-31T01:20:00"} },
+  "batches": [ {"at": "…", "updated": 3, "reused": 0, "remaining": 161, "batch": 3} ],
+  "updated_at": "2026-12-31T01:20:00"
+}
+```
+
+- 每算完一条就原子写一次（`.json.tmp` → `replace`），中断只丢最后一条；
+- **副本被重建/删掉时按 `done` 里的哈希+字节数直接搬回**，不再读文件——
+  「已算过的行绝不重算」靠它兜底；
+- 进度文件里的 `size` 必须与磁盘当前字节一致才复用，不一致就当新行重算（防文件被换过）；
+- `--dry-run` 不建工作副本、不建进度文件。
+
+### 7.3 追更前预检 `precheck.json`
+
+`engine/precheck.py` 在每轮开跑前跑一次只读体检（`probe=False`），结论写到
+`<数据目录>\precheck.json`，供总览页读（引擎子进程写、界面读，跨进程不靠内存）：
+
+| 字段 | 含义 |
+| --- | --- |
+| `ok` | 是否正常：**硬性问题（level != info）与没人认领的成片都为 0** 才算正常 |
+| `hard` / `info` / `orphans` | 硬性问题数、提示数、孤儿成片数 |
+| `hard_kinds` / `kinds` | 问题分类计数（硬性口径 / 全部口径） |
+| `total` / `summary` | 清单条目数、`audit.summary_text()` 的一句话 |
+| `badge` | 异常时为 `体检异常`（界面直接用它标状态），正常时为空 |
+| `skipped` / `reason` | 预检本身没跑起来时的原因（**不挡住追更**，只留一行日志） |
+
+异常时任务日志里必然有一行 `⚠ 开跑前预检：体检异常 …`；60 秒内重复开跑沿用上次结论。
+

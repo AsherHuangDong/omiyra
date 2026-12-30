@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import sqlite3
 import sys
@@ -32,6 +33,11 @@ VIDEO_EXT = {
     ".mp4", ".mkv", ".avi", ".mov", ".flv", ".ts", ".m4v", ".webm", ".wmv", ".rmvb",
 }
 TEMP_SUFFIX = (".tmp", ".part", ".building", ".download", ".crdownload")
+
+# 一次最多补几条 checksum。163 条 × 平均 3 GB 是 500 GB —— 不设上限就等于
+# 「一条命令读掉半块盘」。默认 10 条，跑完再跑一次接着补，进度记在进度文件里。
+DEFAULT_BATCH = 10
+PROGRESS_SCHEMA = 1
 
 # ---------------------------------------------------------------------------
 # 统一状态码（docs/evidence-schema.md 是口径来源；这里只做枚举，不引共享运行时）
@@ -71,6 +77,54 @@ def db_path(root: Path) -> Path:
 def work_copy_path(root: Path) -> Path:
     """checksum 补算的持久化工作副本（断点续跑检查点），不写装机库。"""
     return Path(root) / ".work" / "audit_checksum" / "library.db"
+
+
+def progress_path(root: Path) -> Path:
+    """进度文件：就在工作副本旁边，记「哪些行已经算完了、算的是哪个哈希」。
+
+    为什么副本里已经有 checksum 还要单独记一份：副本可能被 `--fresh-copy` 重新
+    从装机库复制（哈希又变空），也可能被删掉。有进度文件就能把算过的哈希直接
+    搬回去，不必二次读那几个 GB ——「已完成的行绝不重算」这句承诺靠它兜底。
+    它落在 `<数据目录>\\.work\\` 下，不进装机库、也不进 `library.db`。
+    """
+    return Path(root) / ".work" / "audit_checksum" / "progress.json"
+
+
+def load_progress(root: Path) -> dict:
+    """读进度文件；没有/坏了都返回空结构（打断点不该因为一个坏 json 就停）。"""
+    path = progress_path(root)
+    blank = {"schema": PROGRESS_SCHEMA, "root": str(root), "total": 0,
+             "done": {}, "batches": [], "updated_at": ""}
+    if not path.exists():
+        return blank
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return blank
+    if not isinstance(data, dict):
+        return blank
+    done = data.get("done")
+    data["done"] = done if isinstance(done, dict) else {}
+    batches = data.get("batches")
+    data["batches"] = batches if isinstance(batches, list) else []
+    data.setdefault("schema", PROGRESS_SCHEMA)
+    data.setdefault("total", 0)
+    data.setdefault("root", str(root))
+    data.setdefault("updated_at", "")
+    return data
+
+
+def save_progress(root: Path, progress: dict) -> Path:
+    """原子写进度文件（先写 .tmp 再 replace），避免中断留下半个 json。"""
+    path = progress_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    progress["schema"] = PROGRESS_SCHEMA
+    progress["root"] = str(root)
+    progress["updated_at"] = datetime.now().isoformat(timespec="seconds")
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(progress, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, path)
+    return path
 
 
 def connect(root: Path, readonly: bool = True) -> sqlite3.Connection:
@@ -341,9 +395,25 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _counts(root: Path, readonly: bool) -> dict:
+    """库里 checksum 的三个人数：总行数、已算、待算。readonly=True 读装机库本身。"""
+    con = connect(root, readonly=readonly)
+    try:
+        total = con.execute("select count(*) from file_record").fetchone()[0]
+        hashed = con.execute(
+            "select count(*) from file_record where checksum is not null and checksum<>''"
+        ).fetchone()[0]
+        pending = con.execute(
+            "select count(*) from file_record where checksum is null or checksum=''"
+        ).fetchone()[0]
+    finally:
+        con.close()
+    return {"total": total, "hashed": hashed, "pending": pending}
+
+
 def fill_missing_checksums(root: Path, limit: int = 0, batch: int = 0,
                            log=print, con: sqlite3.Connection | None = None,
-                           fresh_copy: bool = False) -> dict:
+                           fresh_copy: bool = False, dry_run: bool = False) -> dict:
     """给 checksum 为空的 file_record 补 SHA-256（写在工作副本上，不碰装机库）。
 
     严格限制（一条不满足就跳过该条，不影响其它条）：
@@ -351,34 +421,90 @@ def fill_missing_checksums(root: Path, limit: int = 0, batch: int = 0,
     - 算前文件必须存在；算后文件大小必须与算前一致；
     - 索引字节与磁盘实际不符的先别写哈希，留给人看。
 
-    `batch`：本次最多补几条（0 = 不限）；`limit` 兼容旧调用，优先于 `batch`。
-    断点续跑：工作副本保留已算结果，中断后重跑只补剩余空值。
+    批量与续跑：
+    - `batch`：本次最多补几条；不传（0）按 `DEFAULT_BATCH`（10 条），
+      **默认值就是"别一口气读掉半个盘"**。显式 `batch=-1` 才是不限。
+    - `limit`：兼容旧调用的上限，>0 时优先于 `batch`。
+    - `dry_run`：只报数不算（读装机库本身，不建工作副本、不写任何文件）。
+    - 进度文件 `progress.json`（工作副本旁）记着「已完成清单」：
+      副本被重建/删掉后，算过的哈希直接搬回去，**绝不二次读那几个 GB**。
     """
     started = time.time()
+    if dry_run:
+        cnt = _counts(root, readonly=True)
+        cap_hint = limit if limit > 0 else (batch if batch > 0 else DEFAULT_BATCH)
+        cap_hint = cnt["pending"] if cap_hint < 0 else min(cap_hint, cnt["pending"])
+        log(f"  [dry-run] 总 {cnt['total']} 条：已算 {cnt['hashed']} 条、待算 {cnt['pending']} 条；"
+            f"按当前参数本次会补 {cap_hint} 条（一条都没算，没建工作副本）")
+        return {"dry_run": True, "updated": 0, "bytes": 0, "elapsed_sec": 0.0,
+                "total": cnt["total"], "already_done": cnt["hashed"],
+                "pending": cnt["pending"], "plan": cap_hint, "reused": 0,
+                "skipped_missing": 0, "skipped_changed": 0, "skipped_error": 0,
+                "remaining": cnt["pending"], "work_copy": str(work_copy_path(root)),
+                "progress": str(progress_path(root)), "details": []}
+
     own = con is None
     if con is None:
         con = open_working_copy(root, fresh=fresh_copy)
+    progress = load_progress(root)
+    done_map = progress["done"]
+
     result = {"updated": 0, "skipped_missing": 0, "skipped_changed": 0,
               "skipped_error": 0, "bytes": 0, "details": [],
-              "batch": batch, "remaining": 0, "work_copy": str(work_copy_path(root))}
+              "batch": batch, "remaining": 0, "work_copy": str(work_copy_path(root)),
+              "progress": str(progress_path(root)), "reused": 0,
+              "total": 0, "already_done": 0, "dry_run": False}
     try:
+        total_rows = con.execute("select count(*) from file_record").fetchone()[0]
+        already = con.execute(
+            "select count(*) from file_record where checksum is not null and checksum<>''"
+        ).fetchone()[0]
+        result["total"] = total_rows
+        result["already_done"] = already
+        progress["total"] = total_rows
+
         rows = con.execute(
             "select id, file_path, size_bytes from file_record "
             "where checksum is null or checksum='' order by file_path"
         ).fetchall()
-        total = len(rows)
-        cap = limit if limit > 0 else (batch if batch > 0 else total)
-        cap = min(cap, total)
-        log(f"  待补 {total} 条，本次计划补 {cap} 条（工作副本：{work_copy_path(root)}）")
+        pending = len(rows)
+        cap = limit if limit > 0 else (batch if batch > 0 else DEFAULT_BATCH)
+        cap = pending if cap < 0 else min(cap, pending)
+        # 「已完成 N/163、本次补 M 条」这句是验收口径，别改词
+        log(f"  已完成 {already}/{total_rows}、本次补 {cap} 条"
+            f"（待算 {pending} 条；工作副本：{work_copy_path(root)}）")
         processed = 0
         for row in rows:
             if processed >= cap:
                 break
             processed += 1
             path = Path(str(row["file_path"]))
+            norm = _norm(str(row["file_path"]))
+            known = done_map.get(norm) if isinstance(done_map, dict) else None
             if not path.exists():
                 result["skipped_missing"] += 1
                 log(f"  [{processed}/{cap}] ! 文件不存在，跳过：{path}")
+                continue
+            try:
+                disk_size = path.stat().st_size
+            except OSError as exc:
+                result["skipped_error"] += 1
+                log(f"  [{processed}/{cap}] ! 读不了，跳过：{path}（{exc}）")
+                continue
+            ledger_size = int(row["size_bytes"] or 0)
+            # 进度文件里记过、且字节数对得上 → 直接搬哈希，不再读文件
+            if (isinstance(known, dict) and known.get("sha256")
+                    and int(known.get("size") or -1) == disk_size
+                    and (not ledger_size or ledger_size == disk_size)):
+                con.execute(
+                    "update file_record set checksum=?, checksum_algorithm='sha256', "
+                    "last_verified_at=datetime('now','localtime') "
+                    "where id=? and (checksum is null or checksum='')",
+                    (known["sha256"], row["id"]),
+                )
+                con.commit()
+                result["reused"] += 1
+                log(f"  [{processed}/{cap}] = 复用进度里已算的哈希（没再读文件）：{path.name}")
                 continue
             try:
                 before = path.stat().st_size
@@ -406,6 +532,11 @@ def fill_missing_checksums(root: Path, limit: int = 0, batch: int = 0,
             result["updated"] += 1
             result["bytes"] += after
             result["details"].append({"path": str(path), "size": after, "sha256": digest})
+            # 每算完一条就落进度：中途 Ctrl+C / 断网也只丢最后一条
+            done_map[norm] = {"sha256": digest, "size": after,
+                              "at": datetime.now().isoformat(timespec="seconds")}
+            progress["done"] = done_map
+            save_progress(root, progress)
             log(f"  [{processed}/{cap}] + {path.name}  {after/1048576:.1f} MB  {digest[:16]}…")
         # 剩余 = 副本里仍然空 checksum 的行数（含本轮跳过的，它们仍待处理）
         result["remaining"] = con.execute(
@@ -414,6 +545,14 @@ def fill_missing_checksums(root: Path, limit: int = 0, batch: int = 0,
     finally:
         if own:
             con.close()
+    progress["done"] = done_map
+    progress["total"] = result["total"]
+    progress.setdefault("batches", []).append({
+        "at": datetime.now().isoformat(timespec="seconds"),
+        "updated": result["updated"], "reused": result["reused"],
+        "remaining": result["remaining"], "batch": batch or DEFAULT_BATCH,
+    })
+    save_progress(root, progress)
     result["elapsed_sec"] = round(time.time() - started, 1)
     return result
 
