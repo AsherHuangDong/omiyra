@@ -7,10 +7,16 @@
     python tools\\audit_library.py --out 报告.md     # 指定输出
     python tools\\audit_library.py --no-probe        # 跳过 ffprobe 时长体检
     python tools\\audit_library.py --rebuild-ledger  # 先用合并日志回填集级账本，再体检
-    python tools\\audit_library.py --diff            # 加一节「账本 ↔ 磁盘双向差集」
-    python tools\\audit_library.py --checksum-missing --limit 5   # 补算缺失 checksum（写库）
-只读：不改清单、不动视频、不写库（`--rebuild-ledger` 只写 `episode` 表，
-`--checksum-missing` 只写 `file_record` 的 checksum 空值，两处都要显式加参数才会执行）。
+    python tools\\audit_library.py --diff            # 加一节「账本 ↔ 磁盘双向差集」（只读）
+    python tools\\audit_library.py --checksum-missing --batch 5
+        # 补算缺失 checksum（写在 sqlite backup 工作副本上，不碰装机库）；
+        # --batch N 分批，中断后重跑只补剩余，已算过的绝不重算
+    python tools\\audit_library.py --diff --evidence-out evidence.json
+        # 把 L1/L2/L3 三层证据落成机读 JSON（schema 见 docs/evidence-schema.md）
+
+只读：不改清单、不动视频、不写装机库（`--rebuild-ledger` 只写 `episode` 表，
+`--checksum-missing` 只写工作副本里 `file_record` 的 checksum 空值，两处都要显式
+加参数才会执行）。
 """
 from __future__ import annotations
 
@@ -44,11 +50,17 @@ def main(argv=None) -> int:
     ap.add_argument("--rebuild-ledger", action="store_true",
                     help="先用这个数据目录里的 logs\\ 回填集级账本，再体检")
     ap.add_argument("--diff", action="store_true",
-                    help="加一节「账本 ↔ 磁盘双向差集」（只读）")
+                    help="加一节「账本 ↔ 磁盘双向差集」（只读，三层证据口径）")
     ap.add_argument("--checksum-missing", action="store_true",
-                    help="给 checksum 为空的 file_record 补算 SHA-256（写库，只补空值）")
+                    help="给 checksum 为空的 file_record 补算 SHA-256（写工作副本，不写装机库）")
     ap.add_argument("--limit", type=int, default=0,
-                    help="--checksum-missing 最多补几条（0 = 不限）")
+                    help="--checksum-missing 最多补几条（0 = 不限；兼容旧参数）")
+    ap.add_argument("--batch", type=int, default=0,
+                    help="--checksum-missing 本次最多补几条（分批 + 断点续跑；0 = 不限）")
+    ap.add_argument("--fresh-copy", action="store_true",
+                    help="补算前重新从装机库 backup 一份工作副本（默认沿用已有副本续跑）")
+    ap.add_argument("--evidence-out", default="",
+                    help="把 L1/L2/L3 三层证据写成 JSON（不含账本改动）")
     args = ap.parse_args(argv)
 
     root = Path(args.root)
@@ -67,28 +79,52 @@ def main(argv=None) -> int:
             print(f"  ! {line}")
         print()
 
+    tool_version = ""
+    try:
+        import brand
+        tool_version = brand.VERSION
+    except Exception:      # noqa: BLE001
+        pass
+
     res = audit_mod.audit(load_cfg(root), probe=not args.no_probe, label=str(root))
     text = audit_mod.render(res)
 
     fill = None
+    diff_res = None
     if args.checksum_missing:
         from engine import ledger_diff
-        print("补算缺失 checksum（只补空值，已算过的绝不动）……")
-        fill = ledger_diff.fill_missing_checksums(root, limit=args.limit)
+        print("补算缺失 checksum（只补空值，已算过的绝不动；写入走 backup 工作副本）……")
+        fill = ledger_diff.fill_missing_checksums(
+            root, limit=args.limit, batch=args.batch, fresh_copy=args.fresh_copy)
 
     if args.diff:
         from engine import ledger_diff
-        diff_res = ledger_diff.build_diff(root, load_cfg(root))
+        diff_res = ledger_diff.build_diff(root, load_cfg(root),
+                                          probe=not args.no_probe,
+                                          tool_version=tool_version)
         text = text + "\n" + ledger_diff.render_diff(diff_res)
 
     if fill is not None:
         head = (
-            "## checksum 补算（SHA-256）\n\n"
-            f"- 本次补算 {fill['updated']} 条，共 {fill['bytes']/2**30:.2f} GB，用时 {fill['elapsed_sec']} s\n"
+            "## checksum 补算（SHA-256 · 工作副本）\n\n"
+            f"- 本次补算 {fill['updated']} 条，共 {fill['bytes']/2**30:.2f} GB，用时 {fill['elapsed_sec']} s；"
+            f"副本剩余空值 {fill['remaining']} 条\n"
+            f"- 工作副本：`{fill['work_copy']}`（装机库 library.db 未被写入）\n"
             f"- 跳过：文件不存在 {fill['skipped_missing']}、大小异常/变动 {fill['skipped_changed']}、"
             f"读失败 {fill['skipped_error']}\n"
         )
         text = text + "\n" + head
+
+    if args.evidence_out and diff_res is not None:
+        evidence = {
+            "metadata": diff_res["metadata"],
+            "layers": diff_res["layers"],
+            "evidence": diff_res["evidence"],
+        }
+        ev_path = Path(args.evidence_out)
+        ev_path.parent.mkdir(parents=True, exist_ok=True)
+        ev_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2), encoding="utf-8")
+        text += f"\n- 机读证据 JSON：`{ev_path}`\n"
 
     out = Path(args.out) if args.out else (
         ROOT / "tools" / f"library-audit-{datetime.now():%Y%m%d-%H%M}.md")
