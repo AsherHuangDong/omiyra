@@ -1,5 +1,47 @@
 # 更新记录
 
+## v1.15.8（2026-12-31 · 端到端可复现：新增「本机片源」+ 10 条链路取证）
+
+第十轮换赛道：不碰真实站点，只验证「配置 → 发现新集 → 下载 → 合并 → 入库」这条链
+本身。真实源会变、会限流、要账号，拿它做端到端，一旦挂了永远分不清是站点变了还是
+我们断了。做法是加一条**只认回环地址**的片源，把本地 HTTP 上的 HLS/MP4 夹具当源，
+而下载、合并、校验、入库、集级账本全部走引擎原路，一行不绕。
+
+### 新增
+- `engine/localhttp.py`（本机片源，`kind=localhttp`）：`check()` 读 `index.json`
+  （`{title, season, episodes:[{no,name,duration,url}]}`），`download()` 按集取素材：
+  `.m3u8` 走明文 HLS 分片下载 + 流复制转封装成 mp4，`.mp4` 直链流式落盘；命名与真实源
+  一致 `剧名-集数.mp4`；素材 <1 MB 判没下全。安全边界：目录地址与每一集地址都必须是
+  `127.0.0.1/localhost/::1`，否则直接拒绝；加密 HLS 明确报不支持，不硬解。
+- `tools/e2e_local_chain.py`：端到端取证编排。先 `activate_sandbox()` 再 import 引擎，
+  用 ffmpeg 现场生成夹具（46 秒 / ≥3 MB 一集，正好跨过体检的「每集 ≥45 秒」「≥3 MB」
+  两条线），起本地 HTTP 服务，逐条用**独立子进程**跑 `video_updater.py --item/--check`，
+  跑完在进程内调 `sync_assets_from_watchlist` + `reconcile_files`（与界面同一路径），
+  每例出 `cNN.json`、总出 `summary.json` / `report.md`；真实库跑前跑后各拍快照，变了
+  立刻退出码 9。默认 `--out C:\Users\Public\e2e-omiyra-r10`，支持 `--root/--only`。
+- `tests/test_v1158_localhttp.py`（31 项）：回环判定、目录解析（正常/空/内网集地址）、
+  直链落盘与已存在复用、300 KB 判没下全且不留 `.part`、明文 HLS 转封装可被 ffprobe
+  读出时长、加密 HLS 明确失败。
+
+### 接线（`updater_core.py` 四处分派）
+- `SRC_LABELS` 加 `localhttp → 本机片源`；
+- `_sources_stale()` 与 `series_targets()` 跳过 `localhttp`（这条源不该去聚合影库匹配
+  或预读剧集页）；
+- `run_item()` 检查分派加 `elif item.kind == "localhttp"` → `localhttp.check`；
+- `download_catalog()` 最前面按 kind/source_id 分派 → `localhttp.download`。
+
+### 踩到的坑（都已修）
+- ffmpeg 输出名以 `.part` 结尾时猜不出封装器，报 `Error initializing the muxer …
+  Invalid argument`：显式加 `-f mp4`。
+- 引擎**单条失败仍返回进程退出码 0**，只判 rc 会假通过：改为从日志汇总行「失败 N 部」
+  与 `✗` 计数判失败（`run.failed`），并把该数计入通过判据。
+
+### 结果（一次跑通，72.9 s）
+- 10/10 通过：下载链路 8/8、只检查 2/2；账本差异 0；8 部成片全部可播放
+  （ffprobe 读得出流、`ffmpeg -v error -f null` 零报错）。
+- 真实库前后逐字一致（程序目录库 sha `4a812866…` / asset 140，装机库 sha
+  `0d9ea602…` / asset 148），全程只写沙箱。
+
 ## v1.15.7（2026-12-31 · 测试数据不再进真实库：清理 6 条假条目 + 库路径守门）
 
 第 8 轮取证把 6 条测试条目写进了用户的 `library.db`（`asset` 146 应为 140）。查下来

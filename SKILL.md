@@ -18,7 +18,7 @@ description: 使用与维护「己间 OMIYRA（原视频追更管家）」——
 
 核心承诺：**合并后的成片位置不变、命名不变、不产生副本**。
 
-当前版本 **1.15.6**（`brand.py` 的 `VERSION`，与 `packaging\version_info.txt` 同步）；GitHub Release 上 1.14.4 / 1.14.5 / 1.14.6 均已挂 `OMIYRA.exe` + `.sha256`。1.15.x 目前只在源码与仓库里，**未重打包**（按验收单不装机）。
+当前版本 **1.15.8**（`brand.py` 的 `VERSION`，与 `packaging\version_info.txt` 同步）；GitHub Release 上 1.14.4 / 1.14.5 / 1.14.6 均已挂 `OMIYRA.exe` + `.sha256`。1.15.x 目前只在源码与仓库里，**未重打包**（按验收单不装机）。
 
 ## 固定环境（动手前先 `Test-Path` 核对）
 
@@ -58,6 +58,8 @@ description: 使用与维护「己间 OMIYRA（原视频追更管家）」——
 | 造取证沙箱 | `py -3.12 tools\evidence_sandbox.py --root %TEMP%\omiyra-sbx --clean`（真实库快照 + 清单副本，目录已平移） |
 | 库路径守门自检 | `py -3.12 -m storage.dbguard <库路径>`（`ok=false` 时退出码 3） |
 | 真实库快照（守门取证） | `py -3.12 tools\db_snapshot.py <库路径>...`（sha256 覆盖 db/-wal/-shm + 条目数，只读） |
+| 端到端取证（10 条链路） | `py -3.12 tools\e2e_local_chain.py --root %TEMP%\omiyra-r10-sbx --out C:\Users\Public\e2e-omiyra-r10`（自动清沙箱、现场生成夹具、起本地 HTTP、约 73 s；`--only cNN` 可单跑一例） |
+| 本机片源单测 | `py -3.12 tests\test_v1158_localhttp.py`（回环边界 / 目录解析 / 落盘命名 / 1 MB 闸 / HLS 转封装 / 加密拒绝，31 项） |
 
 > 界面与引擎是**两个进程**：界面点「开始追更」起的是 `engine_cmd()` 拼出来的子进程；
 > 关掉窗口不会中断追更，重新打开能看到它在干什么。
@@ -160,6 +162,21 @@ description: 使用与维护「己间 OMIYRA（原视频追更管家）」——
   只允许写沙箱根或系统临时目录里的库；命中真实库（`%LOCALAPPDATA%\Programs\OMIYRA\library.db`
   与程序目录 `library.db`）抛 `DbGuardError`。测试模式下 `default_db_path()` 直接返回
   沙箱库路径，**不设环境变量也拿不到真实库**。自检：`py -3.12 -m storage.dbguard <库路径>`。
+- **端到端只认本机片源（v1.15.8）**：`engine/localhttp.py`（`kind=localhttp`）只接受
+  `127.0.0.1 / localhost / ::1` 的目录地址与集地址，外网/内网一律直接拒（`is_loopback`）；
+  目录格式是 `index.json`（`{title, season, episodes:[{no,name,duration,url}]}`）。
+  `.m3u8` 走明文 HLS 分片下载 + 流复制转封装，`.mp4` 直链流式落盘，命名 `剧名-集数.mp4`；
+  加密 HLS 明确报不支持。**夹具每集必须 ≥45 秒且 ≥3 MB**，否则体检会把每轮都刷成
+  「体检异常」（阈值就是这两条）。调用方四处：`run_item` 检查分派、`download_catalog`
+  分派、`SRC_LABELS`、`_sources_stale`/`series_targets` 跳过（这条源不去聚合影库匹配）。
+- **引擎单条失败也是退出码 0（v1.15.8，别再被骗）**：`video_updater.py --item` 里某一条
+  报错，进程照样返回 0。判成败要看日志汇总行「失败 N 部」与 `✗` 计数（`tools/e2e_local_chain.py`
+  的 `run.failed` 即此口径）；只看 rc 会得到"假通过"。
+- **ffmpeg 输出名带 `.part` 必须显式 `-f mp4`**（v1.15.8）：从 `xxx.mp4.part` 猜不出封装器，
+  报 `Error initializing the muxer … Invalid argument`。
+- **`--item` 只做条目级对账（v1.15.8）**：`record_verify` 写的 `file_record.asset_id` 为空，
+  asset/file_record 的挂接要靠 `sync_assets_from_watchlist` + `reconcile_files`（界面同一路径），
+  单独跑引擎不会有 `file_rows_on_disk`。
 - `app.py`：`--engine` 转发到 `video_updater.main()`，并把 `None` 的 stdout/stderr 接到 devnull
 
 ## 护栏（踩过的坑，勿回退）

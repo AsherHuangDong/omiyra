@@ -1736,7 +1736,7 @@ _DETAIL_ERRORS: dict[tuple[str, str], str] = {}
 _DETAIL_TTL = 900.0
 
 # 片源显示名（界面上「来源」列与日志共用）
-SRC_LABELS = {"youzi": "柚子短剧", "yeguo": "野果短剧"}
+SRC_LABELS = {"youzi": "柚子短剧", "yeguo": "野果短剧", "localhttp": "本机片源"}
 
 # 各片源的域名。手填/粘贴链接时最常出的错是：链接是野果的，来源还留在柚子，
 # 于是用柚子的解析器去读野果的页面，页面能打开但一集都解析不出来。
@@ -1852,7 +1852,7 @@ def _juhe_annotate_counts(cands: list[dict], catalog, say: Callable, name: str =
 
 def _sources_stale(item: dict, days: float = 7) -> bool:
     """候选源列表是否需要刷新（没建过、或超过一周没更新）。"""
-    if item.get("kind") == "telegram" or not item.get("url"):
+    if item.get("kind") in ("telegram", "localhttp") or not item.get("url"):
         return False
     raw = str(item.get("sources_at") or "").strip()
     if not raw:
@@ -1893,7 +1893,7 @@ def series_targets(items: list[dict]) -> list[tuple[str, str]]:
     out: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
     for item in items:
-        if item.get("kind") == "telegram":
+        if item.get("kind") in ("telegram", "localhttp"):
             continue
         for key in candidates_of(item):
             if key in seen:
@@ -2613,6 +2613,10 @@ def download_catalog(item: dict, targets: list[EpisodeRef], cfg: dict,
                      log: Callable, progress: Optional[Callable] = None) -> list[Path]:
     """按片源分派下载：柚子沿用已验证的专用链路，其他源走通用解析+下载。"""
     source_id = (item.get("source_id") or "youzi").strip()
+    if item.get("kind") == "localhttp" or source_id == "localhttp":
+        # 本机 HTTP 片源：素材照 `剧名-集数.mp4` 落盘，后面的合并/入库完全一致
+        from engine import localhttp as _localhttp
+        return _localhttp.download(item, targets, cfg, log, progress)
     if source_id == "youzi":
         return download_youzi(item, targets, cfg, log, progress)
     return download_by_spec(item, targets, cfg, log, progress)
@@ -4729,6 +4733,10 @@ def run_item(item: dict, cfg: dict, state: dict, log: Callable,
 
     if item.get("kind") == "telegram":
         check = _tg_check_cached(item, cfg, log, progress)
+    elif item.get("kind") == "localhttp":
+        # 本机 HTTP 片源（端到端回归）：只读目录 + 取素材，合并/入库走原路
+        from engine import localhttp as _localhttp
+        check = _localhttp.check(item, cfg, log)
     else:
         check = check_catalog(item, cfg, log)
     if check.error:
