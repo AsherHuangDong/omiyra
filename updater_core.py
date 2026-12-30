@@ -2878,7 +2878,12 @@ def tg_prefetch_searches(pairs: list[tuple[str, str]], cfg: dict,
     out = TMP_DIR / "tg_batch_out.json"
     with contextlib.suppress(OSError):
         out.unlink()
-    req.write_text(json.dumps([{"chat": c, "q": q, "limit": 100} for c, q in todo],
+    req.write_text(json.dumps([{"chat": c, "q": q, "limit": 100,
+                                # 跨会话的那几条和单条搜一样要 media 过滤，
+                                # 否则预搜塞进来的是一堆没有视频的文字帖，
+                                # 按 (chat, 关键词) 命中缓存后还会盖掉真结果。
+                                "kind": "all" if str(c).strip() and not _tg_is_global(c)
+                                        else "media"} for c, q in todo],
                               ensure_ascii=False), encoding="utf-8")
     timeout = int(cfg["settings"].get("telegram_search_timeout") or 120)
     env = dict(os.environ)
@@ -2925,7 +2930,15 @@ def _tg_search_once(chat: str, query: str, cfg: dict, limit: int,
     if _tg_is_global(ref):
         # 没填频道：让 tgsearch 走 messages.searchGlobal，在账号能访问的
         # 全部会话里搜；每条命中自带 chatId/chatTitle，由调用方挑会话。
-        cmd = [str(exe), "-global", "-q", query, "-limit", str(limit),
+        #
+        # 必须带 `-kind media`（2026-12-31 实测，关键词「双生」）：
+        #   不加：命中 100 条 / 其中视频文件 0 个 / 正文含「双生」的 1 条；
+        #   加了：命中  20 条 / 其中视频文件 44 个 / 正文含「双生」的 5 条。
+        # 原因是全局搜索的默认排序按频道热度混排文字和图片，头部 100 条会被
+        # 几个高频刷屏频道占满；追更只认视频文件，于是整批被过滤掉，界面报
+        # 「全部会话里没搜到」。单频道搜（messages.search）范围小、命中的就是
+        # 该频道的剧本帖，所以「填了频道就能搜到」。
+        cmd = [str(exe), "-global", "-q", query, "-kind", "media", "-limit", str(limit),
                "-timeout", str(timeout), "-out", str(out)]
     else:
         cmd = [str(exe), "-chat", ref, "-q", query, "-limit", str(limit),
