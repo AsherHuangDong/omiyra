@@ -1,5 +1,62 @@
 # 更新记录
 
+## v1.15.7（2026-12-31 · 测试数据不再进真实库：清理 6 条假条目 + 库路径守门）
+
+第 8 轮取证把 6 条测试条目写进了用户的 `library.db`（`asset` 146 应为 140）。查下来
+根因不是某行代码写错，而是**取证进程和真实进程共用同一个默认库路径**：`gui.py` 从来
+没读过 `OMIYRA_DB`，第 8 轮那批 `--shot/--ui-selftest` 命令设了它以为进了"装机库"，
+实际全程写的是程序目录那份 `library.db`（`updater_core.TOOL_DIR`）。本轮先清理，
+再把"测试碰不到真实库"做成代码级约束。
+
+### 清理（用户数据）
+- 先备份再删：`backups\library-20261231-033934-before-fake-cleanup.db`（在线备份，
+  146 条资产、sha256 `776ded30…`）。
+- 精确删除 6 个 id（`lib-65f78cd4c0ae`、`file-beab981dc640`、`file-784845fbd8a2`、
+  `file-2ac8089c4973`、`file-117ed76e8b05`、`file-8c6d5c206327`）及其 6 条
+  `file_record`、6 条 `managed_file`（正文全部落在 `C:\Users\Public\lp_e2e_2026_12_31\…`
+  测试目录，`item_id=lp-e2e`）。`episode`/`task`/`activity_log` 零命中、零改动。
+  计数：`asset` 146 → 140（active 144 → 138）、`file_record` 148 → 142、
+  `managed_file` 7 → 1、`episode` 476 不变、`title like '剧名%'` 6 → 0。
+  删的每条都过了守门（标题以「剧名」开头、`kind=local`、`meta_json` 来自
+  `library-reconcile`、文件在测试目录），任一条不符就整批中止不删。
+
+### 新增
+- `storage/dbguard.py`：库路径守门。测试模式（`OMIYRA_TEST_MODE=1`）下索引库只能落在
+  沙箱根（`OMIYRA_SANDBOX_ROOT`）或系统临时目录里；命中真实库
+  （`%LOCALAPPDATA%\Programs\OMIYRA\library.db`、程序目录 `library.db`）直接抛
+  `DbGuardError`。判定只看路径，白名单是"根目录"，不开任何例外；受保护清单**故意不用**
+  `TOOL_DIR`（`--root` 会把它指到沙箱，清单不能跟着漂）。
+- `storage/database.py: connect()`（全项目唯一的库连接入口）每次过一遍守门；
+  测试模式下 `default_db_path()` 直接返回沙箱库——**不设任何环境变量也拿不到真实库**。
+- `gui.py --root <目录>`：把 `OMIYRA_ROOT`/`OMIYRA_TEST_MODE`/`OMIYRA_SANDBOX_ROOT`
+  在 import `updater_core` **之前**写进环境（`TOOL_DIR` 是模块级常量，导入后改不动）。
+  取证开关（`--shot/--ui-selftest/--ui-assert/--invisible/--quit-after/--dpi-scale`）
+  没有 `--root` 就拒绝启动（打一行 JSON、退出码 3），不给"忘了加"的机会。
+- `tools/evidence_sandbox.py`：造沙箱——真实库在线快照 + 清单副本，`library_dir`/
+  `material_dir`/各条 `merged_file` 全部平移到沙箱内，沙箱里跑追更不会写到 `F:\girls`。
+- `tests/test_v1157_db_guard.py`（25 项）：测试模式判定、真实库/沙箱/临时目录三种判定、
+  日常模式不受影响、`connect()` 真抛 `DbGuardError`、默认库落到沙箱、沙箱构建与路径平移。
+
+### 测试脚本改造
+- `.work\run_all_192.ps1`：跑前重建沙箱并 `OMIYRA_TEST_MODE=1`，跑完用 `tools\db_snapshot.py`
+  比对**两个**真实库的 sha256（含 `-wal`/`-shm`）与条目数，不一致直接退出码 9。
+- `tests/test_v1144_lib_sync.py` 的临时库改到 `tempfile.mkdtemp()`（原来建在 `.work\` 里，
+  属"沙箱外"，规范的守门会拒）；`tests/test_p7_gate.py` 的"索引库跟着数据目录走"断言
+  同时接受"测试模式 → 沙箱库"；`.work\run_restart20.py` 启停回归也改走沙箱。
+
+### 验收（命令行 + 临时目录，未起主桌面窗口、未重打包、未装机）
+- 清理证据：`C:\Users\Public\omiyra-r9\fake-cleanup.json`（删除前后计数、库哈希、
+  备份哈希、逐表删除行数）。
+- 全量回归：套数 66 通过 66 失败 0（新增 1 套 = 25 项）。
+- 守门断言：跑测试前后两个真实库哈希与条目数完全一致——仓库库
+  `4a812866a48a… asset=140`、装机库 `0d9ea6029a80… asset=148`。
+- 沙箱取证仍可用：`--root` 下抓总览页 `overflow=0 clipped=0 overlap=0`，
+  截图 `C:\Users\Public\omiyra-r9\overview.png`，真实库哈希不变。
+
+### 未做（按用户约束）
+- 未重打包 exe、未装机、未对 466 GB 成片做全量哈希；`C:\Users\Public\lp_e2e_2026_12_31`
+  那批测试成片（约 48 MB）留在原地未删——它已不在库/受管清单里，删不删等用户决定。
+
 ## v1.15.6（2026-12-31 · 150% 下不越界、长文字一律省略号）
 
 第七轮第 1 项（高 DPI 不裁不压）被实机看图判为不成立：150% 下总览「任务与最近活动」

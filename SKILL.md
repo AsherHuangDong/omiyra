@@ -54,7 +54,10 @@ description: 使用与维护「己间 OMIYRA（原视频追更管家）」——
 | 打单文件版（挂 Release） | `pwsh -ExecutionPolicy Bypass -File build_exe.ps1 -OneFile` → `dist-onefile\OMIYRA.exe` + `.sha256` |
 | 装机 | 先 `Get-Process OMIYRA \| Stop-Process`，再 `pwsh -File packaging\install.ps1 -NoImport` |
 | 装机版截图取证 | `OMIYRA.exe --tab task` → 等 16 s → `.work\shot_window.py "己间 OMIYRA" <png>`（PrintWindow，抓不到原生菜单/弹窗） |
-| 全量回归 | `pwsh -NoProfile -File .work\run_all_192.ps1`（自动 glob `tests\*.py`，末行「套数 N 通过 X 失败 Y」） |
+| 全量回归 | `pwsh -NoProfile -File .work\run_all_192.ps1`（自动 glob `tests\*.py`，末行「套数 N 通过 X 失败 Y」；v1.15.7 起自动建沙箱并断言两个真实库哈希/条目数前后一致） |
+| 造取证沙箱 | `py -3.12 tools\evidence_sandbox.py --root %TEMP%\omiyra-sbx --clean`（真实库快照 + 清单副本，目录已平移） |
+| 库路径守门自检 | `py -3.12 -m storage.dbguard <库路径>`（`ok=false` 时退出码 3） |
+| 真实库快照（守门取证） | `py -3.12 tools\db_snapshot.py <库路径>...`（sha256 覆盖 db/-wal/-shm + 条目数，只读） |
 
 > 界面与引擎是**两个进程**：界面点「开始追更」起的是 `engine_cmd()` 拼出来的子进程；
 > 关掉窗口不会中断追更，重新打开能看到它在干什么。
@@ -143,6 +146,20 @@ description: 使用与维护「己间 OMIYRA（原视频追更管家）」——
   Canvas 里的控件比该 Canvas 的矩形；**纵向超出且整页可滚**记 `scrolled_ok`
   （内容本来就该滚），横向一律硬失败。`Frame/TFrame` 也必须查——卡片被顶出窗口
   喊疼的正是 Frame，早期把它放进 `_SKIP_CLASSES` 就漏判了。
+- **取证必须进沙箱（v1.15.7，硬规矩）**：`--shot / --ui-selftest / --ui-assert /
+  --invisible / --quit-after / --dpi-scale` 任一出现时，**必须**同时给
+  `--root <临时目录>`，否则 gui.py 直接打一行 JSON 并退出码 3，一个窗口都不开。
+  `--root` 会把 `OMIYRA_ROOT`/`OMIYRA_TEST_MODE`/`OMIYRA_SANDBOX_ROOT` 三件事
+  在 import `updater_core` **之前**写进环境（`TOOL_DIR` 是模块级常量，导入后改不动）。
+  沙箱怎么造：`py -3.12 tools\evidence_sandbox.py --root <目录> --clean`
+  （真实库在线快照 + 清单副本，`library_dir`/`material_dir`/各条 `merged_file`
+  全部平移到沙箱内，沙箱里跑追更**不会**写到 `F:\girls`）。标准取证命令：
+  `py -3.12 gui.py --root %TEMP%\omiyra-sbx --tab overview --dpi-scale 1.5 --ui-assert --shot x.png --invisible`。
+- **索引库守门（v1.15.7）**：`storage/dbguard.py` 是唯一的判定点，`storage/database.py`
+  的 `connect()`（全项目唯一库连接入口）每次都过一遍。测试模式下（`OMIYRA_TEST_MODE=1`）
+  只允许写沙箱根或系统临时目录里的库；命中真实库（`%LOCALAPPDATA%\Programs\OMIYRA\library.db`
+  与程序目录 `library.db`）抛 `DbGuardError`。测试模式下 `default_db_path()` 直接返回
+  沙箱库路径，**不设环境变量也拿不到真实库**。自检：`py -3.12 -m storage.dbguard <库路径>`。
 - `app.py`：`--engine` 转发到 `video_updater.main()`，并把 `None` 的 stdout/stderr 接到 devnull
 
 ## 护栏（踩过的坑，勿回退）
@@ -212,6 +229,13 @@ description: 使用与维护「己间 OMIYRA（原视频追更管家）」——
   `OMIYRA.exe --engine --check --item <id> --quiet`。
 - **体检要指对库**：`tools/audit_library.py` 的 `--root` 决定读哪份 `library.db`（v1.14.5 起
   一进来就设 `OMIYRA_DB`）。不指就是源码目录那份，报告数字会和装机库对不上（32/134 vs 134/134）。
+- **别再用 `OMIYRA_DB` 指库**（v1.15.7）：`gui.py` **从来没有**读过 `OMIYRA_DB`——第 8 轮就是
+  设了这个变量以为进了"装机库"，实际全程写的是程序目录那份 `library.db`，6 条测试条目因此
+  落进用户库（`asset` 146 → 140 才清干净）。现在只有三条路：`--root <临时目录>`（取证/回归）、
+  `OMIYRA_ROOT`（改整个数据目录，在 import 前设）、测试模式下的沙箱库。任何"觉得设了变量就安全"
+  的写法都要按 `py -3.12 -m storage.dbguard <库路径>` 验一遍再信。
+- **测试建立临时库要走临时目录**：`tempfile.mkdtemp()`，不要建在仓库里（`.work\xxx\library.db`
+  以前能用，现在属于"沙箱外"会被守门拒掉）。
 - **集级账本**：`--rebuild-ledger` 只认 `logs\` 里还留着的合并记录，跑第二遍零变化（幂等，
   549 行 → 549 行）。一条账本都没有的条目用 `episodes.estimate_from_duration()`
   按集数均分补（`source='estimate'`、`verified=0`）——它只声称"有几集"，不许当逐集精确数据用。

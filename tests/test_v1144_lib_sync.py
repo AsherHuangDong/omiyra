@@ -29,11 +29,8 @@ def check(cond: bool, msg: str) -> None:
 
 
 def main() -> int:
-    tmp = Path(ROOT) / ".work" / "v1144_sync_tmp"
-    if tmp.exists():
-        for f in tmp.glob("*"):
-            f.unlink()
-    tmp.mkdir(parents=True, exist_ok=True)
+    # v1.15.7：临时库必须落在系统临时目录里（守门规则：真实库/仓库内一律拒绝）
+    tmp = Path(tempfile.mkdtemp(prefix="v1144_sync_"))
     path = tmp / "library.db"
     if path.exists():
         path.unlink()

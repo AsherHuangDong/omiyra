@@ -238,8 +238,12 @@ def _claim_item_output(item: dict) -> int:
 # 所以一律以「程序所在目录」为准：源码跑就是脚本目录，exe 跑就是 exe 所在目录。
 FROZEN = bool(getattr(sys, "frozen", False))
 APP_EXE = Path(sys.executable).resolve() if FROZEN else None
-TOOL_DIR = (Path(sys.executable).resolve().parent if FROZEN
-            else Path(__file__).resolve().parent)
+# v1.15.7：`OMIYRA_ROOT` 把整个数据目录指到别的目录（取证/回归的沙箱）。
+# 必须在 import 之前设好——gui.py 的 `--root` 就是在 import 本模块前写进环境的。
+_ROOT_OVERRIDE = str(os.environ.get("OMIYRA_ROOT", "")).strip()
+TOOL_DIR = (Path(_ROOT_OVERRIDE).resolve() if _ROOT_OVERRIDE else
+            (Path(sys.executable).resolve().parent if FROZEN
+             else Path(__file__).resolve().parent))
 # 打进 exe 的只读资源（图标等）在 _MEIPASS，源码运行时就是项目目录
 RES_DIR = Path(getattr(sys, "_MEIPASS", TOOL_DIR))
 CONFIG_FILE = TOOL_DIR / "watchlist.json"

@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import traceback
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -129,7 +130,11 @@ def test_index_db_lives_in_data_dir() -> None:
     界面会读 `_internal\\library.db` 而引擎写 `TOOL_DIR\\library.db`——任务页永远空。
     """
     from storage import database as db
-    want = core.TOOL_DIR / db.DB_NAME
+    from storage import dbguard
+    sandbox = dbguard.sandbox_root()
+    # v1.15.7：测试模式下默认库必须落在沙箱根里（守门规则），其余情况跟数据目录走
+    want = (Path(sandbox) / db.DB_NAME) if (sandbox and dbguard.test_mode()) \
+        else (core.TOOL_DIR / db.DB_NAME)
     assert db.DB_PATH == want, f"DB_PATH={db.DB_PATH} 应为 {want}"
     assert "_internal" not in str(db.DB_PATH), f"索引库落到了 _internal：{db.DB_PATH}"
 

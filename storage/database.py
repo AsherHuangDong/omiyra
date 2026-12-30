@@ -31,6 +31,8 @@ import time
 from pathlib import Path
 from typing import Iterable, Optional
 
+from storage import dbguard
+
 DB_NAME = "library.db"
 
 
@@ -41,7 +43,14 @@ def default_db_path() -> Path:
     `_internal\\storage\\database.py`，那样算出来的是 `_internal\\library.db`，
     于是界面读一个库、引擎（按 TOOL_DIR）写另一个库，任务页永远是空的。
     数据目录以 `updater_core.TOOL_DIR` 为准（源码=项目根，exe=程序目录）。
+
+    测试模式（v1.15.7）：一旦 `OMIYRA_TEST_MODE=1` 且有沙箱根，默认库直接落到
+    沙箱根里——测试进程哪怕什么环境变量都没设，也拿不到真实库（第 8 轮那次
+    6 条假条目就是"默认路径=真实库"造成的）。
     """
+    sandbox = dbguard.sandbox_root()
+    if sandbox and dbguard.test_mode():
+        return Path(sandbox) / DB_NAME
     try:
         from updater_core import TOOL_DIR as _tool_dir   # 延迟导入：避免 storage ←→ core 循环
         return Path(_tool_dir) / DB_NAME
@@ -336,8 +345,12 @@ def connect(path: Optional[Path] = None, same_thread_only: bool = True) -> sqlit
 
     `same_thread_only=False` 只给 `engine/tasks.py` 这类自己带锁的记录器用——
     它们会在多个工作线程里写同一条记录，靠自己的 RLock 串行化，连接必须允许跨线程。
+
+    这里是**唯一**的库连接入口，所以守门放在这里：`dbguard.guard()` 不通过会抛
+    `DbGuardError`，调用方拿不到连接，也就不可能"顺手"写进真实库。
     """
     target = Path(path or DB_PATH)
+    dbguard.guard(target)
     target.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(target), timeout=BUSY_TIMEOUT_MS / 1000.0,
                            check_same_thread=same_thread_only)

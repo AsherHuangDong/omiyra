@@ -26,7 +26,34 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-import updater_core as core
+
+def _apply_root_sandbox_from_argv() -> str:
+    """`--root <目录>`：把整个数据目录搬进沙箱（取证/回归专用）。
+
+    必须在 `import updater_core` **之前**执行——`updater_core.TOOL_DIR` 是模块级常量，
+    导入之后就改不动了。第 8 轮那次翻车就是因为取证进程和真实进程共用同一个
+    `TOOL_DIR`：测试条目、受管清单全写进了真实 library.db。
+    """
+    argv = list(sys.argv[1:])
+    root = ""
+    for idx, item in enumerate(argv):
+        if item == "--root" and idx + 1 < len(argv):
+            root = argv[idx + 1]
+        elif item.startswith("--root="):
+            root = item.split("=", 1)[1]
+    if not root:
+        return ""
+    root = os.path.abspath(os.path.expanduser(root))
+    os.makedirs(root, exist_ok=True)
+    os.environ["OMIYRA_ROOT"] = root
+    os.environ["OMIYRA_TEST_MODE"] = "1"
+    os.environ["OMIYRA_SANDBOX_ROOT"] = root
+    return root
+
+
+_SANDBOX_ROOT = _apply_root_sandbox_from_argv()
+
+import updater_core as core  # noqa: E402  —— 必须在沙箱环境变量之后导入
 import brand
 import storage.repository as repo
 import storage.database as db_lib
@@ -6463,6 +6490,9 @@ def main() -> None:
     parser.add_argument("--about", action="store_true",
                         help="打开时直接弹出关于窗口")
     # ── 以下四个只给界面取证/回归用（不改任何数据，不为日常使用设计）
+    parser.add_argument("--root", default="",
+                        help="数据目录沙箱：把 library.db/清单/日志全指到这个临时目录"
+                             "（取证与回归必须用它，真实库一律拒绝写入）")
     parser.add_argument("--dpi-scale", type=float, default=0.0,
                         help="按 96dpi 的 N 倍设 tk scaling，模拟 100%%/125%%/150%% 屏")
     parser.add_argument("--shot", default="",
@@ -6494,6 +6524,21 @@ def main() -> None:
         return
 
     enable_dpi()
+    # v1.15.7：取证/回归开关一律要求沙箱。没给 `--root` 就直跑，等于拿真实库做实验
+    # （第 8 轮 6 条假条目就是这么进去的），这里直接拒绝，不给"忘了加"的机会。
+    evidence = (args.shot or args.ui_selftest or args.ui_assert or args.invisible
+                or args.quit_after or args.dpi_scale)
+    if evidence and not _SANDBOX_ROOT:
+        print(json.dumps({
+            "guard": "sandbox-required",
+            "message": "取证/回归开关（--shot/--ui-selftest/--ui-assert/--invisible/"
+                       "--quit-after/--dpi-scale）必须配合 --root <临时目录> 使用，"
+                       "否则会写进真实 library.db",
+            "db_path": str(db_lib.DB_PATH),
+        }, ensure_ascii=False))
+        sys.stdout.flush()
+        raise SystemExit(3)
+    db_lib.dbguard.enforce_cli(db_lib.DB_PATH)
     root = tk.Tk()
     if args.dpi_scale and args.dpi_scale > 0:
         # 真机换系统 DPI 要注销，取证没法这么做：直接按 96dpi × N 设 tk scaling，
