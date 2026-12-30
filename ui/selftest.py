@@ -64,10 +64,43 @@ def _text(widget) -> str:
         return ""
 
 
+def _viewport_of(widget, root):
+    """这个控件是在哪个"可见框"里被裁的？
+
+    普通控件就是窗口客户区；放在 `_scroll_page()` 那种 Canvas 里的控件，
+    可见框是那个 Canvas —— 内容比画布高是设计如此（要滚），比画布宽才算越界。
+    返回 (left, top, width, height, path)：窗口坐标下的可见矩形。
+    """
+    canvas = None
+    p = widget
+    while p is not None:
+        try:
+            if _cls(p) == "Canvas":
+                canvas = p
+                break
+        except Exception:  # noqa: BLE001
+            break
+        try:
+            p = p.master
+        except Exception:  # noqa: BLE001
+            break
+    if canvas is None:
+        return (int(root.winfo_rootx()), int(root.winfo_rooty()),
+                int(root.winfo_width()), int(root.winfo_height()), "window")
+    return (int(canvas.winfo_rootx()), int(canvas.winfo_rooty()),
+            int(canvas.winfo_width()), int(canvas.winfo_height()), _path(canvas))
+
+
 def scan(root, tol: int = 1, min_overlap: int = 16) -> dict[str, Any]:
-    """量一遍：被裁的控件 + 互相压住的兄弟控件。"""
+    """量一遍：被裁的控件 + 互相压住的兄弟控件 + 越出可见框的控件。
+
+    `overflow`：控件的 rootx+width 超过可见框右边、或 rooty+height 超过下边。
+    横向越界一律算真问题（说明布局没收缩）；纵向越界时，如果这个控件在
+    可滚页的 Canvas 里（本来就靠滚动看），另记 `scroll=True`，不算硬失败。
+    """
     clipped: list[dict[str, Any]] = []
     overlap: list[dict[str, Any]] = []
+    overflow: list[dict[str, Any]] = []
     total = 0
     for w in _walk(root):
         total += 1
@@ -77,12 +110,37 @@ def scan(root, tol: int = 1, min_overlap: int = 16) -> dict[str, Any]:
         except Exception:  # noqa: BLE001
             continue
         cls = _cls(w)
-        if cls in _SKIP_CLASSES:
-            continue
         try:
             rw, rh = int(w.winfo_reqwidth()), int(w.winfo_reqheight())
             aw, ah = int(w.winfo_width()), int(w.winfo_height())
         except Exception:  # noqa: BLE001
+            continue
+
+        # ── 越界：控件跑出了它所在的可见框（窗口客户区 / 可滚页的画布）
+        # 容器（Frame）也要查：卡片整块被顶出窗口右边时，喊疼的正是 Frame。
+        if cls not in ("Tk", "Toplevel") and aw > 2 and ah > 2:
+            try:
+                x, y = int(w.winfo_rootx()), int(w.winfo_rooty())
+                vx, vy, vw, vh, vname = _viewport_of(w, root)
+            except Exception:  # noqa: BLE001
+                vx = vy = vw = vh = 0
+                vname = "window"
+            if vw > 2 and vh > 2:
+                ox = max(0, (x + aw) - (vx + vw))
+                oy = max(0, (y + ah) - (vy + vh))
+                if ox >= 3 or oy >= 3:
+                    axis = "h" if ox >= oy else "v"
+                    scrolled = vname != "window"
+                    # 可滚页里纵向超出去是设计如此（画布本来就只显示一屏），
+                    # 只有横向是真越界；这类另记 scroll=True，不算硬失败
+                    overflow.append({"path": _path(w), "class": cls, "text": _text(w),
+                                     "axis": axis, "over_px": int(max(ox, oy)),
+                                     "over": [int(ox), int(oy)], "viewport": vname,
+                                     "scroll": bool(scrolled and axis == "v"),
+                                     "rect": [x, y, aw, ah],
+                                     "viewport_rect": [vx, vy, vw, vh]})
+
+        if cls in _SKIP_CLASSES:
             continue
         if aw <= 2 or ah <= 2:
             # 已映射却只剩 1~2px：不是"还没布局"，是被兄弟挤没了（比小一点更严重）。
@@ -126,8 +184,14 @@ def scan(root, tol: int = 1, min_overlap: int = 16) -> dict[str, Any]:
                     overlap.append({"a": _path(k1), "b": _path(k2),
                                     "area": int(ow * oh)})
 
+    hard = [o for o in overflow if not o["scroll"]]
     return {"widgets": total, "clipped": clipped, "overlap": overlap,
-            "clipped_count": len(clipped), "overlap_count": len(overlap)}
+            "overflow": overflow, "clipped_count": len(clipped),
+            "overlap_count": len(overlap), "overflow_count": len(hard),
+            "overflow_all_count": len(overflow),
+            "overflow_h_count": sum(1 for o in hard if o["axis"] == "h"),
+            "overflow_v_count": sum(1 for o in hard if o["axis"] == "v"),
+            "overflow_scroll_count": len(overflow) - len(hard)}
 
 
 def dump(report: dict[str, Any], path: str | Path) -> Path:

@@ -315,12 +315,29 @@ def paint_tree_tags(tree: ttk.Treeview) -> None:
 
 
 def configure_columns(tree: ttk.Treeview, spec: dict[str, tuple[str, int, str]],
-                      stretch: tuple[str, ...] = ()) -> None:
-    """按 `{key: (表头, 宽度, 对齐)}` 一次性配列（各页原来的 for 循环写法）。"""
-    for key, (text, width, anchor) in spec.items():
+                      stretch: tuple[str, ...] = (),
+                      minwidth: int = 44) -> None:
+    """按 `{key: (表头, 宽度, 对齐)}` 一次性配列（各页原来的 for 循环写法）。
+
+    两个"别写死"的地方：
+    - 每列都带 `minwidth`（默认 44px）：表格比列宽之和窄的时候，只有
+      stretch 列能收缩，且收缩到 minwidth 就打住——不给 minwidth 的话
+      Tk 用默认 20，中文字会被缩成一个字宽的碎条。
+    - 一个 stretch 列都没有时，把最后一列设为 stretch：否则窄窗里
+      表格宁可让最后一列被裁掉，也不会让任何一列让位。
+    """
+    keys = list(spec.keys())
+    stretch = tuple(stretch) or ((keys[-1],) if keys else ())
+    floor = T.px(tree, minwidth)
+    for key in keys:
+        text, width, anchor = spec[key]
         tree.heading(key, text=text)
-        tree.column(key, width=T.px(tree, width), anchor=anchor,
-                    stretch=(key in stretch))
+        # 表头也算"内容"：窄列在 150% 下会被缩成"启用"只剩"启"（实测清单页 3 列），
+        # 所以每列的 minwidth 至少放得下表头文字，宽度也不小于这个下限。
+        head_px = measure_text(tree, text) + T.px(tree, 22)
+        mn = max(floor, head_px)
+        tree.column(key, width=max(T.px(tree, width), mn), anchor=anchor,
+                    minwidth=mn, stretch=(key in stretch))
 
 
 class Progress(tk.Canvas):
@@ -421,3 +438,450 @@ class Progress(tk.Canvas):
             super().itemconfigure(self._cur, fill=T.BAR_CURRENT, state="normal")
         else:
             super().itemconfigure(self._cur, state="hidden")
+
+# ─────────────────────────────── 长文本：省略号 + tooltip
+# 为什么要有这一组：高 DPI 下同一个窗口只相当于 96dpi 的 2/3 逻辑像素，
+# 卡片副标题、表格右列、状态栏路径都会比可用宽度长。Tk 的做法是直接裁掉
+# （右边一刀切，看不出被裁），用户看到的是"字断了"。这里统一改成
+# "截断处一定有 …，鼠标停上去给全文"，并且宽度变化会自己重算。
+
+_FONT_OBJ: dict = {}
+_MEASURED: dict = {}
+_MEASURED_LIMIT = 30000
+
+
+def _font_spec(widget: tk.Misc, font=None) -> str:
+    """控件用的是哪个字体：Tk 控件看 -font，ttk 表格看主题里给 Treeview 的字体。"""
+    if font is not None:
+        return str(font)
+    try:
+        spec = widget.cget("font")
+        if spec:
+            return str(spec)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from tkinter import ttk
+        style = ttk.Style(widget)
+        for cls in (str(widget.winfo_class()), "Treeview", "TFrame"):
+            got = style.lookup(cls, "font")
+            if got:
+                return str(got)
+    except Exception:  # noqa: BLE001
+        pass
+    return "TkDefaultFont"
+
+
+def measure_text(widget: tk.Misc, text: str, font=None) -> int:
+    """用控件自己的字体量一串字的像素宽（量不出来就按 8px/字估）。
+
+    带缓存：一次刷新要对十几张表的每一格量宽度，重复量同一串字会很慢
+    （`tkfont.Font()` 每次新建都要问一次 Tcl）。字体对象与量过的宽度都缓存。
+    """
+    if not text:
+        return 0
+    spec = _font_spec(widget, font)
+    try:
+        key = (id(widget.tk), spec, text)
+    except Exception:  # noqa: BLE001
+        key = None
+    if key is not None:
+        hit = _MEASURED.get(key)
+        if hit is not None:
+            return hit
+
+    px = None
+    try:
+        import tkinter.font as tkfont
+        fkey = (id(widget.tk), spec)
+        f = _FONT_OBJ.get(fkey)
+        if f is None:
+            if len(_FONT_OBJ) > 64:
+                _FONT_OBJ.clear()
+            f = tkfont.Font(root=widget, font=spec or "TkDefaultFont")
+            _FONT_OBJ[fkey] = f
+        px = int(f.measure(text))
+    except Exception:  # noqa: BLE001
+        px = None
+    if px is None:
+        try:
+            px = int(widget.tk.call("font", "measure", spec, text))
+        except Exception:  # noqa: BLE001
+            px = len(text) * 8
+    if key is not None:
+        if len(_MEASURED) > _MEASURED_LIMIT:
+            _MEASURED.clear()
+        _MEASURED[key] = px
+    return px
+
+
+def tip_if_clipped(widget: tk.Misc, full: str) -> None:
+    """鼠标停在只读文字上：只有真被截断才弹全文，没截断就什么都不做。"""
+    try:
+        full = str(full or "")
+        if not full:
+            return
+        if measure_text(widget, full) <= max(8, int(widget.winfo_width()) - 4):
+            return
+        _Tip.get().show(widget, full, widget.winfo_pointerx(), widget.winfo_pointery())
+    except Exception:  # noqa: BLE001
+        return
+
+
+def hide_tip() -> None:
+    _Tip.get().hide()
+
+
+def elide_text(widget: tk.Misc, text: str, max_px: int, mode: str = "tail",
+               keep_head: int = 0, font=None) -> str:
+    """把 text 压到 max_px 以内：超了加 …。
+
+    mode="tail"   ：砍尾巴（"很长很长的剧名…"）
+    mode="middle" ：保头保尾、中间打 …（状态栏路径就靠它：保留盘符与末级目录）
+    """
+    text = str(text or "")
+    max_px = int(max_px)
+    if max_px <= 6 or not text:
+        return ""
+    if measure_text(widget, text, font) <= max_px:
+        return text
+    ell = "…"
+    if mode == "middle" and keep_head > 0 and len(text) > keep_head + 4:
+        head = text[:keep_head]
+        # 尾巴从最后一段开始找：`…\logs`、`…\成片库`
+        cut = max(text.rfind("\\"), text.rfind("/"))
+        tail = text[cut:] if cut > keep_head else text[-8:]
+        while tail and measure_text(widget, head + ell + tail, font) > max_px:
+            # 先缩尾巴（末级名字比盘符更重要，但太长也要缩）
+            if len(tail) > 3:
+                tail = "\\" + tail[2:] if tail.startswith("\\") else tail[1:]
+                continue
+            break
+        out = head + ell + tail
+        if measure_text(widget, out, font) <= max_px:
+            return out
+    # 头 + …：二分找最长能放下的前缀
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if measure_text(widget, text[:mid] + ell, font) <= max_px:
+            lo = mid
+        else:
+            hi = mid - 1
+    return (text[:lo] + ell) if lo > 0 else ell
+
+
+class _Tip:
+    """一行小提示（tooltip）。全局只有一个实例，跟着鼠标走，不抢焦点。"""
+
+    _inst = None
+
+    def __init__(self) -> None:
+        self.win: tk.Toplevel | None = None
+        self.label: tk.Label | None = None
+
+    @classmethod
+    def get(cls) -> "_Tip":
+        if cls._inst is None:
+            cls._inst = _Tip()
+        return cls._inst
+
+    def show(self, widget: tk.Misc, text: str, x: int, y: int) -> None:
+        text = str(text or "")
+        if not text:
+            return
+        if self.win is None or not self.win.winfo_exists():
+            self.win = tk.Toplevel(widget)
+            self.win.wm_overrideredirect(True)
+            self.win.attributes("-topmost", True)
+            self.label = tk.Label(self.win, justify="left", anchor="w",
+                                  background="#20304A", foreground="#FFFFFF",
+                                  borderwidth=0, relief="flat",
+                                  font=(T.FONT_UI, T.SIZE_SMALL), padx=8, pady=4)
+            self.label.pack()
+        self.label.configure(text=text)
+        self.win.wm_geometry(f"+{int(x) + 12}+{int(y) + 18}")
+        self.win.deiconify()
+
+    def hide(self) -> None:
+        if self.win is not None and self.win.winfo_exists():
+            self.win.withdraw()
+
+
+class ClipLabel(tk.Label):
+    """会自己上省略号的 Label。
+
+    传入的仍是 StringVar（业务侧 `.set()` 照旧），但**不再**挂 textvariable：
+    显示文字由这里按实际宽度裁。变量里始终是全文，tooltip 也是全文，
+    所以"界面上看不见全文"不等于"信息丢了"。
+    """
+
+    def __init__(self, parent: tk.Misc, *, textvariable: tk.StringVar | None = None,
+                 mode: str = "tail", keep_head: int = 0, pad: int = 2,
+                 tip: bool = True, **kw) -> None:
+        super().__init__(parent, **kw)
+        self._var = textvariable
+        self._mode = mode
+        self._keep_head = keep_head
+        self._pad = int(pad)
+        self._tip_on = tip
+        self._full = ""
+        self._shown = ""
+        self._pending = False
+        if textvariable is not None:
+            # 变量变了才重裁；用 after_idle 合并连续 set（刷新总览会连设十几条），
+            # 也避免"布局还没完成就先量宽度"——量出来是 1px 时重裁会被跳过，
+            # 之后若文字不再引起 <Configure>，界面就停在占位符上（实测过）。
+            textvariable.trace_add("write", lambda *_: self._schedule())
+            self._full = str(textvariable.get())
+        elif "text" in kw:
+            self._full = str(kw.get("text") or "")
+        self.bind("<Configure>", lambda _e: self._schedule(), add="+")
+        self.bind("<Enter>", self._on_enter, add="+")
+        self.bind("<Leave>", lambda _e: _Tip.get().hide(), add="+")
+        self.bind("<Destroy>", lambda _e: _Tip.get().hide(), add="+")
+        self.after_idle(self.refit)
+
+    # -- 对外 ---------------------------------------------------------
+    def _schedule(self) -> None:
+        """把"重裁"塞到空闲队列里，连设十几次变量只排一次。"""
+        if getattr(self, "_pending", False):
+            return
+        self._pending = True
+
+        def _run() -> None:
+            self._pending = False
+            self.refit()
+
+        try:
+            self.after_idle(_run)
+        except tk.TclError:
+            self._pending = False
+
+    def full_text(self) -> str:
+        return self._full
+
+    def set_full(self, text: str) -> None:
+        self._full = str(text or "")
+        self.refit()
+
+    def elided(self) -> bool:
+        return self._shown != self._full
+
+    def refit(self) -> None:
+        if self._var is not None:
+            self._full = str(self._var.get())      # 变量永远是真源，标签只是它的投影
+        try:
+            avail = int(self.winfo_width()) - 2
+        except Exception:  # noqa: BLE001
+            return
+        if avail <= 6:
+            return                      # 还没布局，等 <Configure>
+        shown = elide_text(self, self._full, avail - self._pad, mode=self._mode,
+                           keep_head=self._keep_head)
+        if shown == self._shown:
+            return
+        self._shown = shown
+        try:
+            self.configure(text=shown)
+        except tk.TclError:
+            return
+
+    def _on_enter(self, e=None) -> None:
+        if not self._tip_on or not self.elided():
+            return
+        try:
+            x = self.winfo_pointerx()
+            y = self.winfo_pointery()
+        except Exception:  # noqa: BLE001
+            return
+        _Tip.get().show(self, self._full, x, y)
+
+
+class CellTip:
+    """表格单元格 tooltip：列宽比内容窄时，鼠标停在格子上给出全文。
+
+    Treeview 没有"单元格 hover"事件，只能自己 identify_row/column；
+    为了不抖，同一格只在换了格子之后才重新判断，且只在真的被截断时弹。
+    单元格显示的是带上"…"的截断版（见 TreeElide），所以这里取的是全文。
+    """
+
+    def __init__(self, tree: ttk.Treeview) -> None:
+        self.tree = tree
+        self._cell: tuple[str, str] | None = None
+        self._cur: str = ""
+        tree.bind("<Motion>", self._on_motion, add="+")
+        tree.bind("<Leave>", lambda _e: self._reset(), add="+")
+
+    def _reset(self) -> None:
+        self._cell = None
+        self._cur = ""
+        _Tip.get().hide()
+
+    def _on_motion(self, e) -> None:
+        try:
+            row = self.tree.identify_row(e.y)
+            col = self.tree.identify_column(e.x)
+        except tk.TclError:
+            return
+        if (row, col) != self._cell:
+            self._cell, self._cur = (row, col), ""
+            _Tip.get().hide()
+        if not row or not col:
+            return
+        try:
+            key = str(self.tree["columns"][int(col[1:]) - 1])
+            col_px = int(self.tree.column(key, "width"))
+            el = getattr(self.tree, "_omiyra_elide", None)
+            value = el.full(row, key) if el is not None else str(self.tree.set(row, key) or "")
+        except Exception:  # noqa: BLE001
+            return
+        if not value:
+            return
+        # 列宽 - 两侧内边距(约 12px) - 展开图标位；放不下才算被截
+        if measure_text(self.tree, value) <= max(8, col_px - 14):
+            if self._cur:
+                self._cur = ""
+                _Tip.get().hide()
+            return
+        if self._cur == value:
+            return
+        self._cur = value
+        with_wrap = value if len(value) <= 60 else value[:60] + "…"
+        _Tip.get().show(self.tree, with_wrap, e.x_root, e.y_root)
+
+
+class TreeElide:
+    """给 ttk.Treeview 的单元格也上省略号，但**数据源始终是全文**。
+
+    为什么不能只靠 tooltip：Tk 的表格是没有"裁剪提示"的——文字比列宽长就
+    一刀切掉，看截图的人分不清"这一格就这么多字"还是"后面还有"。所以显示
+    层改成"放不下就 … 收尾"，同时把全文留在 `self._full` 里：
+
+    * 别处 `tree.set(iid, col, 新值)` / `tree.insert(...)` 之后自动重裁；
+    * 列宽变了（拉窗口、换 DPI）由 `<Configure>` 触发重裁；
+    * 需要全文的地方（复制路径、打开文件、加成清单）用 `tree_values()` 取。
+    """
+
+    def __init__(self, tree: ttk.Treeview) -> None:
+        self.tree = tree
+        self._full: dict = {}
+        self._shown: dict = {}
+        self._busy = False
+        self._pending = False
+        self._set = tree.set
+        self._insert = tree.insert
+        tree.set = self._wrapped_set
+        tree.insert = self._wrapped_insert
+        setattr(tree, "_omiyra_elide", self)
+        tree.bind("<Configure>", lambda _e: self.schedule(80), add="+")
+        self.schedule()
+
+    # -- 拦一层，改完自动重裁 -----------------------------------------
+    def _wrapped_set(self, *a, **k):
+        out = self._set(*a, **k)
+        self.schedule()
+        return out
+
+    def _wrapped_insert(self, *a, **k):
+        out = self._insert(*a, **k)
+        self.schedule()
+        return out
+
+    def full(self, iid, key) -> str:
+        """这一格没被裁之前的原文。"""
+        k = (str(iid), str(key))
+        if k in self._full:
+            return self._full[k]
+        try:
+            return str(self._set(iid, key) or "")
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def schedule(self, delay: int = 0) -> None:
+        if self._pending or self._busy:
+            return
+        self._pending = True
+
+        def _run() -> None:
+            self._pending = False
+            self.apply()
+
+        try:
+            if delay:
+                self.tree.after(int(delay), _run)      # 拉窗口时 <Configure> 会连发
+            else:
+                self.tree.after_idle(_run)
+        except tk.TclError:
+            self._pending = False
+
+    def apply(self) -> None:
+        if self._busy:
+            return
+        self._busy = True
+        try:
+            cols = [str(c) for c in self.tree["columns"]]
+            widths = {}
+            for c in cols:
+                try:
+                    widths[c] = int(self.tree.column(c, "width"))
+                except Exception:  # noqa: BLE001
+                    widths[c] = 0
+            alive = set()
+            for iid in self.tree.get_children(""):
+                iid = str(iid)
+                alive.add(iid)
+                for c in cols:
+                    try:
+                        cur = str(self._set(iid, c) or "")
+                    except Exception:  # noqa: BLE001
+                        continue
+                    k = (iid, c)
+                    if k not in self._shown or self._shown[k] != cur:
+                        full = cur            # 内容被别处改过：当前值就是新的全文
+                    else:
+                        full = self._full.get(k, cur)
+                    self._full[k] = full
+                    avail = widths.get(c, 0) - 14
+                    shown = full if avail < 28 else elide_text(self.tree, full, avail)
+                    if shown != cur:
+                        try:
+                            self._set(iid, c, shown)
+                        except Exception:  # noqa: BLE001
+                            shown = cur
+                    self._shown[k] = shown
+            for k in [k for k in self._full if k[0] not in alive]:
+                self._full.pop(k, None)
+            for k in [k for k in self._shown if k[0] not in alive]:
+                self._shown.pop(k, None)
+        finally:
+            self._busy = False
+
+
+def tree_values(tree: ttk.Treeview, iid) -> tuple:
+    """按列顺序取一行的**全文**（显示层可能已被省略号截断）。"""
+    el = getattr(tree, "_omiyra_elide", None)
+    out = []
+    for c in [str(c) for c in tree["columns"]]:
+        if el is not None:
+            out.append(el.full(iid, c))
+        else:
+            try:
+                out.append(str(tree.set(iid, c) or ""))
+            except Exception:  # noqa: BLE001
+                out.append("")
+    return tuple(out)
+
+
+def attach_cell_tips(*trees: ttk.Treeview) -> None:
+    for tree in trees:
+        if isinstance(tree, ttk.Treeview):
+            CellTip(tree)
+
+
+def attach_tree_elide(*trees: ttk.Treeview) -> list:
+    made = []
+    for tree in trees:
+        if isinstance(tree, ttk.Treeview) and getattr(tree, "_omiyra_elide", None) is None:
+            made.append(TreeElide(tree))
+    return made

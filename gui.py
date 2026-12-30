@@ -539,14 +539,28 @@ class App:
         tk.Frame(statusbar, height=1, background=T.LINE, borderwidth=0).pack(side="top", fill="x")
         sbrow = tk.Frame(statusbar, background=T.STATUS_BAR)
         sbrow.pack(fill="x", padx=m.page_pad, pady=(4, 4))
-        self.status_tail_label = tk.Label(sbrow, textvariable=self.status_tail_var, anchor="e",
+        self._sbrow = sbrow
+        # 两个 label 都**不挂** textvariable：文字由 `_refit_status()` 按可用宽度截。
+        # 为什么必须自己截：右段"日志 <很长路径>"先 pack(side=right)，宽度等于它的
+        # 请求宽；请求宽比整行还长时，pack 不会让它变窄，只会把它的左端推到负坐标，
+        # 右端照旧按请求宽画——结果最后一截被窗口右沿切掉（150% 实测 8px）。
+        self.status_tail_label = tk.Label(sbrow, anchor="e",
                                           background=T.STATUS_BAR, foreground=T.INK_DIM,
                                           font=small)
         self.status_tail_label.pack(side="right")
-        self.status_label = tk.Label(sbrow, textvariable=self.status_var, anchor="w",
+        self.status_label = tk.Label(sbrow, anchor="w",
                                      background=T.STATUS_BAR, foreground=T.INK_MID,
                                      font=small)
         self.status_label.pack(side="left", fill="x", expand=True)
+        for _var in (self.status_var, self.status_tail_var):
+            _var.trace_add("write", lambda *_: self._refit_status())
+        sbrow.bind("<Configure>", lambda _e: self._refit_status(), add="+")
+        self.status_label.bind("<Enter>", lambda _e: ui_w.tip_if_clipped(
+            self.status_label, self.status_var.get()))
+        self.status_tail_label.bind("<Enter>", lambda _e: ui_w.tip_if_clipped(
+            self.status_tail_label, self.status_tail_var.get()))
+        for _lbl in (self.status_label, self.status_tail_label):
+            _lbl.bind("<Leave>", lambda _e: ui_w.hide_tip(), add="+")
 
         # ── 三、工具栏（通栏白带）
         tbar, trow = ui_w.toolbar(self.root, pady=(m.gap_inline, m.gap_inline))
@@ -635,6 +649,14 @@ class App:
             widget = getattr(self, name, None)
             if isinstance(widget, ttk.Treeview):
                 ui_w.watch_selection(widget)
+        # 单元格 tooltip：列宽放不下时鼠标停上去给全文（表格是"裁剪"的重灾区）
+        self._elide_trees = (self.tree, self.lib_tree, self.src_tree, self.rule_tree,
+                             self.task_tree, self.ev_tree, self.act_tree, self.res_tree,
+                             self.hist_tree, self.ov_recent, self.ov_activity,
+                             self.ov_sources)
+        ui_w.attach_cell_tips(*self._elide_trees)
+        # 单元格省略号：显示层截断（一定带 …），全文留在 TreeElide 里给复制/打开用
+        ui_w.attach_tree_elide(*self._elide_trees)
         tabs = {"overview": self.tab_overview, "list": self.tab_list,
                 "monitor": self.tab_monitor, "history": self.tab_history,
                 "library": self.tab_library, "source": self.tab_source,
@@ -732,13 +754,17 @@ class App:
                  font=(T.FONT_UI, T.SIZE_SMALL), anchor="w").pack(
             fill="x", padx=T.px(parent, 14), pady=(T.px(parent, 10), 0))
         value_var = tk.StringVar(value="—")
-        tk.Label(box, textvariable=value_var, background=T.SURFACE,
-                 foreground=T.INK, font=(T.FONT_UI, T.SIZE_H1, "bold"),
-                 anchor="w").pack(fill="x", padx=T.px(parent, 14))
+        # 数字与副标题都走 ClipLabel：150% 下"143 部 · 145 个文件"这种长数字会顶到
+        # 卡片右框线，Tk 默认直接裁掉一个字（看着像排版坏了）。改成放不下就"…"，
+        # 鼠标停上去给全文——变量里始终是全文，测试读 `.get()` 不受影响。
+        ui_w.ClipLabel(box, textvariable=value_var, background=T.SURFACE,
+                       foreground=T.INK, font=(T.FONT_UI, T.SIZE_H1, "bold"),
+                       anchor="w", pad=T.px(parent, 4)).pack(
+            fill="x", padx=T.px(parent, 14))
         sub_var = tk.StringVar(value="")
-        sub = tk.Label(box, textvariable=sub_var, background=T.SURFACE,
-                       foreground=T.INK_DIM, font=(T.FONT_UI, T.SIZE_SMALL),
-                       anchor="w")
+        sub = ui_w.ClipLabel(box, textvariable=sub_var, background=T.SURFACE,
+                             foreground=T.INK_DIM, font=(T.FONT_UI, T.SIZE_SMALL),
+                             anchor="w")
         sub.pack(fill="x", padx=T.px(parent, 14), pady=(0, T.px(parent, 10)))
         return box, value_var, sub_var, sub
 
@@ -759,7 +785,10 @@ class App:
         cards = ttk.Frame(page)
         cards.grid(row=0, column=0, sticky="we", pady=(0, m.gap))
         for i in range(4):
-            cards.columnconfigure(i, weight=1, uniform="metric")
+            # weight 负责"跟着窗口长"，minsize=0 负责"窗口窄的时候敢缩"。
+            # 以前只写 uniform：uniform 会按最大那张卡的需求定宽，四张卡一起
+            # 顶出去，150% 下第 4 张卡的右边框直接被顶到画布外。
+            cards.columnconfigure(i, weight=1, uniform="metric", minsize=0)
         self.ov = {}
         # 卡的容器也留一份：总览上的「N 个文件已找不到」「N 条失败待处理」
         # 原来只是会变红的文字，点不进去——现在整张卡可点，直接落到能处理它的那一页
@@ -776,8 +805,8 @@ class App:
         # ── 二、左"最近入库" / 右"任务与最近活动"
         mid = ttk.Frame(page)
         mid.grid(row=1, column=0, sticky="nsew")
-        mid.columnconfigure(0, weight=3, uniform="mid")
-        mid.columnconfigure(1, weight=2, uniform="mid")
+        mid.columnconfigure(0, weight=3, uniform="mid", minsize=0)
+        mid.columnconfigure(1, weight=2, uniform="mid", minsize=0)
         mid.rowconfigure(0, weight=1)
 
         left_card, left = ui_w.section(mid, "最近入库")
@@ -785,10 +814,12 @@ class App:
         cols = ("title", "ep", "files", "added")
         self.ov_recent = ttk.Treeview(left, columns=cols, show="headings",
                                       selectmode="browse")
+        # 剧名与入库时间都可缩：窄窗里先压剧名（它是弹性信息，点进去还有详情），
+        # 而不是把最右的"入库时间"整列裁掉——那正是 150% 下的观感。
         ui_w.configure_columns(self.ov_recent, {
             "title": ("剧名", 240, "w"), "ep": ("收录到", 80, "center"),
             "files": ("文件", 60, "center"), "added": ("入库时间", 130, "w")},
-            stretch=("title",))
+            stretch=("title", "added"))
         self.ov_recent.pack(fill="both", expand=True, padx=1, pady=(6, 1))
         self.ov_recent_empty = ui_w.empty_state(
             left, "媒体库还是空的", "先去「媒体库」页点「扫描成片库」", icon=36,
@@ -800,9 +831,12 @@ class App:
         self.ov_task_line = tk.StringVar(value="—")
         # 这一行既要写"在跑/等待/失败"，也要在开跑前预检有异常时标出「体检异常」，
         # 所以留一份 Label 引用（异常时整行转红，不只改字）。
-        self.ov_task_label = tk.Label(right, textvariable=self.ov_task_line, background=T.CANVAS,
-                                      foreground=T.INK, font=(T.FONT_UI, T.SIZE_BODY), anchor="w",
-                                      justify="left", wraplength=T.px(right, 420))
+        # 用 ClipLabel 而不是 wraplength：wraplength 是绝对值，150% 下会比卡片还宽，
+        # 反而把右边顶出去；放不下就省略号 + tooltip，行高也稳定（不会突然变两行）。
+        self.ov_task_label = ui_w.ClipLabel(right, textvariable=self.ov_task_line,
+                                            background=T.CANVAS, foreground=T.INK,
+                                            font=(T.FONT_UI, T.SIZE_BODY), anchor="w",
+                                            justify="left", pad=T.px(right, 6))
         self.ov_task_label.pack(fill="x", padx=T.px(right, 4), pady=(T.px(right, 2), 6))
         # 这行会写「·　体检异常…」，光变红不够——点开就是体检详情（分类计数 + 报告路径）
         self.ov_task_label.configure(cursor="hand2")
@@ -812,7 +846,7 @@ class App:
                                         selectmode="browse", height=6)
         ui_w.configure_columns(self.ov_activity, {
             "time": ("时间", 66, "w"), "level": ("级别", 56, "center"),
-            "msg": ("说明", 260, "w")}, stretch=("msg",))
+            "msg": ("说明", 260, "w")}, stretch=("msg", "time"))
         self.ov_activity.pack(fill="both", expand=True, padx=1, pady=(0, 1))
         self.ov_activity_empty = ui_w.empty_state(
             right, "还没有自动化活动", "跑一次追更或只检查，这里会出现记录", icon=32,
@@ -829,7 +863,7 @@ class App:
         ui_w.configure_columns(self.ov_sources, {
             "name": ("名称", 190, "w"), "adapter": ("适配器", 100, "w"),
             "enabled": ("启用", 50, "center"), "last": ("上次检查", 150, "w"),
-            "note": ("上次结果", 340, "w")}, stretch=("note",))
+            "note": ("上次结果", 340, "w")}, stretch=("note", "name", "last"))
         self.ov_sources.pack(fill="x", padx=1, pady=(6, 1))
         self.ov_src_empty = ui_w.empty_state(
             src, "还没有片源", "去「来源」页新增一个，或跑一次自动匹配", icon=32,
@@ -1003,10 +1037,10 @@ class App:
             "source": ("片源 / 频道", 250, "w"),
             "result": ("上次结果", 270, "w"),
         }
-        for key, (text, width, anchor) in headings.items():
-            self.tree.heading(key, text=text)
-            self.tree.column(key, width=width, anchor=anchor,
-                             stretch=(key in ("name", "source", "result")))
+        # 列宽必须走 px()（= 按 DPI 缩放）：以前这里写的是 96dpi 逻辑像素的裸数字，
+        # 150% 下字号变大、列宽不变，表头被压成"启 / 本 / 源最"三个半字（实测）。
+        ui_w.configure_columns(self.tree, headings,
+                               stretch=("name", "source", "result"))
         scroll = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=scroll.set)
         self.tree.pack(side="left", fill="both", expand=True)
@@ -1095,17 +1129,14 @@ class App:
         res_frame, res_body = ui_w.section(paned, "逐部结果", padding=(8, 6))
         columns = ("status", "name", "have", "latest", "new", "message")
         self.res_tree = ttk.Treeview(res_body, columns=columns, show="headings", height=8)
-        for key, (text, width, anchor) in {
+        ui_w.configure_columns(self.res_tree, {
             "status": ("状态", 70, "center"),
             "name": ("剧名", 230, "w"),
             "have": ("本地", 70, "center"),
             "latest": ("源最新", 80, "center"),
             "new": ("新增集", 60, "center"),
             "message": ("说明", 400, "w"),
-        }.items():
-            self.res_tree.heading(key, text=text)
-            self.res_tree.column(key, width=width, anchor=anchor,
-                                 stretch=(key in ("name", "message")))
+        }, stretch=("name", "message"))
         res_scroll = ttk.Scrollbar(res_body, orient="vertical", command=self.res_tree.yview)
         self.res_tree.configure(yscrollcommand=res_scroll.set)
         self.res_tree.pack(side="left", fill="both", expand=True)
@@ -1145,16 +1176,14 @@ class App:
         left_card, left = ui_w.section(paned, padding=(8, 6))
         columns = ("time", "mode", "total", "updated", "new", "failed")
         self.hist_tree = ttk.Treeview(left, columns=columns, show="headings", selectmode="browse")
-        for key, (text, width, anchor) in {
+        ui_w.configure_columns(self.hist_tree, {
             "time": ("开始时间", 150, "w"),
             "mode": ("模式", 90, "w"),
             "total": ("检查", 60, "center"),
             "updated": ("更新", 60, "center"),
             "new": ("新增集", 70, "center"),
             "failed": ("失败", 60, "center"),
-        }.items():
-            self.hist_tree.heading(key, text=text)
-            self.hist_tree.column(key, width=width, anchor=anchor, stretch=(key == "time"))
+        }, stretch=("time",))
         hist_scroll = ttk.Scrollbar(left, orient="vertical", command=self.hist_tree.yview)
         self.hist_tree.configure(yscrollcommand=hist_scroll.set)
         self.hist_tree.pack(side="left", fill="both", expand=True)
@@ -1340,7 +1369,9 @@ class App:
         # 滚动条先 pack：canvas 带 expand 会把剩余空间全吃掉，后 pack 的条宽度变 0
         vbar.pack(side="right", fill="y")
         canvas.pack(side="left", fill="both", expand=True)
-        page = ttk.Frame(canvas)
+        # 右侧留一条缝：卡片/表格贴到画布边缘时，右框线正好压在被滚动条吃掉的那 1px 上，
+        # 150% 下看着就是"卡片被切了一刀"。留 6px 呼吸位，边框和末列都完整。
+        page = ttk.Frame(canvas, padding=(0, 0, ui_theme.px(outer, 6), 0))
         page_win = canvas.create_window((0, 0), window=page, anchor="nw")
 
         def _sync_bar() -> None:
@@ -1490,17 +1521,14 @@ class App:
         columns = ("status", "type", "title", "progress", "started", "note")
         self.task_tree = ttk.Treeview(frame, columns=columns, show="headings",
                                       selectmode="browse", height=8)
-        for key, (text, width, anchor) in {
+        ui_w.configure_columns(self.task_tree, {
             "status": ("状态", 84, "center"),
             "type": ("范围", 58, "center"),
             "title": ("剧名 / 一轮", 250, "w"),
             "progress": ("进度", 60, "center"),
             "started": ("开始", 132, "center"),
             "note": ("说明", 330, "w"),
-        }.items():
-            self.task_tree.heading(key, text=text)
-            self.task_tree.column(key, width=width, anchor=anchor,
-                                  stretch=(key in ("title", "note")))
+        }, stretch=("title", "note"))
         scroll = ttk.Scrollbar(frame, orient="vertical", command=self.task_tree.yview)
         self.task_tree.configure(yscrollcommand=scroll.set)
         self.task_tree.pack(side="left", fill="both", expand=True)
@@ -1522,15 +1550,12 @@ class App:
         ev_card.pack(fill="both", expand=True)
         self.ev_tree = ttk.Treeview(ev_frame, columns=("seq", "time", "type", "message"),
                                     show="headings", selectmode="browse", height=6)
-        for key, (text, width, anchor) in {
+        ui_w.configure_columns(self.ev_tree, {
             "seq": ("#", 40, "center"),
             "time": ("时间", 132, "center"),
             "type": ("阶段", 120, "w"),
             "message": ("说明", 640, "w"),
-        }.items():
-            self.ev_tree.heading(key, text=text)
-            self.ev_tree.column(key, width=width, anchor=anchor,
-                                stretch=(key == "message"))
+        }, stretch=("message",))
         ev_scroll = ttk.Scrollbar(ev_frame, orient="vertical", command=self.ev_tree.yview)
         self.ev_tree.configure(yscrollcommand=ev_scroll.set)
         self.ev_tree.pack(side="left", fill="both", expand=True)
@@ -1570,15 +1595,12 @@ class App:
         act_card.pack(fill="both", expand=True)
         self.act_tree = ttk.Treeview(act_frame, columns=("time", "level", "type", "message"),
                                      show="headings", selectmode="browse", height=6)
-        for key, (text, width, anchor) in {
+        ui_w.configure_columns(self.act_tree, {
             "time": ("时间", 132, "center"),
             "level": ("级别", 56, "center"),
             "type": ("类型", 150, "w"),
             "message": ("内容", 600, "w"),
-        }.items():
-            self.act_tree.heading(key, text=text)
-            self.act_tree.column(key, width=width, anchor=anchor,
-                                 stretch=(key == "message"))
+        }, stretch=("message",))
         act_scroll = ttk.Scrollbar(act_frame, orient="vertical", command=self.act_tree.yview)
         self.act_tree.configure(yscrollcommand=act_scroll.set)
         self.act_tree.pack(side="left", fill="both", expand=True)
@@ -2207,7 +2229,7 @@ class App:
         columns = ("name", "adapter", "enabled", "status", "last", "interval", "next",
                    "note")
         self.src_tree = ttk.Treeview(frame, columns=columns, show="headings", selectmode="browse")
-        for key, (text, width, anchor) in {
+        ui_w.configure_columns(self.src_tree, {
             "name": ("名称", 150, "w"),
             "adapter": ("适配器", 110, "w"),
             "enabled": ("启用", 44, "center"),
@@ -2216,10 +2238,7 @@ class App:
             "interval": ("检查间隔", 150, "w"),
             "next": ("下次检查", 100, "center"),
             "note": ("说明 / 错误", 300, "w"),
-        }.items():
-            self.src_tree.heading(key, text=text)
-            self.src_tree.column(key, width=width, anchor=anchor,
-                                 stretch=(key in ("note", "caps")))
+        }, stretch=("note", "name"))
         scroll = ttk.Scrollbar(frame, orient="vertical", command=self.src_tree.yview)
         self.src_tree.configure(yscrollcommand=scroll.set)
         self.src_tree.pack(side="left", fill="both", expand=True)
@@ -2602,14 +2621,12 @@ class App:
         columns = ("name", "desc", "state", "kind")
         self.rule_tree = ttk.Treeview(frame, columns=columns, show="headings",
                                       selectmode="browse")
-        for key, (text, width, anchor) in {
+        ui_w.configure_columns(self.rule_tree, {
             "name": ("规则", 220, "w"),
             "desc": ("条件 → 动作", 620, "w"),
             "state": ("状态", 80, "center"),
             "kind": ("类型", 90, "center"),
-        }.items():
-            self.rule_tree.heading(key, text=text)
-            self.rule_tree.column(key, width=width, anchor=anchor, stretch=(key == "desc"))
+        }, stretch=("desc", "name"))
         scroll = ttk.Scrollbar(frame, orient="vertical", command=self.rule_tree.yview)
         self.rule_tree.configure(yscrollcommand=scroll.set)
         self.rule_tree.pack(side="left", fill="both", expand=True)
@@ -3504,7 +3521,7 @@ class App:
         sel = self.lib_tree.selection()
         if not sel:
             return
-        values = self.lib_tree.item(sel[0], "values")
+        values = ui_w.tree_values(self.lib_tree, sel[0])
         if not values:
             return
         title = str(values[0]).strip()
@@ -4322,6 +4339,38 @@ class App:
             text = "规则 —"
         self._rule_cnt_text, self._rule_cnt_at = text, now
         return text
+
+    def _refit_status(self) -> None:
+        """状态栏两段按实际行宽截断：右段保盘符与末级目录（中间打 …），左段砍尾巴。
+
+        为什么两段都自己算上限：pack 的 side=right 那段只认"请求宽度"，
+        路径长过整行时它不会变窄，只会把左端推出左边、右端仍按请求宽画，
+        于是末尾压在窗口右沿上被切掉。这里把宽度分成两份（右段最多 46%），
+        两边都留在窗口里；被截的那一段鼠标停上去给全文。
+        """
+        row = getattr(self, "_sbrow", None)
+        if row is None:
+            return
+        try:
+            total = int(row.winfo_width()) - 2
+        except tk.TclError:
+            return
+        if total <= 80:
+            return
+        tail_full = self.status_tail_var.get()
+        left_full = self.status_var.get()
+        tail_cap = max(120, int(total * 0.46))
+        keep = 6 if tail_full.startswith("日志 ") else 0   # "日志 C:\" 保住盘符
+        tail = ui_w.elide_text(self.status_tail_label, tail_full, tail_cap,
+                               mode="middle", keep_head=keep)
+        tail_px = ui_w.measure_text(self.status_tail_label, tail)
+        # 左段的上限按"右段真实占了多少"来算，而不是 54% 这种拍脑袋比例：
+        # 右段短的时候左段就能整句显示，不用为了分账白白省略。
+        left_max = max(80, total - tail_px - ui_theme.px(self.root, 8))
+        left = ui_w.elide_text(self.status_label, left_full, left_max, mode="tail")
+        with contextlib.suppress(tk.TclError):
+            self.status_tail_label.configure(text=tail)
+            self.status_label.configure(text=left)
 
     def _update_status_bar(self) -> None:
         """左段：上次运行 + 清单/规则/定时；右段：进度文件与日志目录。
@@ -6392,7 +6441,9 @@ def main() -> None:
     parser.add_argument("--shot-delay", type=int, default=1500,
                         help="等多久再抓图/自检（毫秒），默认 1500")
     parser.add_argument("--ui-selftest", default="",
-                        help="量一遍控件有没有被裁/互相压住，写 JSON 再退出")
+                        help="量一遍控件有没有被裁/互相压住/越界，写 JSON 再退出")
+    parser.add_argument("--ui-assert", action="store_true",
+                        help="越界断言：任何可见控件跑出可见框就退出码 4（命令行可直接判）")
     parser.add_argument("--quit-after", type=float, default=0.0,
                         help="N 秒后自动关窗退出（启停回归用，不等用户点）")
     parser.add_argument("--invisible", action="store_true",
@@ -6432,16 +6483,38 @@ def main() -> None:
     if args.about:
         root.after(250, lambda: AboutDialog(app))
 
-    if args.ui_selftest or args.shot:
+    if args.ui_selftest or args.shot or args.ui_assert:
         def _finish() -> None:
-            if args.ui_selftest:
-                report = ui_selftest.scan(root)
+            report = ui_selftest.scan(root) if (args.ui_selftest or args.ui_assert) else None
+            if report is not None:
                 report.update({"dpi_scale": args.dpi_scale or 1.0, "tab": args.tab,
-                               "scaling": ui_theme.scaling(root)})
-                ui_selftest.dump(report, args.ui_selftest)
+                               "scaling": ui_theme.scaling(root),
+                               "root_size": [root.winfo_width(), root.winfo_height()]})
+                if args.ui_selftest:
+                    ui_selftest.dump(report, args.ui_selftest)
             if args.shot:
                 print(json.dumps(ui_selftest.capture(root, args.shot), ensure_ascii=False))
+            if report is not None:
+                # 一行给脚本读：越界/被裁/重叠各几条 + 硬失败明细
+                print(json.dumps({
+                    "tab": args.tab, "dpi_scale": args.dpi_scale or 1.0,
+                    "overflow": report["overflow_count"],
+                    "overflow_h": report["overflow_h_count"],
+                    "overflow_v": report["overflow_v_count"],
+                    "scrolled_ok": report["overflow_scroll_count"],
+                    "clipped": report["clipped_count"], "overlap": report["overlap_count"],
+                    "hard": [{"path": o["path"], "class": o["class"], "axis": o["axis"],
+                              "over_px": o["over_px"]}
+                             for o in report["overflow"] if not o["scroll"]][:12]},
+                    ensure_ascii=False))
+            code = 0
+            if args.ui_assert and report is not None and report["overflow_count"] > 0:
+                code = 4
             app.on_close()
+            if code:
+                # 窗口已经关了，用 os._exit 让退出码确定（mainloop 已结束，析构不必要）
+                sys.stdout.flush()
+                os._exit(int(code))
         root.after(max(300, int(args.shot_delay)), _finish)
     if args.quit_after and args.quit_after > 0:
         root.after(int(args.quit_after * 1000), app.on_close)

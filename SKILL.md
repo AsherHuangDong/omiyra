@@ -18,7 +18,7 @@ description: 使用与维护「己间 OMIYRA（原视频追更管家）」——
 
 核心承诺：**合并后的成片位置不变、命名不变、不产生副本**。
 
-当前版本 **1.15.5**（`brand.py` 的 `VERSION`，与 `packaging\version_info.txt` 同步）；GitHub Release 上 1.14.4 / 1.14.5 / 1.14.6 均已挂 `OMIYRA.exe` + `.sha256`。1.15.x 目前只在源码与仓库里，**未重打包**（按验收单不装机）。
+当前版本 **1.15.6**（`brand.py` 的 `VERSION`，与 `packaging\version_info.txt` 同步）；GitHub Release 上 1.14.4 / 1.14.5 / 1.14.6 均已挂 `OMIYRA.exe` + `.sha256`。1.15.x 目前只在源码与仓库里，**未重打包**（按验收单不装机）。
 
 ## 固定环境（动手前先 `Test-Path` 核对）
 
@@ -100,6 +100,24 @@ description: 使用与维护「己间 OMIYRA（原视频追更管家）」——
   - 任务页（v1.14.0/1）：`_task_filter_state` / `_task_filter_kw`（200ms 防抖 `_schedule_task_refresh`）/
     `_task_row_match` / `refresh_tasks`（说明列走 `status_mod.humanize_note`，页脚双口径）
   - 媒体库右键「重新定位文件…」→ `relocate_lib_file` → `storage/library.py:relocate_file`
+- **长文字一律"…"收尾 + 悬停给全文（v1.15.6）**：`ui/widgets.py` 的
+  `measure_text()`（带字体/宽度缓存）、`elide_text(mode="tail"|"middle")`、
+  `ClipLabel`（标签）、`TreeElide`（表格单元格）、`CellTip`（悬停全文）。
+  **表格单元格不许靠"Tk 直接裁"**：`attach_tree_elide(*trees)` 会把每格显示成
+  带 … 的截断版，全文留在 `TreeElide._full` 里；要拿真值（复制路径、打开文件、
+  加成清单）必须用 `ui_w.tree_values(tree, iid)`，**不要再去读 `tree.item(iid,"values")`**。
+  列宽变了由 `<Configure>` 自动重裁，别把省略号写进数据本身。
+- **表格列宽随 DPI 缩放、表头永不被裁（v1.15.6）**：一律走
+  `ui_w.configure_columns(tree, spec, stretch=(...))`——它把 96dpi 设计值过 `px()`，
+  并把 `minwidth` 设成 `max(该值, 表头实测宽 + 22px)`。**写死 `tree.column(width=数字)`
+  会在 150% 下把表头压成"启 / 本 / 源最"**（字号放大了列宽没放大）。
+- **卡片要 weight+minsize，别让它顶出窗口（v1.15.6）**：指标卡 `columnconfigure(i,
+  weight=1, uniform="metric", minsize=0)`；`_scroll_page()` 的 page 右侧留 6px 呼吸位，
+  否则最后一张卡的右边框正好压在画布右边、看起来"被切了一刀"。
+- **状态栏路径居中截断（v1.15.6）**：`_refit_status()` 按行宽算——右段上限
+  `max(120, 行宽*0.46)`、`mode="middle"`、`keep_head=6`（保住 `日志 C:\`）；左段上限按
+  右段实际文字宽反算。**pack(side="right") 只认请求宽度**，路径比整行长时它不会变窄，
+  会把末字顶到窗口右沿——所以两段都不能挂 textvariable，得由这个函数自己裁。
 - 高 DPI 与"整页可滚"（v1.15.5）：窗口尺寸是 96dpi 设计值，`App.__init__` 用
   `ui_theme.px()` 同比放大（屏幕装不下按屏幕收）；任务页与总览页走
   `_scroll_page()`（Canvas + 内层 Frame），`_on_page_wheel()` 只在指针落在该页、
@@ -113,10 +131,18 @@ description: 使用与维护「己间 OMIYRA（原视频追更管家）」——
   **结果表去重签名 `last_items_sig` 必须含 `message`**，否则只有原因变了不刷新。
 - 取证用命令行开关（v1.15.5，只用命令行+临时目录时靠它们，不必手点界面）：
   `--dpi-scale N`（等价于 N×屏上的 tk scaling）、`--ui-selftest <json>`（写
-  `{widgets,clipped,overlap,clipped_count,overlap_count}`）、`--shot <png>`
+  `{widgets,clipped,overlap,overflow,...}`）、`--shot <png>`
   （本进程 PrintWindow 抓客户区）、`--shot-delay`、`--quit-after <秒>`、
   `--invisible`（透明窗口，回归时不占用户屏幕）。`ui/selftest.py` 的口径：
   已映射却只剩 1~2px **算被裁**（真没布局的 ismapped=0 才跳过）。
+- **越界断言（v1.15.6）**：`--ui-assert` 与 `--ui-selftest` 同源，扫完所有可见控件后
+  打一行 JSON（`overflow/overflow_h/overflow_v/scrolled_ok/clipped/overlap/hard`），
+  **有硬越界就 `os._exit(4)`**，命令行能直接当门禁用：
+  `py -3.12 gui.py --tab list --dpi-scale 1.5 --ui-assert --invisible`。
+  口径：普通控件比窗口客户区（`rootx+width <= 窗口宽`），落在 `_scroll_page()` 的
+  Canvas 里的控件比该 Canvas 的矩形；**纵向超出且整页可滚**记 `scrolled_ok`
+  （内容本来就该滚），横向一律硬失败。`Frame/TFrame` 也必须查——卡片被顶出窗口
+  喊疼的正是 Frame，早期把它放进 `_SKIP_CLASSES` 就漏判了。
 - `app.py`：`--engine` 转发到 `video_updater.main()`，并把 `None` 的 stdout/stderr 接到 devnull
 
 ## 护栏（踩过的坑，勿回退）
