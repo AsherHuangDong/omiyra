@@ -4192,6 +4192,60 @@ def _gc_seg_cache(root: Path, deadline: float) -> tuple[int, int]:
     return removed, freed
 
 
+_PARTIAL_SUFFIX = (".part", ".building.mp4", ".tmp", ".crdownload", ".download", ".partial")
+
+
+def clean_partial_files(cfg: dict, log: Optional[Callable] = None,
+                        dirs: Optional[list[str]] = None) -> dict:
+    """手动停止后清掉"半截成片"：输出目录里的 `.part/.building.mp4/.tmp` 等。
+
+    为什么要有这一步：`taskkill /T /F` 只会让进程停手，已经写了一半的临时文件还躺在
+    成片旁边——下次打开媒体库/资源管理器会看到一个和成片同名的坏文件。这里只清这几类
+    后缀，只在条目的 `output_dir` / `material_dir` 顶层动手（不递归进子目录，也不碰
+    `.work\\segs` 断点分片——那是续传缓存，不是成片）。返回删了几个、回收多少字节。
+    """
+    targets: list[Path] = []
+    if dirs:
+        targets = [Path(d) for d in dirs]
+    else:
+        for it in cfg.get("items") or []:
+            for key in ("output_dir", "material_dir"):
+                val = str(it.get(key) or "").strip()
+                if val:
+                    targets.append(Path(val))
+        mat = str((cfg.get("settings") or {}).get("material_dir") or "").strip()
+        if mat:
+            targets.append(Path(mat))
+    seen: set[str] = set()
+    removed = freed = 0
+    for folder in targets:
+        key = str(folder).lower()
+        if key in seen or not folder.is_dir():
+            continue
+        seen.add(key)
+        try:
+            entries = list(folder.iterdir())
+        except OSError:
+            continue
+        for path in entries:
+            try:
+                if not path.is_file():
+                    continue
+            except OSError:
+                continue
+            if not path.name.lower().endswith(_PARTIAL_SUFFIX):
+                continue
+            size = 0
+            with contextlib.suppress(OSError):
+                size = path.stat().st_size
+            if delete_file_quiet(path):
+                removed += 1
+                freed += size
+    if log and removed:
+        log(f"  已清掉半截文件 {removed} 个（{human_size(freed)}）")
+    return {"removed": removed, "freed": freed}
+
+
 def gc_work_dir(cfg: dict, log: Optional[Callable] = None,
                 max_age_hours: Optional[float] = None) -> dict:
     """清 .work 里上一轮留下的中间件（频道搜索 JSON、临时日志、HLS 缓存目录）。

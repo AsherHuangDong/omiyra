@@ -18,7 +18,7 @@ description: 使用与维护「己间 OMIYRA（原视频追更管家）」——
 
 核心承诺：**合并后的成片位置不变、命名不变、不产生副本**。
 
-当前版本 **1.14.6**（`brand.py` 的 `VERSION`，与 `packaging\version_info.txt` 同步）；GitHub Release 上 1.14.4 / 1.14.5 / 1.14.6 均已挂 `OMIYRA.exe` + `.sha256`。
+当前版本 **1.15.5**（`brand.py` 的 `VERSION`，与 `packaging\version_info.txt` 同步）；GitHub Release 上 1.14.4 / 1.14.5 / 1.14.6 均已挂 `OMIYRA.exe` + `.sha256`。1.15.x 目前只在源码与仓库里，**未重打包**（按验收单不装机）。
 
 ## 固定环境（动手前先 `Test-Path` 核对）
 
@@ -100,10 +100,31 @@ description: 使用与维护「己间 OMIYRA（原视频追更管家）」——
   - 任务页（v1.14.0/1）：`_task_filter_state` / `_task_filter_kw`（200ms 防抖 `_schedule_task_refresh`）/
     `_task_row_match` / `refresh_tasks`（说明列走 `status_mod.humanize_note`，页脚双口径）
   - 媒体库右键「重新定位文件…」→ `relocate_lib_file` → `storage/library.py:relocate_file`
+- 高 DPI 与"整页可滚"（v1.15.5）：窗口尺寸是 96dpi 设计值，`App.__init__` 用
+  `ui_theme.px()` 同比放大（屏幕装不下按屏幕收）；任务页与总览页走
+  `_scroll_page()`（Canvas + 内层 Frame），`_on_page_wheel()` 只在指针落在该页、
+  且该页确实放不下时才滚，指针停在 Treeview 上时先让表格自己滚。
+  **别把"两张大表都 expand"写回去**——后 pack 的那块会被压成 0~1px。
+- 失败要说清楚（v1.15.5）：`engine/errinfo.py` 把原文分到
+  体检异常/片源失效/磁盘写满/库被占用/已取消/未归类 六类；监控结果表的说明列走
+  `errinfo.explain()`（`片源失效 · 原文`），「详情 / 日志」窗（`DetailDialog`）给
+  状态标题、原因、下一步、原始说明、日志尾巴 + 四个按钮。四个入口：总览「体检异常」
+  那句话、清单/来源行右键、运行监控右端「看详情 / 日志」、任务页「详情 / 日志」。
+  **结果表去重签名 `last_items_sig` 必须含 `message`**，否则只有原因变了不刷新。
+- 取证用命令行开关（v1.15.5，只用命令行+临时目录时靠它们，不必手点界面）：
+  `--dpi-scale N`（等价于 N×屏上的 tk scaling）、`--ui-selftest <json>`（写
+  `{widgets,clipped,overlap,clipped_count,overlap_count}`）、`--shot <png>`
+  （本进程 PrintWindow 抓客户区）、`--shot-delay`、`--quit-after <秒>`、
+  `--invisible`（透明窗口，回归时不占用户屏幕）。`ui/selftest.py` 的口径：
+  已映射却只剩 1~2px **算被裁**（真没布局的 ismapped=0 才跳过）。
 - `app.py`：`--engine` 转发到 `video_updater.main()`，并把 `None` 的 stdout/stderr 接到 devnull
 
 ## 护栏（踩过的坑，勿回退）
 
+- **取消要收干净（v1.15.5）**：`stop_task()` 先 `taskkill /PID <pid> /T /F`，
+  再 `clean_partial_files(cfg)`：只扫条目 `output_dir`/`material_dir` 与
+  `settings.material_dir` 的**顶层**，删 `.part/.building.mp4/.tmp/.crdownload/.download/.partial`，
+  回报「清掉 N 个（X MB）」；`.work\segs` 的续传分片**不许动**（那是续传的命）。
 - **配置并发写**：引擎/子进程收尾写回必须 `save_config(cfg, keep_disk_settings=True)`，否则「每日定时」会被旧值盖回去。写清单一律经过 `config_lock()`（跨进程锁 + `rev`），**不要绕过它手写 `write_json`**。
 - **删条目走 `delete_item(id)`**：整份 `save_config` 覆盖会把别处新增的条目一起抹掉。
 - **合并替换不要先删**：`os.replace` 本身原子覆盖，先 `unlink` 只会开出「旧文件已删、新文件没落位」的窗口。

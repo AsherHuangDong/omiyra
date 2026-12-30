@@ -45,11 +45,14 @@ from engine import verify as verify_mod
 from engine import family as family_mod
 from engine import pending as pending_mod
 from engine import status as status_mod
+from engine import errinfo as errinfo_mod
+from engine import precheck as precheck_mod
 # 界面层：颜色/字号/间距令牌与全部 ttk 样式都收在 ui.theme 里（A 方案·渐进换皮）
 from ui import theme as ui_theme
 from ui import widgets as ui_w
 from ui import icons as ui_icons
 from ui import tabs as ui_tabs
+from ui import selftest as ui_selftest
 
 APP_TITLE = brand.APP_NAME
 TASK_NAME = brand.TASK_NAME
@@ -254,6 +257,117 @@ def parse_time(text: str) -> datetime | None:
         return None
 
 
+def tail_log_lines(limit: int = 40) -> tuple[str, str]:
+    """当日日志的最后几行 + 日志文件路径（读不到就回空串，不抛）。"""
+    path = core.latest_log_path()
+    if not path:
+        return "", ""
+    try:
+        raw = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
+    except Exception:  # noqa: BLE001
+        return "", str(path)
+    return "\n".join(raw[-limit:]), str(path)
+
+
+class DetailDialog:
+    """「详情 / 日志」：把一句失败说成人话，并给一条能直接点开日志的路。
+
+    四类最常撞上的问题（片源失效 / 磁盘写满 / 库被占用 / 体检异常）走
+    `engine.errinfo` 的同一套分类，界面只负责排版；认不出来也照样摆出原文和日志尾巴，
+    绝不吞证据——用户要的是"为什么"和"去哪儿看"，不是一个"失败"。
+    """
+
+    def __init__(self, parent: tk.Misc, subject: str = "", raw: str = "",
+                 extra: str = "", title: str = "详情 / 日志",
+                 on_open_dir=None) -> None:
+        self.parent = parent
+        self.info = errinfo_mod.classify(raw)
+        self.win = tk.Toplevel(parent)
+        self.win.title(title)
+        self.win.configure(background=ui_theme.CANVAS)
+        center_window(self.win, 720, 620, parent)
+        pad = ui_theme.px(self.win, 16)
+
+        top = ttk.Frame(self.win, padding=(pad, ui_theme.px(self.win, 12)))
+        top.pack(fill="both", expand=True)
+
+        ttk.Label(top, text=subject or "（未选中条目）", style="Title.TLabel",
+                  wraplength=ui_theme.px(self.win, 660), justify="left").pack(anchor="w")
+        bad = self.info["kind"] != "unknown"
+        self.status_var = tk.StringVar(value=f"状态：{self.info['title']}")
+        self.status_label = tk.Label(
+            top, textvariable=self.status_var, background=ui_theme.SURFACE,
+            foreground=ui_theme.DANGER if bad else ui_theme.INK,
+            font=(ui_theme.FONT_UI, ui_theme.SIZE_H2, "bold"), anchor="w", justify="left",
+            wraplength=ui_theme.px(self.win, 660))
+        self.status_label.pack(fill="x", pady=(ui_theme.px(self.win, 8), 0))
+
+        self.reason_label = ttk.Label(
+            top, text=self.info["reason"], style="Meta.TLabel", justify="left",
+            wraplength=ui_theme.px(self.win, 660))
+        self.reason_label.pack(fill="x", pady=(ui_theme.px(self.win, 4), 0))
+        self.hint_label = ttk.Label(
+            top, text="下一步：" + self.info["hint"], justify="left",
+            wraplength=ui_theme.px(self.win, 660))
+        self.hint_label.pack(fill="x", pady=(ui_theme.px(self.win, 4), ui_theme.px(self.win, 8)))
+
+        ttk.Label(top, text="原始说明", style="Meta.TLabel").pack(anchor="w")
+        self.raw_text = ui_theme.text_widget(top, height=3, wrap="word",
+                                            font=(ui_theme.FONT_MONO, 9))
+        self.raw_text.pack(fill="x", pady=(ui_theme.px(self.win, 2), ui_theme.px(self.win, 6)))
+        self.raw_text.insert("1.0", self.info["raw"] or "（没有记录到具体原因）")
+        self.raw_text.configure(state="disabled")
+
+        if extra:
+            ttk.Label(top, text="附加结论", style="Meta.TLabel").pack(anchor="w")
+            self.extra_text = ui_theme.text_widget(top, height=3, wrap="word",
+                                                   font=(ui_theme.FONT_MONO, 9))
+            self.extra_text.pack(fill="x", pady=(ui_theme.px(self.win, 2), ui_theme.px(self.win, 6)))
+            self.extra_text.insert("1.0", extra)
+            self.extra_text.configure(state="disabled")
+
+        tail, path = tail_log_lines()
+        self.log_path_var = tk.StringVar(value=f"日志文件：{path or '（今天还没有日志）'}")
+        ttk.Label(top, textvariable=self.log_path_var, style="Meta.TLabel",
+                  wraplength=ui_theme.px(self.win, 660), justify="left").pack(anchor="w")
+        self.log_text = ui_theme.text_widget(top, height=10, wrap="none",
+                                             font=(ui_theme.FONT_MONO, 9))
+        self.log_text.pack(fill="both", expand=True, pady=(ui_theme.px(self.win, 2), 0))
+        self.log_text.insert("1.0", tail or "（日志为空）")
+        self.log_text.configure(state="disabled")
+
+        btns = ttk.Frame(self.win, padding=(pad, 0, pad, ui_theme.px(self.win, 12)))
+        btns.pack(fill="x")
+        ttk.Button(btns, text="打开日志文件", command=self.open_log).pack(side="left")
+        if on_open_dir is not None:
+            ttk.Button(btns, text="打开日志目录", command=on_open_dir).pack(side="left", padx=(8, 0))
+        ttk.Button(btns, text="复制详情", command=self.copy_detail).pack(side="left", padx=(8, 0))
+        ttk.Button(btns, text="关闭", command=self.close).pack(side="right")
+
+    # ---- 动作
+    def open_log(self) -> None:
+        path = core.latest_log_path()
+        if not path:
+            messagebox.showinfo(APP_TITLE, "今天还没有日志文件。")
+            return
+        with contextlib.suppress(Exception):
+            os.startfile(str(path))          # noqa: S606 —— 打开记事本看日志
+
+    def copy_detail(self) -> None:
+        text = "\n".join([
+            f"状态：{self.info['title']}",
+            f"原因：{self.info['reason']}",
+            f"下一步：{self.info['hint']}",
+            f"原文：{self.info['raw']}",
+        ])
+        self.win.clipboard_clear()
+        self.win.clipboard_append(text)
+
+    def close(self) -> None:
+        with contextlib.suppress(tk.TclError):
+            self.win.destroy()
+
+
 class App:
     def __init__(self, root: tk.Tk, initial_tab: str = "monitor") -> None:
         self.root = root
@@ -283,8 +397,14 @@ class App:
         self._was_running = False
 
         root.title(APP_TITLE)
-        center_window(root, 1180, 820)
-        root.minsize(1000, 660)
+        # 1180×820 / 1000×660 都是 96dpi 下的设计尺寸。高 DPI 屏上字号与 px() 同比变大，
+        # 窗口若还是这么多物理像素，内容就被挤爆（150% 实测 7 处文字被裁）。所以窗口
+        # 跟着 DPI 同比放大，屏幕装不下时按屏幕收（宁可小一点，别把标题栏推到窗外）。
+        win_w = min(ui_theme.px(root, 1180), root.winfo_screenwidth() - ui_theme.px(root, 40))
+        win_h = min(ui_theme.px(root, 820), root.winfo_screenheight() - ui_theme.px(root, 90))
+        center_window(root, win_w, win_h)
+        root.minsize(min(ui_theme.px(root, 1000), win_w),
+                     min(ui_theme.px(root, 660), win_h))
         # 图标：新品牌图标优先，旧 icon.ico 只作回落（源码运行时的目录布局与打包后不同）
         for cand in (core.RES_DIR / "assets" / "omiyra.ico",
                      core.RES_DIR / "omiyra.ico",
@@ -464,6 +584,9 @@ class App:
         self._btn_stop_img_off = (ui_icons.get(self.root, "stop", "dim")
                                   or self._btn_stop_img_on)
         self.btn_stop.configure(image=self._btn_stop_img_off)
+        # 「详情 / 日志」不占工具栏（再放一个按钮会把最后一个挤到只剩图标，
+        # 1180 宽已实测裁掉 45px）：入口放在真正会失败的地方——总览的体检那行、
+        # 清单行右键、任务页按钮、运行监控的动作行，四处都能到。
         # 编辑/删除已从工具栏移走：改成选中一行后右键（见 _bind_row_menu）。
 
         # ── 四、内容区
@@ -626,7 +749,9 @@ class App:
         全部数据来自 `engine/overview.py`（只读聚合，不改库）。
         """
         T, m = ui_theme, self.m
-        page = self.tab_overview
+        # 同上：150% 下总览的三段（指标卡 / 两张小表 / 片源状态）也放不下，
+        # 而 grid 会把带 weight 的那一行压到只剩表头——最近入库和最近活动就空了。
+        page = self._scroll_page(self.tab_overview)
         page.columnconfigure(0, weight=1)
         page.rowconfigure(1, weight=1)
 
@@ -677,8 +802,11 @@ class App:
         # 所以留一份 Label 引用（异常时整行转红，不只改字）。
         self.ov_task_label = tk.Label(right, textvariable=self.ov_task_line, background=T.CANVAS,
                                       foreground=T.INK, font=(T.FONT_UI, T.SIZE_BODY), anchor="w",
-                                      justify="left")
+                                      justify="left", wraplength=T.px(right, 420))
         self.ov_task_label.pack(fill="x", padx=T.px(right, 4), pady=(T.px(right, 2), 6))
+        # 这行会写「·　体检异常…」，光变红不够——点开就是体检详情（分类计数 + 报告路径）
+        self.ov_task_label.configure(cursor="hand2")
+        self.ov_task_label.bind("<Button-1>", lambda _e: self.detail_precheck())
         cols = ("time", "level", "msg")
         self.ov_activity = ttk.Treeview(right, columns=cols, show="headings",
                                         selectmode="browse", height=6)
@@ -942,6 +1070,13 @@ class App:
         self.action_var = tk.StringVar(value="空闲")
         ttk.Label(act_row, textvariable=self.action_var, style="Meta.TLabel",
                   anchor="w").pack(side="left", fill="x", expand=True)
+        # 运行监控也要能问"为什么"：失败那一刻第一反应是点这里，而不是翻下面的日志
+        self.mon_detail = tk.Label(act_row, text="看详情 / 日志", background=ui_theme.SURFACE,
+                                   foreground=ui_theme.BRAND,
+                                   font=(ui_theme.FONT_UI, ui_theme.SIZE_SMALL),
+                                   cursor="hand2")
+        self.mon_detail.pack(side="right")
+        self.mon_detail.bind("<Button-1>", lambda _e: self.detail_current_run())
 
         # 计数用分段着色代替一整行灰字：更新多少部、新增多少集是这趟唯一要"报功"的数字
         self.stats_row = ttk.Frame(body)
@@ -1191,13 +1326,89 @@ class App:
                 self.refresh_tasks()
                 self.refresh_activity()
 
+    def _scroll_page(self, outer) -> ttk.Frame:
+        """把整页做成纵向可滚，返回承载内容的 Frame。
+
+        为什么要这个：150% 缩放下同一个窗口只相当于 96dpi 的 2/3 逻辑像素，
+        而任务页（两行工具栏 + 任务表 + 阶段事件表）固定需求就有 1213px。
+        以前是"谁后 pack 谁被压扁"：阶段事件表只剩 45px，150% 下连 1px 都分不到。
+        现在每块按自己的高度排，装不下的用滚轮/右侧滚动条看，谁也不压谁。
+        """
+        canvas = tk.Canvas(outer, background=ui_theme.CANVAS, highlightthickness=0, bd=0)
+        vbar = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=vbar.set)
+        # 滚动条先 pack：canvas 带 expand 会把剩余空间全吃掉，后 pack 的条宽度变 0
+        vbar.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        page = ttk.Frame(canvas)
+        page_win = canvas.create_window((0, 0), window=page, anchor="nw")
+
+        def _sync_bar() -> None:
+            """放得下就把滚动条收起来：一屏装得完的页面不该挂条空滚动条。"""
+            try:
+                need = page.winfo_reqheight() > canvas.winfo_height() + 2
+            except tk.TclError:
+                return
+            if need and not vbar.winfo_ismapped():
+                vbar.pack(side="right", fill="y", before=canvas)
+            elif not need and vbar.winfo_ismapped():
+                vbar.pack_forget()
+
+        def _on_page_conf(_e=None) -> None:
+            with contextlib.suppress(tk.TclError):
+                canvas.configure(scrollregion=canvas.bbox("all"))
+            _sync_bar()
+
+        def _on_canvas_conf(e) -> None:
+            with contextlib.suppress(tk.TclError):
+                canvas.itemconfigure(page_win, width=e.width)
+            _sync_bar()
+
+        page.bind("<Configure>", _on_page_conf)
+        canvas.bind("<Configure>", _on_canvas_conf)
+        if not hasattr(self, "_scroll_pages"):
+            self._scroll_pages: list[tuple] = []
+            # 只挂一次：同一个函数 bind_all 多次，一次滚轮会被调用多次、滚两格
+            canvas.bind_all("<MouseWheel>", self._on_page_wheel, add="+")
+        self._scroll_pages.append((canvas, page))
+        return page
+
+    def _on_page_wheel(self, event) -> None:
+        """可滚页的滚轮：只有指针真落在这一页里、且这一页确实放不下时才滚。
+
+        指针停在任务表/事件表上时先让表格自己滚（它们各自有滚动条），
+        表格到头了才把滚轮交给整页——不然一处滚两处一起动。
+        """
+        for canvas, page in getattr(self, "_scroll_pages", ()):
+            try:
+                if not canvas.winfo_ismapped():
+                    continue
+                if canvas.winfo_height() >= page.winfo_reqheight():
+                    continue                # 一屏放得下，不抢滚轮
+                cx, cy = canvas.winfo_rootx(), canvas.winfo_rooty()
+                mx, my = canvas.winfo_pointerxy()
+                if not (cx <= mx <= cx + canvas.winfo_width()
+                        and cy <= my <= cy + canvas.winfo_height()):
+                    continue
+                w = getattr(event, "widget", None)
+                if w is not None and str(w.winfo_class()) in ("Treeview", "Text", "Listbox"):
+                    first, last = w.yview()
+                    if event.delta > 0 and first > 0.0:
+                        continue            # 表格还没滚到顶，先让它滚
+                    if event.delta < 0 and last < 1.0:
+                        continue            # 表格还没滚到底
+            except tk.TclError:
+                continue
+            canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+            return
+
     # ---------------------------------------------------------------- 任务页（P4）
     def _build_task_tab(self) -> None:
         """任务页：一轮追更 = 一个 run 任务，每部剧 = 它的子任务。
 
         只读索引库（`task` / `task_event` / `activity_log`），不改任何文件。
         """
-        page = self.tab_task
+        page = self._scroll_page(self.tab_task)
         self._task_loaded_once = False
         self._task_rows: dict[str, dict] = {}
         self._task_conn_obj = None
@@ -1237,6 +1448,10 @@ class App:
             row2, "取消这轮", "stop", self.cancel_current_run,
             style="Stop.TButton", color="danger")
         self.btn_task_cancel.pack(side="left", padx=(ui_theme.px(page, 6), 0))
+        # 任务页也要有"为什么"：选中一行点这里，看分类 + 原因 + 下一步 + 日志尾巴
+        self.btn_task_detail = self._tool_button(row2, "详情 / 日志", "info",
+                                                 self.detail_selected_task)
+        self.btn_task_detail.pack(side="left", padx=(ui_theme.px(page, 6), 0))
 
         # 说明文字原来塞在工具栏左段尾巴上，窗口一窄就把按钮挤变形，挪到页脚。
         # 用 side="bottom" 且必须在两个 expand 容器之前 pack：pack 按调用顺序
@@ -1269,7 +1484,9 @@ class App:
                   style="Hint.TLabel").pack(side="right")
 
         card, frame = ui_w.section(page, padding=(8, 6))
-        card.pack(fill="both", expand=True, pady=(0, 0))
+        # 任务表按"请求高度"占位（8 行），剩下全部给下面的「阶段事件」：
+        # 两个都 expand 时各分走一半，事件页只剩 104px（实测被裁 237px）。
+        card.pack(fill="both", expand=False, pady=(0, 0))
         columns = ("status", "type", "title", "progress", "started", "note")
         self.task_tree = ttk.Treeview(frame, columns=columns, show="headings",
                                       selectmode="browse", height=8)
@@ -1658,6 +1875,27 @@ class App:
                 ev.get("message") or "",
             ))
         self._toggle_overlay(getattr(self, "ev_empty", None), not events)
+
+    def detail_selected_task(self) -> None:
+        """任务页的「详情 / 日志」：选中那条任务为什么失败、下一步干什么、日志在哪。"""
+        sel = self.task_tree.selection()
+        if not sel:
+            messagebox.showinfo(APP_TITLE, "先在任务列表里选一行，再看详情。")
+            return
+        tid = str(sel[0])
+        row: dict = {}
+        with contextlib.suppress(Exception):
+            for r in db_lib.list_tasks(self._task_conn(), limit=200):
+                if str(r.get("id") or "") == tid:
+                    row = dict(r)
+                    break
+        raw = str(row.get("status_note") or row.get("status") or "")
+        extra_lines = []
+        with contextlib.suppress(Exception):
+            for ev in db_lib.list_task_events(self._task_conn(), tid, limit=8):
+                extra_lines.append(f"{ev.get('event_type') or ''} · {ev.get('message') or ''}")
+        self.show_detail(subject=f"任务 · {row.get('title') or tid}", raw=raw,
+                         extra="\n".join(extra_lines), title="任务详情 / 日志")
 
     def refresh_activity(self) -> None:
         self.act_tree.delete(*self.act_tree.get_children())
@@ -3181,6 +3419,8 @@ class App:
             menu.add_separator()
             menu.add_command(label="看集表…", command=self.show_episode_ledger)
             menu.add_command(label="同剧多版本…", command=self.show_family_tree)
+            # 失败时先看这里：一句人话 + 下一步 + 当日日志尾巴
+            menu.add_command(label="详情 / 日志", command=self.detail_selected_item)
             menu.add_command(label="编辑…", state="disabled" if locked else "normal",
                              command=self.edit_item)
             menu.add_command(label="在资源管理器中显示",
@@ -3198,6 +3438,10 @@ class App:
             menu.add_command(label="立即检查这个来源", command=self.check_source_now)
             menu.add_command(label="启用 / 停用", command=self.toggle_source)
             menu.add_command(label="检查历史…", command=self.show_source_history)
+            menu.add_command(label="详情 / 日志",
+                             command=lambda r=row: self.show_detail(
+                                 subject=f"来源 · {r.get('display_name') or r.get('name') or '—'}",
+                                 raw=str(r.get("status_note") or r.get("status") or "")))
             menu.add_separator()
             # 内置来源由适配器声明，删不掉（delete_source 里也会再拦一次）：
             # 菜单项灰着比"点了才弹一句不能删"更省一步
@@ -3362,6 +3606,13 @@ class App:
         subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
                        capture_output=True,
                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        # 停了就顺手清掉成片旁边写了一半的临时件：任务管理器里看不到的"半个文件"
+        # 用户会当成本片，媒体库/资源管理器里也分不清。断点分片缓存不受影响。
+        cleaned = core.clean_partial_files(self.cfg)
+        if cleaned.get("removed"):
+            self._ui_note(
+                f"已停止；顺手清掉 {cleaned['removed']} 个半截文件"
+                f"（{core.human_size(cleaned.get('freed') or 0)}），续传分片保留")
         self.stop_requested_at = time.time()
         # 主动停止 = 不想再跑了：排队中的条目一起取消（否则停完又自己开跑，吓人）
         if self.pending_ids:
@@ -3404,6 +3655,70 @@ class App:
     def open_log_dir(self) -> None:
         core.LOG_DIR.mkdir(parents=True, exist_ok=True)
         os.startfile(str(core.LOG_DIR))
+
+    # ------------------------------------------------------------ 详情 / 日志
+    def show_detail(self, subject: str = "", raw: str = "", extra: str = "",
+                    title: str = "详情 / 日志") -> "DetailDialog":
+        """统一入口：任何"失败"都能落到这一个窗口里说清楚。"""
+        return DetailDialog(self.root, subject=subject, raw=raw, extra=extra,
+                            title=title, on_open_dir=self.open_log_dir)
+
+    def detail_selected_item(self) -> None:
+        """看当前选中条目的详情：任务表里最近一条备注优先，其次清单的 last_result。"""
+        item = self.selected_item() or {}
+        item_id = str(item.get("id") or "")
+        note = ""
+        if item_id:
+            conn = None
+            try:
+                conn = db_lib.open_db()
+                info = status_mod.latest_item_tasks(conn).get(item_id) or {}
+                note = str(info.get("note") or "")
+            except Exception as exc:  # noqa: BLE001 —— 库打不开也要能看详情
+                note = f"{type(exc).__name__}: {exc}"
+            finally:
+                if conn is not None:
+                    with contextlib.suppress(Exception):
+                        conn.close()
+        raw = note or str(item.get("last_result") or "") or "（这一条还没有失败记录）"
+        self.show_detail(subject=str(item.get("name") or "（未选中条目）"), raw=raw)
+
+    def detail_precheck(self) -> None:
+        """总览那句「体检异常」点开就是这里：分类计数 + 报告路径。"""
+        pre_st = precheck_mod.read_status(core.TOOL_DIR) or {}
+        kinds = pre_st.get("hard_kinds") or pre_st.get("kinds") or {}
+        parts = [f"{k} × {v}" for k, v in sorted(kinds.items(), key=lambda kv: -kv[1])]
+        extra = "\n".join(filter(None, [
+            f"硬性问题 {pre_st.get('hard', '—')} 处，提示 {pre_st.get('info', '—')} 处，"
+            f"没人认领的成片 {pre_st.get('orphans', '—')} 个",
+            "分类：" + ("；".join(parts) if parts else "（无）"),
+            f"结论时间：{pre_st.get('checked_at', '—')}（文件：{core.TOOL_DIR / 'precheck.json'}）",
+            "完整报告：logs\\library-audit-*.md（命令行 `tools\\audit_library.py --json` 可拿机读版）",
+        ]))
+        self.show_detail(subject=f"库体检 · {pre_st.get('summary') or '没有结论'}",
+                         raw="硬性问题或没人认领的成片不为 0 → 体检异常",
+                         extra=extra, title="体检详情")
+
+    def detail_current_run(self) -> None:
+        """运行监控的「看详情 / 日志」：这一轮有没有失败、为什么、日志在哪。"""
+        note = ""
+        conn = None
+        try:
+            conn = db_lib.open_db()
+            entries = status_mod.failure_entries(conn, self.cfg) or []
+            if entries:
+                first = entries[0]
+                note = str(first.get("note") or first.get("reason") or first.get("message") or "")
+                if first.get("name"):
+                    note = f"{first.get('name')}：{note}"
+        except Exception as exc:  # noqa: BLE001
+            note = f"{type(exc).__name__}: {exc}"
+        finally:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
+        self.show_detail(subject="本次运行",
+                         raw=note or "（本轮还没有失败结论；完整过程见下方实时日志）")
 
     def show_about(self) -> None:
         AboutDialog(self)
@@ -3838,7 +4153,8 @@ class App:
             except tk.TclError:
                 pass
         sig = f"{len(items)}|" + "|".join(
-            f"{i.get('status')}{i.get('new')}{i.get('have')}{i.get('latest')}" for i in items)
+            f"{i.get('status')}{i.get('new')}{i.get('have')}{i.get('latest')}{i.get('message')}"
+            for i in items)
         if sig == self.last_items_sig:
             return
         self.last_items_sig = sig
@@ -3847,13 +4163,18 @@ class App:
             status = str(row.get("status") or "ok")
             latest = int(row.get("latest") or 0)
             tag = STATUS_TAG.get(status)
+            # 出错行不能只写「失败」：把原文过一遍分类，变成「片源失效 · …」「磁盘写满 · …」，
+            # 用户扫一眼就知道下一步该干什么；完整原因和日志在「看详情 / 日志」里。
+            msg = row.get("message") or ""
+            if msg and status in ("error", "pending"):
+                msg = errinfo_mod.explain(msg)
             self.res_tree.insert("", "end", values=(
                 STATUS_TEXT.get(status, status),
                 row.get("name") or "",
                 f"{int(row.get('have') or 0)} 集" if row.get("have") else "—",
                 f"{latest} 集" if latest else "—",
                 row.get("new") or "",
-                row.get("message") or "",
+                msg,
             ), tags=(tag,) if tag else ())
         children = self.res_tree.get_children()
         if children:
@@ -6063,6 +6384,19 @@ def main() -> None:
                         help="打开时直接弹出设置窗口")
     parser.add_argument("--about", action="store_true",
                         help="打开时直接弹出关于窗口")
+    # ── 以下四个只给界面取证/回归用（不改任何数据，不为日常使用设计）
+    parser.add_argument("--dpi-scale", type=float, default=0.0,
+                        help="按 96dpi 的 N 倍设 tk scaling，模拟 100%%/125%%/150%% 屏")
+    parser.add_argument("--shot", default="",
+                        help="布局稳定后把本窗口存成 PNG（本进程 PrintWindow）再退出")
+    parser.add_argument("--shot-delay", type=int, default=1500,
+                        help="等多久再抓图/自检（毫秒），默认 1500")
+    parser.add_argument("--ui-selftest", default="",
+                        help="量一遍控件有没有被裁/互相压住，写 JSON 再退出")
+    parser.add_argument("--quit-after", type=float, default=0.0,
+                        help="N 秒后自动关窗退出（启停回归用，不等用户点）")
+    parser.add_argument("--invisible", action="store_true",
+                        help="把窗口设成全透明（回归/取证用：用户正在用电脑时不抢屏幕）")
     args, _unknown = parser.parse_known_args()
 
     enable_aumid()
@@ -6081,13 +6415,36 @@ def main() -> None:
 
     enable_dpi()
     root = tk.Tk()
+    if args.dpi_scale and args.dpi_scale > 0:
+        # 真机换系统 DPI 要注销，取证没法这么做：直接按 96dpi × N 设 tk scaling，
+        # 这正是 fit_scaling() 在 125%/150% 屏上会算出来的那个值，字体度量等价。
+        with contextlib.suppress(Exception):
+            root.tk.call("tk", "scaling", round(1.3333 * args.dpi_scale, 4))
     app = App(root, initial_tab=args.tab)
+    if args.invisible:
+        # 取证/回归专用：透明窗口仍然正常画、正常轮询，只是不占用户的屏幕
+        with contextlib.suppress(tk.TclError):
+            root.attributes("-alpha", 0.0)
     if args.wizard:
         root.after(200, lambda: WelcomeWizard(app))
     if args.settings:
         root.after(250, lambda: SettingsDialog(app))
     if args.about:
         root.after(250, lambda: AboutDialog(app))
+
+    if args.ui_selftest or args.shot:
+        def _finish() -> None:
+            if args.ui_selftest:
+                report = ui_selftest.scan(root)
+                report.update({"dpi_scale": args.dpi_scale or 1.0, "tab": args.tab,
+                               "scaling": ui_theme.scaling(root)})
+                ui_selftest.dump(report, args.ui_selftest)
+            if args.shot:
+                print(json.dumps(ui_selftest.capture(root, args.shot), ensure_ascii=False))
+            app.on_close()
+        root.after(max(300, int(args.shot_delay)), _finish)
+    if args.quit_after and args.quit_after > 0:
+        root.after(int(args.quit_after * 1000), app.on_close)
     root.mainloop()
 
 
