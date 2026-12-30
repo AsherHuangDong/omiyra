@@ -168,6 +168,13 @@ description: 使用与维护「己间 OMIYRA（原视频追更管家）」——
 - **集级账本**：`--rebuild-ledger` 只认 `logs\` 里还留着的合并记录，跑第二遍零变化（幂等，
   549 行 → 549 行）。一条账本都没有的条目用 `episodes.estimate_from_duration()`
   按集数均分补（`source='estimate'`、`verified=0`）——它只声称"有几集"，不许当逐集精确数据用。
+- **账本 ↔ 磁盘双向差集（v1.15.4）**：`--diff` 多出一节「A−B / B−A」。口径是
+  `episode.verified=1` 的记录才算「有文件依据」，`estimate` 行绝不参与文件差集（只单列），
+  否则同一部剧按集数均分的 N 行会被当成 N 个文件。磁盘侧只扫清单里出现过的 `output_dir`
+  （不递归，子目录是别条自己的 output_dir），跳过 `.part/.tmp/.building`。
+- **checksum 覆盖（v1.15.4）**：`--checksum-missing --limit N` 给 `file_record.checksum` 为空的
+  条目补 SHA-256，只补空值、算前算后都核对字节数，索引字节与实际不符就跳过不写。
+  默认不写库——不加这个参数，体检全程只读。
 - **按季拆条目：先改盘上文件名，再改清单**。`run_item` 在 `merged_file` 不存在时会按
   `剧名*` 在同目录兜底认底片；顺序反了，新加的第二季条目首轮合并会把第一季的大成片认成
   自己的底片（`有五个姐姐的我第一二季` 就是这么踩的：拆条后第一季 10/10「已是最新」、
