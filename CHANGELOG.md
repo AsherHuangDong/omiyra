@@ -1,5 +1,45 @@
 # 更新记录
 
+## 未发版（2026-12-31 · 不填频道的全局搜能往下翻页了，同时修掉它一直静默返回空结果）
+
+现象：清单条目没填频道时，追更报「全部会话里没搜到」，可同一句话用 tgsearch 命令行跑
+明明命中一堆——埋得深的剧也永远搜不到。
+
+根因两条，都得修：
+
+1. **搜索结果读不出来（静默失效）**。tgsearch 的 `-out` 是「证据包装」三段：
+   `# tgsearch-evidence v1` 头 / meta 一段 / payload 一段。`read_json()` 是裸 `json.load`，
+   碰上第一行注释就整体解析失败，被吞成 `{}` → `hits` 永远是空，界面只能报没搜到。
+   实测：CLI 跑 `-global -q 双生 -kind media` 命中 39 条，追更侧同一句返回 0 条。
+2. **只发一次搜索、没有游标**。旧调用固定一页、hits 封顶 100 条，`messages.searchGlobal`
+   的第一页常被几个高频刷屏频道占住，深埋的剧就是进不了视野。
+
+改法：
+
+- 新增 `_tg_read_out(path)`：跳过 `#` 行后从前往后找第一段能解析的对象（老格式裸 JSON 仍能读，
+  批量模式的 list 也能读）。`_tg_search_once` 与 `tg_prefetch_searches` 全部改走它，
+  **不要退回 `read_json`**；`tests\test_tg_read_out_wrapper.py` 把这件事钉成 7 项断言。
+- `_tg_search_once(chat, query, cfg, limit, timeout, pages=1, cursor="")`：透传 tgsearch 新增的
+  `-pages` / `-cursor`；不带这两个参数时命令行与旧版逐字一致（仍是直连、一次一页）。
+- `_tg_all_channels` 改成渐进续翻：第一轮只搜一页并核实频道；**只有「搜出来的频道核实后都没有
+  这部剧的集数」才按 `nextCursor` 再翻一轮**，默认最多 2 轮（设置项 `telegram_search_pages`，
+  1 = 关掉续翻，上限 4）。正常情况下仍是一次搜索就结束，不为翻页多付时间。
+
+证据（真机，下载器开着 → 只读快照，`meta.status=PARTIAL_SUCCESS`）：
+
+- tgsearch CLI：`-global -q 双生 -kind media -limit 100 -pages 2` → 39 条 / 2 页 / scanned 2400 /
+  total 11529 / `nextCursor=1798314621|3472522363|channel|3835748`；拿该游标续翻一批 50 条，
+  与上一批只重叠 1 条、游标继续推进（单页 11–13 秒）。
+- 追更侧：`_tg_all_channels("双生")` → 真识别出 10 个频道提过这部剧，核实前 4 个，12.7 秒；
+  修之前同一句 11.6 秒返回 0 个频道。
+- `_tg_all_channels("荒村客栈")` → 3.6 秒、total=0、无游标，不触发无意义续翻。
+- 逻辑单测 `.work\t_omiyra_paging2.py` 的三个场景（核实为空就续翻 / 核实命中就不翻 / 无游标单轮）
+  与读取自查 7 项全过；全量回归 `.work\run_all_192.ps1` 71 套通过
+  （`test_tg_batch.py` 原先用裸 `json.loads` 读包装文件，已改为 `_tg_read_out`；
+  顺带复测串行 19.3s / 2 路 7.2s / 3 路 5.5s，批量并发优势仍在）。
+
+版本号这次没动（仍 `1.15.12`）：要不要发 1.15.13 等用户点头。
+
 ## v1.15.12（2026-12-31 · 多集同时下：不再是"一集一集往下排"）
 
 现象：用户实机看下载列表，"还是一集一集的下载，并没有并行下载"。

@@ -877,6 +877,9 @@ def default_config() -> dict:
             # 单次最多等多久。命中里带整组相册，找集数够了；不用窗口翻历史。
             "telegram_search_limit": 100,
             "telegram_search_timeout": 60,
+            # 全局搜认不出频道时最多翻几页（1=只搜第一页即旧行为；2=默认）。
+            # 靠 tgsearch 的 nextCursor 续翻，翻一页只多一次请求，不扫历史。
+            "telegram_search_pages": 2,
             # 一次追更最多补几集：频道里一下放出几十集时别一口气拉满带宽，
             # 剩下的下一轮接着补（0=不限）
             "telegram_max_per_run": 5,
@@ -3034,7 +3037,7 @@ def tg_prefetch_searches(pairs: list[tuple[str, str]], cfg: dict,
             detail = (proc.stderr or proc.stdout or "").strip()[-200:]
             log(f"  批量频道搜索没给出结果（{detail or '无输出'}），改回逐条搜")
         return 0
-    rows = read_json(out, [])
+    rows = _tg_read_out(out)
     got = 0
     for row in rows if isinstance(rows, list) else []:
         if isinstance(row, dict) and row.get("ok") and isinstance(row.get("page"), dict):
@@ -3044,8 +3047,33 @@ def tg_prefetch_searches(pairs: list[tuple[str, str]], cfg: dict,
     return got
 
 
+def _tg_read_out(path: Path):
+    """读 tgsearch 的 `-out` 文件，拿到里面的 payload（dict 或 list）。
+
+    新版输出是「证据包装」三段：第一行 `# tgsearch-evidence v1`，接着一段 meta
+    JSON（status/readMode/warnings），最后才是 payload（hits/nextCursor/scanned…）。
+    直接 `json.load` 会整体解析失败，被 `read_json` 吞成空字典——表现为「搜到了
+    却显示没搜到」。老版本就是一个裸 JSON，也不能丢。所以：跳过 `#` 行，从前往后
+    找第一段能解析的对象（老格式在第 0 行命中；新格式第 0 行是 meta+payload 拼在
+    一起必然解析失败，落到第 1 行正好是 payload）。
+    """
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    lines = [ln for ln in raw.splitlines() if not ln.lstrip().startswith("#")]
+    for i in range(len(lines)):
+        try:
+            data = json.loads("\n".join(lines[i:]))
+        except Exception:      # noqa: BLE001
+            continue
+        if isinstance(data, (dict, list)):
+            return data
+    return {}
+
+
 def _tg_search_once(chat: str, query: str, cfg: dict, limit: int,
-                    timeout: int) -> dict:
+                    timeout: int, pages: int = 1, cursor: str = "") -> dict:
     exe = tgsearch_exe(cfg)
     if not exe.exists():
         raise RuntimeError(f"找不到频道搜索工具：{exe}")
@@ -3070,6 +3098,14 @@ def _tg_search_once(chat: str, query: str, cfg: dict, limit: int,
         # 该频道的剧本帖，所以「填了频道就能搜到」。
         cmd = [str(exe), "-global", "-q", query, "-kind", "media", "-limit", str(limit),
                "-timeout", str(timeout), "-out", str(out)]
+        # 可翻页（2026-12-31）：tgsearch 新版支持 -pages/-cursor。不带这两个参数时
+        # 仍是「一次一页 + 直连」，与原行为完全一致；带 cursor 时它接着上次的
+        # nextCursor（格式 rate|peerId|peerKind|offsetId）往下搜。目的是让埋得深
+        # 的剧不再只吃第一批 100 条。
+        if int(pages or 1) > 1:
+            cmd += ["-pages", str(int(pages))]
+        if str(cursor or "").strip():
+            cmd += ["-cursor", str(cursor).strip()]
     else:
         cmd = [str(exe), "-chat", ref, "-q", query, "-limit", str(limit),
                "-timeout", str(timeout), "-out", str(out)]
@@ -3093,7 +3129,7 @@ def _tg_search_once(chat: str, query: str, cfg: dict, limit: int,
                 "Telegram 会话库被下载器占用，这次没拿到快照（下载器可能正在写会话）。"
                 "稍后点「重试选中」即可；反复出现就先关掉下载器再检查")
         raise RuntimeError(f"频道搜索失败：{detail or '没有输出'}")
-    data = read_json(out, {})
+    data = _tg_read_out(out)
     if not isinstance(data, dict):
         raise RuntimeError("频道搜索返回的 JSON 格式不认识")
     return data
@@ -6090,23 +6126,52 @@ def _tg_all_channels(title: str, cfg: dict, say: Callable,
 
     返回按（正文剧名相似度、集数）排好序的频道表，每条带自己的 `eps` 集数表。
     全局搜索走 `-kind media`（v1.15.10），否则头部一页全是刷屏频道的文字/图片帖。
+
+    首屏认不出就续翻（2026-12-31）：tgsearch 返回 `nextCursor`，带它再搜就是接着往
+    下翻页，不再受第一页条数限制。只有「搜出来的频道核实后都没有这部剧的集数」才翻，
+    所以绝大多数条目仍是一次搜索就结束，多花的只是搜不到时的第二轮。默认最多 2 轮，
+    设置项 `telegram_search_pages` 可调 1（关掉续翻）到 4。
     """
     seeds = list(seeds or [])
-    if not seeds:
-        limit = max(10, min(100, int(cfg["settings"].get("telegram_search_limit") or 100)))
-        seconds = int(cfg["settings"].get("telegram_search_timeout") or 60)
-        queries = _tg_queries(title)[:2]
-        if not queries:
-            return []
-        with contextlib.suppress(Exception):
-            tg_prefetch_searches([("", q) for q in queries], cfg, say, jobs=2)
-        buckets: dict[int, dict] = {}
+    if seeds:
+        return _tg_probe_channels(seeds, title, cfg, say)
+    limit = max(10, min(100, int(cfg["settings"].get("telegram_search_limit") or 100)))
+    seconds = int(cfg["settings"].get("telegram_search_timeout") or 60)
+    queries = _tg_queries(title)[:2]
+    if not queries:
+        return []
+    max_pages = max(1, min(4, int(cfg["settings"].get("telegram_search_pages") or 2)))
+    with contextlib.suppress(Exception):
+        tg_prefetch_searches([("", q) for q in queries], cfg, say, jobs=2)
+
+    buckets: dict[int, dict] = {}
+    cursors: dict[str, str] = {q: "" for q in queries}
+    found: list[dict] = []
+    said_empty = False
+    failed = False
+    round_no = 0
+    while round_no < max_pages:
+        round_no += 1
+        searched = False
         for q in queries:
+            cursor = "" if round_no == 1 else cursors.get(q, "")
+            if round_no > 1 and not cursor:
+                continue
             try:
-                page = _tg_search("", q, cfg, limit, seconds)
+                if round_no == 1:
+                    page = _tg_search("", q, cfg, limit, seconds)
+                else:
+                    # 翻页结果不进内存缓存：缓存键是 (频道, 关键词)，续翻换页得绕开它，
+                    # 否则拿回的还是第一页。
+                    with _TGSEARCH_LOCK:
+                        page = _tg_search_once("", q, cfg, limit, seconds,
+                                               pages=1, cursor=cursor)
             except Exception as exc:      # noqa: BLE001
                 say(f"    全局搜「{q}」失败：{exc}")
+                failed = True
                 break
+            searched = True
+            cursors[q] = str(page.get("nextCursor") or "").strip()
             for hit in page.get("hits") or []:
                 if not isinstance(hit, dict):
                     continue
@@ -6121,12 +6186,33 @@ def _tg_all_channels(title: str, cfg: dict, say: Callable,
                                                 "title": str(hit.get("chatTitle") or ref),
                                                 "hits": 0})
                 slot["hits"] += 1
-        seeds = sorted(buckets.values(), key=lambda c: -int(c["hits"]))[:max(1, max_channels)]
-        if not seeds:
-            say(f"    全部会话里没搜到「{queries[0]}」")
-            return []
-        say(f"    全局搜到 {len(buckets)} 个频道提过这部剧，逐个核实前 {len(seeds)} 个…")
-    return _tg_probe_channels(seeds, title, cfg, say)
+        if not searched:
+            break
+        cand = sorted(buckets.values(), key=lambda c: -int(c["hits"]))[:max(1, max_channels)]
+        if not cand:
+            if not said_empty:
+                say(f"    全部会话里没搜到「{queries[0]}」")
+                said_empty = True
+        else:
+            if round_no == 1:
+                say(f"    全局搜到 {len(buckets)} 个频道提过这部剧，逐个核实前 {len(cand)} 个…")
+            found = _tg_probe_channels(cand, title, cfg, say)
+            if found:
+                return found
+            if round_no == 1:
+                say(f"    这 {len(cand)} 个频道都没有它的集数")
+        if not any(cursors.values()):
+            break
+        if round_no == 1:
+            say("    按游标往下多翻一页再核实…")
+    if not found and buckets and failed:
+        # 走到这里说明中途搜失败了：手里已有的频道还是核实一遍，别白丢。
+        found = _tg_probe_channels(
+            sorted(buckets.values(), key=lambda c: -int(c["hits"]))[:max(1, max_channels)],
+            title, cfg, say)
+    if not found and not said_empty:
+        say(f"    全部会话里没搜到「{queries[0]}」")
+    return found
 
 
 def _tg_merge_channel_eps(channels: list[dict]) -> dict[int, dict]:

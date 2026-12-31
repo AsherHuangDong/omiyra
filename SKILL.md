@@ -228,6 +228,15 @@ description: 使用与维护「己间 OMIYRA（原视频追更管家）」——
   整批被滤掉 → 界面报「全部会话里没搜到」；带 `-kind media` 后实测命中 20 条里
   视频文件 44 个，同一个词直接出候选。也别用 `-kind document`（全局 + document
   服务端直接 `scanned=0`）。单频道那条命令保持不带 `-kind`，别顺手改。
+  **读 `-out` 只能走 `_tg_read_out()`（2026-12-31）**：tgsearch 的输出是「证据包装」三段——
+  `# tgsearch-evidence v1` 头 / meta / payload。裸 `read_json`（`json.load`）会整体解析失败并被吞成
+  `{}`，实测现象是「CLI 命中 39 条，追更报全部会话里没搜到」。`_tg_search_once` 与
+  `tg_prefetch_searches` 都改走它了，`tests` 里 `tests\test_tg_read_out_wrapper.py` 把这条钉成 7 项断言。
+  **深埋的剧靠游标续翻**：`_tg_search_once(..., pages=, cursor=)` 透传 tgsearch 的 `-pages/-cursor`，
+  `_tg_all_channels` 只在「搜出来的频道核实后都没有这部剧的集数」时按 `nextCursor` 再翻一轮
+  （默认 2 轮，`telegram_search_pages` 可调 1–4）；别做成无条件多翻，正常条目仍是一次搜索就结束。
+  真机口径：`-global -q 双生 -kind media -limit 100 -pages 2` → 39 条 / total 11529 /
+  `nextCursor` 续翻一批 50 条只与上批重叠 1 条。
   下载必须**按频道分组**（`download_telegram`）：每个频道各自 subset + 各自数字 ID 各跑一次 tdl，
   下到独立暂存目录再按集收进素材目录——不同频道的消息 ID 会撞号，混在一个目录会串集；
   定名也不要再靠消息 ID 反查（改用 `_tg_last_files` 的「文件→集数」）。
