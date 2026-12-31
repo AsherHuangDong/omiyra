@@ -161,7 +161,12 @@ def _file_to(url: str, dest: Path) -> None:
 
 
 def download(item: dict, targets: list, cfg: dict, log=print, progress=None) -> list[Path]:
-    """按集下载素材，返回落盘路径（命名与真实源一致：`剧名-集数.mp4`）。"""
+    """按集下载素材，返回落盘路径（命名与真实源一致：`剧名-集数.mp4`）。
+
+    多集并行与真实源同一条路：`updater_core._download_episodes`（并行度取
+    `settings.episode_parallel`，失败不连坐，进度按集汇总）。这条源的存在意义
+    就是让 e2e 验证走和线上完全一样的下载/合并/入库代码，所以这里不另写一套。
+    """
     import updater_core as core  # noqa: PLC0415
 
     settings = cfg.get("settings") or {}
@@ -171,19 +176,14 @@ def download(item: dict, targets: list, cfg: dict, log=print, progress=None) -> 
     name = core.safe_name(str(item.get("name") or "未命名"))
     ffmpeg, _probe = core.ffmpeg_paths(cfg)
 
-    out: list[Path] = []
-    total = max(1, len(targets))
-    for pos, ep in enumerate(targets, 1):
+    def worker(ep, tick) -> Path:
         target = material_dir / f"{name}-{int(ep.index)}.mp4"
         if target.exists() and target.stat().st_size >= MEDIA_MIN_BYTES:
             log(f"  第 {ep.index} 集已在素材目录，跳过下载")
-            out.append(target)
-            if progress:
-                progress(pos / total, f"第 {ep.index} 集已存在")
-            continue
-        if progress:
-            progress((pos - 1) / total, f"第 {ep.index} 集 下载中")
-        log(f"  下载第 {ep.index} 集（{pos}/{total}）：{Path(urlsplit(ep.url).path).name}")
+            tick(1.0, f"第 {ep.index} 集已存在")
+            return target
+        tick(0.02, f"第 {ep.index} 集 下载中")
+        log(f"  下载第 {ep.index} 集：{Path(urlsplit(ep.url).path).name}")
         part = target.with_name(target.name + ".part")
         try:
             if ".m3u8" in urlsplit(ep.url).path.lower():
@@ -200,8 +200,9 @@ def download(item: dict, targets: list, cfg: dict, log=print, progress=None) -> 
             with contextlib.suppress(OSError):
                 if part.exists():
                     part.unlink()
-        out.append(target)
-        log(f"  第 {ep.index} 集完成：{target.name}（{core.human_size(target.stat().st_size)}）")
-        if progress:
-            progress(pos / total, f"第 {ep.index} 集完成")
-    return out
+        tick(1.0, f"第 {ep.index} 集完成")
+        log(f"  第 {ep.index} 集完成：{target.name}"
+            f"（{core.human_size(target.stat().st_size)}）")
+        return target
+
+    return core._download_episodes(item, targets, cfg, log, progress, worker, label="下载")

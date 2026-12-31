@@ -847,7 +847,12 @@ def default_config() -> dict:
             "use_nvenc": True,
             "delete_sources": True,
             "quality": "",
+            # 一集内部同时拉几个分片（连接数预算）。多集并行时按集数均分，
+            # 让总连接数大致不变：8 分片 ÷ 3 集 → 每集 2 路。
             "episode_jobs": 8,
+            # v1.15.12：一部剧里**同时下载几集**。以前这里是 1（一集接一集），
+            # 一部 20 集的剧等于排 20 次队；现在默认 3 路并行，仍是"下完再合并"。
+            "episode_parallel": DEFAULT_EPISODE_PARALLEL,
             # 剧集页并发：实测同一批 208 个地址，6 路 30 秒、12 路 9.5 秒、20 路 7.4 秒，
             # 12 路是「快」和「不给站点压力」的平衡点
             "detail_workers": 12,
@@ -875,6 +880,9 @@ def default_config() -> dict:
             # 一次追更最多补几集：频道里一下放出几十集时别一口气拉满带宽，
             # 剩下的下一轮接着补（0=不限）
             "telegram_max_per_run": 5,
+            # v1.15.12：tdl download 的 -l/--limit（同时下载几个文件，tdl 默认只有 2）。
+            # 一个频道一次放出 6 集时，这个值决定是两两走还是六路一起走。
+            "telegram_download_tasks": 4,
             "tgsearch_exe": str(TGSEARCH_EXE),
             "tdl_exe": str(TDL_EXE),
             "tdl_namespace": "default",
@@ -2194,6 +2202,123 @@ def _scaled_progress(progress, lo: float, hi: float):
     return cb
 
 
+DEFAULT_EPISODE_PARALLEL = 3
+EPISODE_PARALLEL_MAX = 8
+
+
+def episode_parallel(cfg: dict) -> int:
+    """同时下载几集（`settings.episode_parallel`，设置页「单剧下载并发」）。
+
+    以前这个位置是 1：一集接一集地下，一集内部虽然开了 8 个分片线程，但一部
+    20 集的剧就是 20 个来回，墙上时间几乎等于逐集相加。改成多集并行后，同一
+    部剧的几集同时下，瓶颈才回到带宽上。
+    """
+    try:
+        n = int((cfg.get("settings") or {}).get("episode_parallel") or 0)
+    except (TypeError, ValueError):
+        n = 0
+    if n <= 0:
+        n = DEFAULT_EPISODE_PARALLEL
+    return max(1, min(EPISODE_PARALLEL_MAX, n))
+
+
+def segment_jobs(cfg: dict, parallel: int = 1) -> int:
+    """一集内部同时拉几个分片（`settings.episode_jobs`，老设置项，语义不变）。
+
+    多集并行时按集数均分，让**总连接数**大致仍等于用户原来的设定——
+    否则 3 集并行 × 8 分片 = 24 条连接打同一个站，很容易换来 429。
+    """
+    try:
+        n = int((cfg.get("settings") or {}).get("episode_jobs") or 8)
+    except (TypeError, ValueError):
+        n = 8
+    n = max(1, min(32, n))
+    if parallel > 1:
+        n = max(2, n // max(1, parallel))
+    return n
+
+
+def _download_episodes(item: dict, targets: list[EpisodeRef], cfg: dict,
+                       log: Callable, progress: Optional[Callable],
+                       worker: Callable[[EpisodeRef, Callable], Path],
+                       label: str = "下载") -> list[Path]:
+    """按集并行跑 `worker(ep, tick)`，返回按集数排序的落盘路径。
+
+    - `worker` 自己判断这一集是不是已经在素材目录里（已存在就直接 tick(1.0)）；
+    - 进度 = 各集进度之和 / 集数，每一集自己的进度只增不减，所以总进度单调；
+    - **一集失败不连坐**：其余集继续跑完（已下好的文件留在磁盘上，下次直接复用），
+      最后才抛第一条错误。原来的写法是第 3 集失败就整批中断，第 4、5 集白等。
+    - 只有一条集数或并行度=1 时走串行，行为和改造前一致（细粒度百分比也保留）。
+    """
+    targets = [ep for ep in (targets or [])]
+    if not targets:
+        return []
+    total = len(targets)
+    parallel = min(total, episode_parallel(cfg))
+    lock = threading.Lock()
+    frac: dict[int, float] = {int(ep.index): 0.0 for ep in targets}
+    detail: dict[int, str] = {}
+    finished: list[int] = []
+    paths: dict[int, Path] = {}
+    errors: list[tuple[int, Exception]] = []
+    last_report = [0.0]
+
+    def report(idx: int, value: float, text: str = "", force: bool = False) -> None:
+        if progress is None:
+            return
+        with lock:
+            frac[idx] = max(frac[idx], max(0.0, min(1.0, float(value))))
+            if text:
+                detail[idx] = text
+            done_count = len(finished)
+            shown = detail.get(idx) or f"第 {idx} 集"
+            now = time.time()
+            if not force and now - last_report[0] < 0.15:
+                return
+            last_report[0] = now
+            value_total = sum(frac.values()) / total
+        progress(min(0.999, max(0.0, value_total)),
+                 f"{label} {done_count}/{total} 集：{shown}")
+
+    def run_one(ep: EpisodeRef) -> None:
+        idx = int(ep.index)
+
+        def tick(value: float, text: str = "") -> None:
+            report(idx, value, text)
+
+        try:
+            path = worker(ep, tick)
+        except Exception as exc:  # noqa: BLE001 —— 单集失败不该毁掉整批
+            with lock:
+                errors.append((idx, exc))
+            log(f"  ✗ 第 {idx} 集没成：{exc}")
+            return
+        if not path:
+            with lock:
+                errors.append((idx, RuntimeError(f"第 {idx} 集下载后没有生成文件")))
+            log(f"  ✗ 第 {idx} 集下载后没有生成文件")
+            return
+        with lock:
+            paths[idx] = Path(path)
+            finished.append(idx)
+            frac[idx] = 1.0
+        report(idx, 1.0, f"第 {idx} 集完成", force=True)
+
+    if parallel <= 1:
+        for ep in targets:
+            run_one(ep)
+    else:
+        log(f"  多集并行：{parallel} 路同时下载（单剧下载并发 = {parallel}，"
+            f"每集分片 {segment_jobs(cfg, parallel)} 路）")
+        with concurrent.futures.ThreadPoolExecutor(
+                max_workers=parallel, thread_name_prefix="epdl") as pool:
+            list(pool.map(run_one, targets))
+    if errors:
+        errors.sort(key=lambda pair: pair[0])
+        raise errors[0][1]
+    return [paths[int(ep.index)] for ep in sorted(targets, key=lambda ep: int(ep.index))]
+
+
 def download_youzi(item: dict, targets: list[EpisodeRef], cfg: dict,
                    log: Callable, progress: Optional[Callable] = None) -> list[Path]:
     if str(JUHE_DIR) not in sys.path:
@@ -2205,46 +2330,57 @@ def download_youzi(item: dict, targets: list[EpisodeRef], cfg: dict,
     material_dir.mkdir(parents=True, exist_ok=True)
     name = safe_name(item["name"])
     quality = str(settings.get("quality") or "")
-    jobs = int(settings.get("episode_jobs") or 8)
+    parallel = min(max(1, len(targets)), episode_parallel(cfg))
+    jobs = segment_jobs(cfg, parallel)
+    floor = int(settings.get("min_download_bytes") or 1024 * 1024)
 
     youzi_dl.logger = lambda msg="": log("  " + str(msg)) if str(msg).strip() else None
     # 分片进度默认直接写 sys.stdout：pythonw 下 stdout 是 None，会让下载线程直接报错。
-    # 这里接管 progress_hook，既避免写 stdout，也能把进度送进界面。
+    # 所以无论并行与否，progress_hook 都必须装一个。
+    # 它是**模块级全局**且回调不带集号：多集并行时根本分不清这次回调属于哪一集，
+    # 硬接上去只会让进度条来回跳，因此并行时挂空钩子、进度按"已完成集数"走。
     youzi_dl.stop_event.clear()
-    http = youzi_dl.Http(retries=4)
-    with contextlib.suppress(Exception):
-        youzi_dl.bootstrap_account(http)
+    if parallel > 1:
+        youzi_dl.progress_hook = lambda *a, **k: None
 
-    results: list[Path] = []
-    total = len(targets)
-    for pos, ep in enumerate(targets, 1):
-        last_pct = [-1]
-        share = 1.0 / max(1, total)
+    # 每个下载线程用自己的 Http：CookieJar/opener 不是线程安全的，共用一份会丢 cookie
+    # （站点直接 403）。线程内登录一次，后面这一集的所有分片复用。
+    tls = threading.local()
 
-        def on_part(done, count, bytes_done, speed, eta, pct, _pos=pos, _ep=ep):
-            if progress is None:
-                return
-            bucket = int(pct)
-            if bucket == last_pct[0] and bucket < 100:
-                return
-            last_pct[0] = bucket
-            progress(((_pos - 1) + pct / 100.0) * share,
-                     f"第 {_ep.index} 集下载 {pct:.0f}%  {human_size(bytes_done)}  {human_size(speed)}/s")
+    def http_of_thread():
+        http = getattr(tls, "http", None)
+        if http is None:
+            http = youzi_dl.Http(retries=4)
+            with contextlib.suppress(Exception):
+                youzi_dl.bootstrap_account(http)
+            tls.http = http
+        return http
 
-        youzi_dl.progress_hook = on_part
+    def worker(ep: EpisodeRef, tick: Callable) -> Path:
         target = material_dir / f"{name}-{ep.index}.mp4"
         if target.exists() and target.stat().st_size > 1024 * 1024:
             log(f"  第 {ep.index} 集已在素材目录，跳过下载")
-            results.append(target)
-            if progress:
-                progress(pos / total, f"第 {ep.index} 集已存在")
-            continue
-        log(f"  下载第 {ep.index} 集（{pos}/{total}）…")
-        if progress:
-            progress((pos - 1) / total, f"正在下载第 {ep.index} 集")
+            tick(1.0, f"第 {ep.index} 集已存在")
+            return target
+        if parallel <= 1:
+            # 单路时全局钩子就是给这一集用的，可以把分片百分比直接送到界面
+            last_pct = [-1]
+
+            def on_part(done, count, bytes_done, speed, eta, pct, _ep=ep):
+                bucket = int(pct)
+                if bucket == last_pct[0] and bucket < 100:
+                    return
+                last_pct[0] = bucket
+                tick(0.03 + 0.94 * (pct / 100.0),
+                     f"第 {_ep.index} 集 {pct:.0f}%  "
+                     f"{human_size(bytes_done)}  {human_size(speed)}/s")
+
+            youzi_dl.progress_hook = on_part
+        log(f"  下载第 {ep.index} 集…")
+        tick(0.03, f"第 {ep.index} 集解析地址")
         try:
             produced = youzi_dl.download_episode(
-                http, ep.url, str(material_dir), quality, jobs,
+                http_of_thread(), ep.url, str(material_dir), quality, jobs,
                 keep_parts=False, force=True,
             )
         except Exception as exc:  # noqa: BLE001
@@ -2256,17 +2392,15 @@ def download_youzi(item: dict, targets: list[EpisodeRef], cfg: dict,
             _move_into_place(produced_path, target)
         # P5 / T5.1：不再只看"大于 1MB"，而是走通用校验（存在/非零/可读/时长）。
         # 半截文件常常也超过 1MB，只有读不出时长或尾部读不到才算真失败。
-        floor = int(settings.get("min_download_bytes") or 1024 * 1024)
         check = _verify_output_file(target, cfg, log, require_duration=True, min_bytes=floor)
         if not check.get("ok"):
             raise RuntimeError(f"第 {ep.index} 集校验未通过：{check.get('detail') or check.get('status')}")
         size = target.stat().st_size
         _mark_material(target, item, "youzi")
         log(f"  第 {ep.index} 集完成：{target.name}（{human_size(size)}）")
-        results.append(target)
-        if progress:
-            progress(pos / total, f"第 {ep.index} 集完成")
-    return results
+        return target
+
+    return _download_episodes(item, targets, cfg, log, progress, worker, label="下载")
 
 
 # --------------------------------------------------------------------------
@@ -2587,38 +2721,31 @@ def download_by_spec(item: dict, targets: list[EpisodeRef], cfg: dict,
     material_dir.mkdir(parents=True, exist_ok=True)
     name = safe_name(item["name"])
     quality = str(settings.get("quality") or "")
-    jobs = int(settings.get("episode_jobs") or 8)
-    catalog = juhe_catalog()
+    parallel = min(max(1, len(targets)), episode_parallel(cfg))
+    jobs = segment_jobs(cfg, parallel)
 
-    results: list[Path] = []
-    total = max(1, len(targets))
-    for pos, ep in enumerate(targets, 1):
+    def worker(ep: EpisodeRef, tick: Callable) -> Path:
         target = material_dir / f"{name}-{ep.index}.mp4"
         if target.exists() and target.stat().st_size > 1024 * 1024:
             log(f"  第 {ep.index} 集已在素材目录，跳过下载")
-            results.append(target)
-            if progress:
-                progress(pos / total, f"第 {ep.index} 集已存在")
-            continue
+            tick(1.0, f"第 {ep.index} 集已存在")
+            return target
         log(f"  解析第 {ep.index} 集播放地址（{source_id}）…")
-        if progress:
-            progress((pos - 1) / total, f"正在解析第 {ep.index} 集地址")
+        tick(0.02, f"第 {ep.index} 集解析地址")
         episode = Episode(index=ep.index, name=ep.name, url=ep.url,
                           episode_id=ep.episode_id, locked=ep.locked,
                           duration=ep.duration)
+        # 每次解析用一个新的 CatalogService：它内部带 HTTP 会话，多集共用一个
+        # 在并发下会互相踩（cookie/session 状态不属于线程安全范畴）。
+        catalog = juhe_catalog()
         spec = catalog.resolve(source_id, episode, 0, quality)
         if not getattr(spec, "url", ""):
             raise RuntimeError(f"第 {ep.index} 集没有解析到播放地址")
-        lo = (pos - 1) / total
-        hi = pos / total
-        sub = _scaled_progress(progress, lo, hi)
 
-        def on_sub(fraction: float, text: str, _lo=lo, _hi=hi, _ep=ep) -> None:
-            if progress:
-                progress(_lo + (_hi - _lo) * max(0.0, min(1.0, fraction)),
-                         f"第 {_ep.index} 集 {text}")
+        def on_sub(fraction: float, text: str, _ep=ep) -> None:
+            tick(0.03 + 0.95 * max(0.0, min(1.0, fraction)), f"第 {_ep.index} 集 {text}")
 
-        log(f"  下载第 {ep.index} 集（{pos}/{total}）…")
+        log(f"  下载第 {ep.index} 集…")
         try:
             hls_download_to(spec, target, cfg, log, on_sub, jobs,
                             cache_key=f"{name}-{ep.index}",
@@ -2633,10 +2760,10 @@ def download_by_spec(item: dict, targets: list[EpisodeRef], cfg: dict,
         if size < 1024 * 1024:
             raise RuntimeError(f"第 {ep.index} 集文件过小（{human_size(size)}），可能下载不完整")
         log(f"  第 {ep.index} 集完成：{target.name}（{human_size(size)}）")
-        results.append(target)
-        if progress:
-            progress(pos / total, f"第 {ep.index} 集完成")
-    return results
+        tick(1.0, f"第 {ep.index} 集完成")
+        return target
+
+    return _download_episodes(item, targets, cfg, log, progress, worker, label="下载")
 
 
 def download_catalog(item: dict, targets: list[EpisodeRef], cfg: dict,
@@ -3774,6 +3901,15 @@ def download_telegram(item: dict, targets: list[dict], cfg: dict,
         groups.setdefault(key, []).append(m)
     fallback_id = item.get("tg_chat_id")
     log(f"  下载 {len(targets)} 个新视频（来自 {len(groups)} 个频道）…")
+    # tdl 的 -l/--limit 是「同时下载几个文件」（默认只有 2）。之前没传，
+    # 于是一个频道的 6 集还是两两往下走；现在按设置显式给值。
+    try:
+        tasks = int(settings.get("telegram_download_tasks") or 0)
+    except (TypeError, ValueError):
+        tasks = 0
+    if tasks <= 0:
+        tasks = 4
+    tasks = max(1, min(8, tasks))
 
     downloaded: list[Path] = []
     ep_of_file: dict[str, int] = {}
@@ -3794,9 +3930,12 @@ def download_telegram(item: dict, targets: list[dict], cfg: dict,
         stage.mkdir(parents=True, exist_ok=True)
         if progress:
             progress(0.05 + 0.85 * (gi - 1) / max(1, len(groups)),
-                     f"正在下载（第 {gi}/{len(groups)} 个频道，共 {len(group)} 集）")
+                     f"正在下载（第 {gi}/{len(groups)} 个频道，共 {len(group)} 集，"
+                     f"同时 {min(tasks, len(group))} 集）")
+        log(f"  {chat or '(未填)'}：{len(group)} 集，tdl 同时下 {min(tasks, len(group))} 集")
         dl_args = ["download", "-f", str(subset), "-d", str(stage),
-                   "--template", template, "--skip-same", "-i", "mp4,mkv,mov,m4v,ts,webm"]
+                   "--template", template, "--skip-same", "-i", "mp4,mkv,mov,m4v,ts,webm",
+                   "-l", str(min(tasks, len(group)))]
         proc = run_tdl(dl_args, cfg, timeout=3600)
         if proc.returncode != 0:
             # 失败就地重试一次：多半是 FLOOD_WAIT 或单条超时

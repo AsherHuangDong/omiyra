@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import threading
 import time
 from pathlib import Path
 from typing import Optional
@@ -24,6 +25,12 @@ from storage import database as db
 OUTPUT = "output"
 MATERIAL = "material"
 TEMP = "temp"
+
+# v1.15.12：多集并行下载时，几个下载线程会同时往受管清单里登记。
+# SQLite 同一时刻只允许一个写者，撞上就是 database is locked —— 登记失败虽然
+# 只是"少一条旁证"，但并发下丢登记会让"能不能覆盖同名文件"的判断变得不可预测。
+# 进程内先排个队，代价是几十毫秒，换的是清单一致性。
+_WRITE_LOCK = threading.RLock()
 
 
 def _path_key(path) -> str:
@@ -36,12 +43,13 @@ def mark(path, kind: str = OUTPUT, item_id: str = "", origin: str = "",
     if not path:
         return False
     try:
-        conn = db.open_db(db_path)
-        try:
-            db.mark_managed(conn, path, kind=kind, item_id=item_id, origin=origin,
-                            size_bytes=size_bytes)
-        finally:
-            conn.close()
+        with _WRITE_LOCK:
+            conn = db.open_db(db_path)
+            try:
+                db.mark_managed(conn, path, kind=kind, item_id=item_id, origin=origin,
+                                size_bytes=size_bytes)
+            finally:
+                conn.close()
         return True
     except Exception:  # noqa: BLE001  —— 登记失败只是少一条旁证
         return False

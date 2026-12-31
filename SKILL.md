@@ -174,6 +174,17 @@ description: 使用与维护「己间 OMIYRA（原视频追更管家）」——
   的 `run.failed` 即此口径）；只看 rc 会得到"假通过"。
 - **ffmpeg 输出名带 `.part` 必须显式 `-f mp4`**（v1.15.8）：从 `xxx.mp4.part` 猜不出封装器，
   报 `Error initializing the muxer … Invalid argument`。
+- **多集并行下载（v1.15.12）**：三条站点链路（柚子 / 通用片源 / 本机 HTTP）统一走
+  `updater_core._download_episodes(item, targets, cfg, log, progress, worker)`，
+  `worker(ep, tick)` 只负责"这一集"，并行度取 `settings.episode_parallel`
+  （设置页「单剧下载并发」，默认 3，上限 8）；`settings.episode_jobs` 仍是**一集内分片数**
+  （默认 8，多集并行时 `max(2, jobs // parallel)` 均分，保住总连接数）。
+  Telegram 侧是 `settings.telegram_download_tasks` → `tdl download -l N`（tdl 默认只有 2）。
+  并行的三个坑别踩回去：① `youzi_dl.progress_hook` 是模块级全局且不带集号，多集时只能挂
+  空钩子（进度按已完成集数），串行才给细粒度百分比；② 每个下载线程要自己的
+  `youzi_dl.Http`（CookieJar/opener 不线程安全，共用会 403）；③ `engine/managed.mark`
+  靠进程内 `_WRITE_LOCK` 串行化写 SQLite。语义：一集失败**不连坐**，其余跑完再抛第一条。
+  改这块必跑 `tests/test_v11512_episode_parallel.py`（含实测并发度与串行/并行墙上时间）。
 - **`--item` 只做条目级对账（v1.15.8）**：`record_verify` 写的 `file_record.asset_id` 为空，
   asset/file_record 的挂接要靠 `sync_assets_from_watchlist` + `reconcile_files`（界面同一路径），
   单独跑引擎不会有 `file_rows_on_disk`。
