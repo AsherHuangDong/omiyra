@@ -140,7 +140,7 @@ check(core._tg_locate_chat(item2, cfg, logs.append, item2["name"]) == "",
       "没有像的剧名时不该锁定任何频道")
 check(not item2.get("telegram_chat"), "没锁定就不该写 telegram_chat")
 
-# 6) 添加条目的候选：跨会话搜时每个会话各一条候选、带各自的频道
+# 6) 添加条目的候选：不限频道时**并成一条**，带全部来源频道（v1.15.11 起）
 core._TG_SEARCH_MEM.clear()
 core._tg_search = lambda chat, q, c, limit=100, timeout=120: page_of([
     make_hit(111, "chan_a", "A 频道", "《有五个姐姐的我第三季》第1集", eps=1, vid0=200),
@@ -148,12 +148,14 @@ core._tg_search = lambda chat, q, c, limit=100, timeout=120: page_of([
 ])
 say: list[str] = []
 cands = core._tg_search_candidates("", "有五个姐姐的我第三季", cfg, say.append)
-check(len(cands) == 2, f"两个会话应各出一条候选，实际 {len(cands)} 条")
-check({c["chat"] for c in cands} == {"t.me/chan_a", "t.me/chan_b"},
-      f"候选里的频道应各是各的，实际 {[c['chat'] for c in cands]}")
-check(cands[0]["latest"] >= cands[1]["latest"],
-      "候选应按（相似度、集数）排序，集数全的在前")
-check(all(c["chat_title"] for c in cands), "候选要带频道名，界面才好显示")
+check(len(cands) == 1, f"不限频道应并成 1 条候选，实际 {len(cands)} 条")
+one = cands[0]
+check(one["chat"] == "", f"合并候选不该锁死某个频道，实际 {one['chat']!r}")
+check(len(one.get("chats") or []) >= 2,
+      f"合并候选要带全部来源频道，实际 {one.get('chats')}")
+check(one["latest"] >= 3, f"合并后的集数应到 3 集，实际 {one['latest']}")
+check("频道合并" in str(one.get("chat_title") or ""), "候选名要写清是几个频道合并")
+check(all("第" in str(one.get("detail") or "") for _ in [0]), "详情要写各频道覆盖到第几集")
 
 # 7) 串季过滤：第 3 季的条目不能把第 2 季的集数算进来
 mixed = [
@@ -169,7 +171,7 @@ check(max(eps2) == 10, f"第二季仍应到 10 集，实际到 {max(eps2)}")
 eps3, _ = core._tg_parse_hits(mixed, "有五个姐姐的我")
 check(max(eps3) == 10, f"没写季号的条目仍按老行为取全部，实际到 {max(eps3)}")
 
-# 8) 整轮检查：空频道 → 先锁定频道，再走原单频道流程拿到「待补 N 集」
+# 8) 整轮检查：空频道 → 全局找频道 + 逐频道核实（不锁死某一个），并集出「待补 N 集」
 core._TG_SEARCH_MEM.clear()
 calls2: list[tuple[str, str]] = []
 
@@ -198,10 +200,13 @@ core._TG_SEARCH_MEM.clear()
 check(not res.error, f"整轮检查不该报错，实际：{res.error}")
 check(res.latest == 4, f"应认到第 4 集，实际 {res.latest}")
 check(len(res.new_messages) == 2, f"本地第 2 集之后应待补 2 集，实际 {len(res.new_messages)}")
-check(item3.get("telegram_chat") == "t.me/chan_b", "整轮检查后条目里应记住频道")
+check(item3.get("telegram_chat") == "",
+      f"不限频道就不该锁死某个频道，实际 {item3.get('telegram_chat')!r}")
+check([c.get("chat") for c in (item3.get("telegram_chats") or [])] == ["t.me/chan_b"],
+      f"应把核实过的来源频道记进条目，实际 {item3.get('telegram_chats')}")
 check(calls2 and calls2[0][0] == "", f"第一搜应是跨会话（空频道），实际 {calls2[:1]}")
 check(any(c[0] == "t.me/chan_b" for c in calls2),
-      f"锁定后应再在单频道里搜一次，实际 {calls2}")
+      f"认出频道后应再在单频道里核实集数，实际 {calls2}")
 
 print(f"通过 {ok} 项")
 if bad:

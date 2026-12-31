@@ -202,19 +202,26 @@ description: 使用与维护「己间 OMIYRA（原视频追更管家）」——
 - **回收站**：普通权限删不动 `$Recycle.Bin`（PermissionError），清理只能交给最高权限后台任务；非视频才删，别的视频一律留。
 - **不打手动按钮**：垃圾回收全自动，界面上不要放「清理垃圾」这类入口。
 - **Telegram 搜索多候选**：命中第一条就返回会让用户只看到一个候选；必须按剧名分组全列出来。
-- **频道可以留空**：条目的 `telegram_chat` 允许为空。为空时 `check_telegram()` 先调
-  `_tg_locate_chat()`：用 `tgsearch -global`（空 `-chat` 等价）在**全部会话**里搜，把命中按
-  `chatId` 分桶、每桶跑一遍「剧名 + 集数」解析，按（剧名相似度、最大集数、集数条数）挑一桶，
-  写回 `telegram_chat`（有用户名用 `t.me/<用户名>`，否则数字 ID）、`tg_chat_id`、
-  `telegram_chat_title`，再走原单频道流程。定位不出来就报错让用户填频道，**不要瞎锁一个**。
-  添加条目的候选在跨会话模式下**按会话各出一条**（`chat` 字段各是各的）。
+- **频道留空 = 不限频道（v1.15.11 起，别改回「锁一个频道」）**：条目的 `telegram_chat` 为空时，
+  `check_telegram()` 走 `_tg_channels_for_item()`：全局搜（`-kind media`）找出「哪些频道提过这部剧」，
+  再 `_tg_probe_channels()` 逐个频道核实集数（先 `tg_prefetch_searches` 批量预搜，取缓存，别 N×8 秒），
+  只留**确实属于该频道**的命中（`_tg_only_chat_hits`，防跨会话串剧），
+  最后 `_tg_merge_channel_eps()` 按集并成一张表、**每集记住来源频道**，
+  由 `_check_telegram_multi()` 报「N 个频道合并后到第 M 集（各频道覆盖…），本地第 K 集，待补 X 集」。
+  频道清单写回 `telegram_chats[]`（`{chat, chat_id, title}`），`telegram_chat` 保持空。
+  用户明确否决过「先锁一个主频道、只补缺集」的方案——别实现成那个。
+  添加条目的候选在跨会话模式下**并成一条**（`chat=""` + `chats[]`，`chat_title` 写「N 个频道合并」）。
   跨会话那条命令**必须带 `-kind media`**（v1.15.10 实测定下来的）：
   不带时服务端按频道热度混排，头部 100 条全是高频刷屏频道的文字/图片帖
   （实测命中 100 条里视频文件 0 个、正文含关键词 1 条），追更只认视频文件，
   整批被滤掉 → 界面报「全部会话里没搜到」；带 `-kind media` 后实测命中 20 条里
-  视频文件 44 个，同一个词直接出 3 条候选。也别用 `-kind document`（全局 + document
+  视频文件 44 个，同一个词直接出候选。也别用 `-kind document`（全局 + document
   服务端直接 `scanned=0`）。单频道那条命令保持不带 `-kind`，别顺手改。
-  改这块必跑 `tests/test_tg_global_media_filter.py`（19 项，不联网）。
+  下载必须**按频道分组**（`download_telegram`）：每个频道各自 subset + 各自数字 ID 各跑一次 tdl，
+  下到独立暂存目录再按集收进素材目录——不同频道的消息 ID 会撞号，混在一个目录会串集；
+  定名也不要再靠消息 ID 反查（改用 `_tg_last_files` 的「文件→集数」）。
+  改这块必跑 `tests/test_tg_global_media_filter.py`（20 项）、
+  `tests/test_v1150_global_search.py`（33 项）、`tests/test_v11511_tg_multi_channel.py`（26 项），都不联网。
 - **季号别串**：`_tg_group_hits()` 会剔掉「正文明写第 N 季、且与条目不同季」的命中（`_tg_season_ok`）。
   以前频道里第二季的 10 集会算进第三季的进度，第三季明明 3 集会显示 10 集。正文没写季号的仍放行。
   改这块必跑 `tests/test_v1150_global_search.py`。

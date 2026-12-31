@@ -3127,7 +3127,11 @@ class App:
                 alts = item.get("sources") or []
                 if alts:
                     kind = f"{kind} +{len(alts)}"
+            multi = [c for c in (item.get("telegram_chats") or []) if isinstance(c, dict)]
             source = item.get("url") or item.get("telegram_chat") or "（未填来源）"
+            if item.get("kind") == "telegram" and not item.get("telegram_chat") and multi:
+                # 不限频道：显示合并了几个频道，别显示成「未填来源」
+                source = f"不限频道（{len(multi)} 个频道合并）"
             if item.get("kind") == "telegram":
                 source = f"{source} · {item.get('match') or '全部视频'}"
             elif source.startswith("http"):
@@ -3290,7 +3294,8 @@ class App:
         if error:
             messagebox.showerror(APP_TITLE, f"自动匹配失败：{error}")
         else:
-            matched = sum(1 for i in self.cfg["items"] if i.get("url") or i.get("telegram_chat"))
+            matched = sum(1 for i in self.cfg["items"]
+                          if i.get("url") or i.get("telegram_chat") or i.get("telegram_chats"))
             messagebox.showinfo(APP_TITLE, f"自动匹配完成，当前共有 {matched} 条填好片源。")
 
     def _focus_item(self, item_id: str) -> None:
@@ -4693,12 +4698,16 @@ class ItemDialog:
                 f"这个链接是{core.SRC_LABELS.get(guess, guess)}的，"
                 f"来源已自动改成{core.SRC_LABELS.get(guess, guess)}。",
                 parent=self.win)
+        typed_chat = self.chat_var.get().strip() if kind == "telegram" else ""
         self.item.update({
             "name": name,
             "kind": kind,
             "url": url,
             "source_id": guess or self.item.get("source_id") or "youzi",
-            "telegram_chat": self.chat_var.get().strip() if kind == "telegram" else "",
+            "telegram_chat": typed_chat,
+            # 手动填了频道 = 锁定这一个频道，之前「不限频道」的合并清单要清掉；
+            # 留空则继续按「全部来源频道合并」去追（检查时会重新核实各频道）。
+            "telegram_chats": [] if typed_chat else (self.item.get("telegram_chats") or []),
             "match": self.match_var.get().strip() if kind == "telegram" else "",
             "season": season,
             "merged_file": merged,
@@ -4772,7 +4781,7 @@ class SmartAddDialog:
                                     values=(RES_JUHE, RES_TG, RES_AUTO))
         self.cbo_res.pack(side="left", padx=(8, 12))
         self.cbo_res.bind("<<ComboboxSelected>>", lambda e: self._on_res_change())
-        self.lbl_chat = ttk.Label(row2, text="频道（可留空）")
+        self.lbl_chat = ttk.Label(row2, text="频道（留空=所有频道合并）")
         self.var_chat = tk.StringVar(value="")
         self.ent_chat = ttk.Entry(row2, textvariable=self.var_chat)
 
@@ -5086,11 +5095,24 @@ class SmartAddDialog:
         item = core.new_item(title, enabled=True)
         if cand.get("kind") == "telegram":
             item["kind"] = "telegram"
-            item["telegram_chat"] = core.normalize_chat_ref(str(cand.get("chat") or ""))
-            origin = ("自选频道" if self.var_chat.get().strip() else "全部会话里搜到") \
-                if self._mode() == "telegram" else "已追频道里搜到"
-            item["note"] = (f"{origin}：{cand.get('chat_title') or cand.get('chat')}"
-                            f"｜频道里的标题：{cand.get('title')}")
+            chats = [c for c in (cand.get("chats") or []) if isinstance(c, dict)]
+            if chats and not str(cand.get("chat") or "").strip():
+                # 不限频道：条目只记「这部剧的全部来源频道」，不锁死某一个频道。
+                # 集数按并集算，下载时每一集回它自己的频道去取。
+                item["telegram_chat"] = ""
+                item["telegram_chats"] = [{"chat": core.normalize_chat_ref(c["chat"]),
+                                           "chat_id": int(c.get("chat_id") or 0),
+                                           "title": str(c.get("title") or c["chat"])}
+                                          for c in chats]
+                names = "、".join(str(c.get("title") or c.get("chat")) for c in chats)
+                origin = f"不限频道（{len(chats)} 个频道合并）"
+                item["note"] = f"{origin}：{names}｜频道里的标题：{cand.get('title')}"
+            else:
+                item["telegram_chat"] = core.normalize_chat_ref(str(cand.get("chat") or ""))
+                origin = ("自选频道" if self.var_chat.get().strip() else "全部会话里搜到") \
+                    if self._mode() == "telegram" else "已追频道里搜到"
+                item["note"] = (f"{origin}：{cand.get('chat_title') or cand.get('chat')}"
+                                f"｜频道里的标题：{cand.get('title')}")
         else:
             item["kind"] = "youzi"
             item["source_id"] = cand.get("source") or "youzi"

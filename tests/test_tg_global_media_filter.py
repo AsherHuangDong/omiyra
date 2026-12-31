@@ -173,13 +173,15 @@ finally:
 
 titles = {c["title"] for c in got}
 chats = {c["chat"] for c in got}
-check(len(got) == 2, f"两个频道应各出一条《双生》候选，实际 {len(got)} 条：{titles}")
+covered = {c["chat"] for c in (got[0].get("chats") or [])} if got else set()
+check(len(got) == 1, f"不限频道应并成 1 条《双生》候选，实际 {len(got)} 条：{titles}")
 check(titles == {"双生"}, f"候选剧名应都是《双生》，实际 {titles}")
-check(chats == {"t.me/hgdj798", "t.me/isqk99"},
-      f"候选应各自带频道，实际 {chats}")
+check(chats == {""}, f"合并候选不该锁死频道，实际 {chats}")
+check(covered == {"t.me/hgdj798", "t.me/isqk99"},
+      f"合并候选要带全部来源频道（无关频道不算），实际 {covered}")
 check(all(c["latest"] == 3 for c in got), f"集数应认到第 3 集，实际 {[c['latest'] for c in got]}")
 check(all(c["episodes"] >= 1 for c in got), "候选要带集数，界面才好显示")
-check(all("t.me/" in c["chat"] for c in got), "频道应反推成 t.me/用户名")
+check(all("t.me/" in c for c in covered), "频道应反推成 t.me/用户名")
 
 # 4) 单频道那条路不受影响：同一个页数据、填了频道照样出候选
 core._TG_SEARCH_MEM.clear()
