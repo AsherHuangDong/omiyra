@@ -2810,6 +2810,51 @@ def run_tdl(args: list[str], cfg: dict, timeout: int = 180) -> subprocess.Comple
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
+def dir_usage(path: Path) -> tuple[int, int]:
+    """一个目录里现有文件的总字节数与文件个数（用来量 tdl 正在往下写的进度）。"""
+    total = 0
+    count = 0
+    with contextlib.suppress(OSError):
+        for p in path.iterdir():
+            with contextlib.suppress(OSError):
+                if p.is_file():
+                    total += p.stat().st_size
+                    count += 1
+    return total, count
+
+
+def run_tdl_polled(args: list[str], cfg: dict, timeout: int,
+                   on_tick: Optional[Callable] = None,
+                   interval: float = 0.8) -> subprocess.CompletedProcess:
+    """跑一次 tdl，边跑边按固定间隔回报（给界面看进度）。
+
+    tdl 是阻塞的：一条 `download` 要跑几分钟，capture_output 期间什么都看不到，
+    界面进度条只能干停在起点——v1.15.14 起把它放工作线程，主线程每 0.8 秒
+    数一下暂存目录长了多少，下载过程中进度才会真的走。
+    超时/失败照样沿用 run_tdl 的语义（原异常原样回抛）。
+    """
+    box: dict = {}
+
+    def _worker() -> None:
+        try:
+            box["proc"] = run_tdl(args, cfg, timeout=timeout)
+        except BaseException as exc:      # noqa: BLE001 - 原样交给调用方
+            box["err"] = exc
+
+    worker = threading.Thread(target=_worker, daemon=True)
+    worker.start()
+    while True:
+        worker.join(interval)
+        if not worker.is_alive():
+            break
+        if on_tick is not None:
+            with contextlib.suppress(Exception):
+                on_tick()
+    if "err" in box:
+        raise box["err"]
+    return box["proc"]
+
+
 def tg_episode_of(filename: str) -> int:
     """从 Telegram 文件名里认集数。
 
@@ -4064,6 +4109,17 @@ def download_telegram(item: dict, targets: list[dict], cfg: dict,
     ep_of_file: dict[str, int] = {}
     done = 0
     total = len(targets)
+    # 进度只许往前走：按频道分组下载时，「这一组下完了 → 核对已落盘」的回报点会
+    # 落在下一组开跑之前，直接按各自区间算会出现条子往回缩一格。统一在这里夹一次。
+    top = [0.0]
+
+    def _report(frac: float, text: str = "") -> None:
+        if not progress:
+            return
+        frac = max(top[0], min(1.0, float(frac)))
+        top[0] = frac
+        progress(frac, text)
+
     for gi, (chat, group) in enumerate(groups.items(), 1):
         chat_id = chat_ids.get(chat) or (fallback_id if len(groups) == 1 else 0)
         if not (isinstance(chat_id, int) and chat_id):
@@ -4077,19 +4133,45 @@ def download_telegram(item: dict, targets: list[dict], cfg: dict,
         if stage.exists():
             shutil.rmtree(stage, ignore_errors=True)
         stage.mkdir(parents=True, exist_ok=True)
+        # 一个频道占整条进度条的一段：段内按「已落盘字节 / 这组预计总字节」走，
+        # 组与组之间再往前挪一段。预计总字节来自检查阶段认出的每条消息大小。
+        base = 0.05 + 0.85 * (gi - 1) / max(1, len(groups))
+        span = 0.85 / max(1, len(groups))
+        expected = sum(int(m.get("size") or 0) for m in group)
+        last_logged = [-1]
+
+        def _tick(gi: int = gi, group: list = group, base: float = base,
+                  span: float = span, expected: int = expected) -> None:
+            got, landed = dir_usage(stage)
+            if expected > 0:
+                frac = min(0.98, got / expected)
+                txt = (f"下载中（第 {gi}/{len(groups)} 个频道）："
+                       f"{human_size(got)} / 约 {human_size(expected)}"
+                       f"，{landed}/{len(group)} 个文件")
+            else:
+                frac = min(0.98, landed / max(1, len(group)))
+                txt = (f"下载中（第 {gi}/{len(groups)} 个频道）："
+                       f"{landed}/{len(group)} 个文件，{human_size(got)}")
+            if progress:
+                _report(base + span * frac, txt)
+            # 日志每 10% 留一条：没有 progress.json 时界面靠日志兜底也能看出在动
+            bucket = int(frac * 10)
+            if bucket > last_logged[0]:
+                last_logged[0] = bucket
+                log(f"    {txt}")
+
         if progress:
-            progress(0.05 + 0.85 * (gi - 1) / max(1, len(groups)),
-                     f"正在下载（第 {gi}/{len(groups)} 个频道，共 {len(group)} 集，"
-                     f"同时 {min(tasks, len(group))} 集）")
+            _report(base, f"正在下载（第 {gi}/{len(groups)} 个频道，共 {len(group)} 集，"
+                          f"同时 {min(tasks, len(group))} 集）")
         log(f"  {chat or '(未填)'}：{len(group)} 集，tdl 同时下 {min(tasks, len(group))} 集")
         dl_args = ["download", "-f", str(subset), "-d", str(stage),
                    "--template", template, "--skip-same", "-i", "mp4,mkv,mov,m4v,ts,webm",
                    "-l", str(min(tasks, len(group)))]
-        proc = run_tdl(dl_args, cfg, timeout=3600)
+        proc = run_tdl_polled(dl_args, cfg, timeout=3600, on_tick=_tick)
         if proc.returncode != 0:
             # 失败就地重试一次：多半是 FLOOD_WAIT 或单条超时
             log("  第一次没下成功，原地再试一次…")
-            proc = run_tdl(dl_args, cfg, timeout=3600)
+            proc = run_tdl_polled(dl_args, cfg, timeout=3600, on_tick=_tick)
         if proc.returncode != 0:
             raw = (proc.stderr or proc.stdout or "").strip()
             line = next((ln.strip() for ln in raw.splitlines() if ln.strip()), "")
@@ -4109,8 +4191,7 @@ def download_telegram(item: dict, targets: list[dict], cfg: dict,
             ep = int(target.get("ep") or 0)
             done += 1
             if progress:
-                progress(0.05 + 0.9 * done / max(1, total),
-                         f"已核对 {done}/{total} 集")
+                _report(0.05 + 0.9 * done / max(1, total), f"已核对 {done}/{total} 集")
             path = by_id.get(mid)
             if not path or path.stat().st_size <= 1024 * 1024:
                 log(f"    第 {ep or '?'} 集没落到文件（{chat or '频道'}），这集留到下次")
@@ -4145,7 +4226,7 @@ def download_telegram(item: dict, targets: list[dict], cfg: dict,
     # 不再靠消息 ID 反查集数。
     item["_tg_last_files"] = [[str(p), int(ep_of_file.get(str(p), 0))] for p in downloaded]
     if progress:
-        progress(1.0, "下载完成")
+        _report(1.0, "下载完成")
     return downloaded
 
 
@@ -5234,12 +5315,11 @@ def run_item(item: dict, cfg: dict, state: dict, log: Callable,
         last_seen = int(item.get("last_message_id") or 0)
         newest = int(getattr(check, "latest_msg", 0) or 0) or last_seen
         if not last_seen and not have:
+            # v1.15.14：以前这里只记一条基线就返回，用户第一次点「开始追更」一个文件都不下，
+            # 非得再点一次才动。首次添加就按剧集本身补（和网页源 have=0 时同一个口径），
+            # 只补认得出集数的那条连续链，认不出集数的视频照旧不碰（下面的集数判定会拦）。
             item["last_message_id"] = newest
-            item["last_result"] = check.note
-            record.update({"last_check": item["last_check"], "last_result": check.note})
-            result.update(message="已记录频道基线，下次检查开始追新")
-            log("  首次检查：已记录基线，不补下历史文件")
-            return _finish(result)
+            log("  首次追更：从频道里认得出的集数开始补（认不出的视频不动）")
         if not int(getattr(check, "latest", 0) or 0):
             # 集数都认不出来：如实报，别把整频道的视频当成这部剧的新集
             item["last_result"] = check.note
