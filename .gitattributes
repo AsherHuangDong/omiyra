@@ -1,0 +1,6 @@
+# 契约样本按字节保真：不许做换行/编码归一化。
+# 依据：tests/test_tg_contract_a001.py 第一条断言就核 sha256
+#   e62b3d74305d78541dcfb21854851ab58e0ad91dd7071db6b5f5e110fd65d2e9
+# 与 TM-02 交付的 D:\tools\manager\platform\contracts\tgsearch-pages-sample.txt 一致。
+# 若 checkout 时被 CRLF 改写，样本就不再是上游原件，断言会失效（换台机器 clone 才炸）。
+tests/fixtures/** -text
