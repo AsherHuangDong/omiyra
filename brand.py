@@ -19,7 +19,10 @@ SLOGAN_EN = "A SPACE OF YOUR OWN."
 # 版本号：这里是唯一来源（关于页、日志头都读它）。
 # 发布时还要同步改 `packaging/version_info.txt` 里的 FileVersion/ProductVersion——
 # 那是 PyInstaller 写进 exe 资源的东西，运行时读不到，所以只能两处一起改。
-VERSION = "1.15.12"
+# v1.15.13（2027-01-01）：只升版本元数据，不改行为；一致性由
+# `tests/test_version_consistency.py` 钉住（brand.VERSION / version_info 两组串 + 数字元组 /
+# CHANGELOG 顶部条目），谁漏一处就当场红。
+VERSION = "1.15.13"
 
 # 计划任务名：每日追更 / 每小时回收站清理
 TASK_NAME = "OMIYRA"
