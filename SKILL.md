@@ -18,7 +18,7 @@ description: 使用与维护「己间 OMIYRA（原视频追更管家）」——
 
 核心承诺：**合并后的成片位置不变、命名不变、不产生副本**。
 
-当前版本 **1.15.14**（`brand.py` 的 `VERSION`，与 `packaging\version_info.txt` 同步）；GitHub Release 已挂 `OMIYRA.exe` + `.sha256`（v1.15.14：40,022,196 B / SHA256 `4c54bbff…80901b`，构建 2027-01-02 06:49:55）。1.15.14 的 `dist-onefile\OMIYRA.exe` 是本机新打包产物，装机版仍按验收单不动。
+当前版本 **1.15.15**（`brand.py` 的 `VERSION`，与 `packaging\version_info.txt` 同步）；GitHub Release 已挂 `OMIYRA.exe` + `.sha256`（v1.15.15：40,031,480 B / SHA256 `611b620c…543f97`，构建 2027-01-02 07:42:08）。1.15.15 的 `dist-onefile\OMIYRA.exe` 是本机新打包产物，装机版仍按验收单不动。
 
 ## 固定环境（动手前先 `Test-Path` 核对）
 
@@ -255,6 +255,17 @@ description: 使用与维护「己间 OMIYRA（原视频追更管家）」——
   **放宽匹配必须同时收紧边界**：短名 <4 字不放宽（「妈妈」会串剧）、插字 >6 个不认（广告号长文案）。
   认不出时 `_tg_locate_chat(hint=...)` 会回填「正文里的剧名是 X（在 Y 频道）」拼进错误说明，别再只报一句没认出。
   改这块必跑 `tests/test_v1153_telegram_alias.py` + `tests/test_v1150_global_search.py`。
+- **双侧比数：影库和 Telegram 谁新用谁（v1.15.15，别退回「kind 是唯一身份」）**：`kind` 现在只表示
+  「这一轮用哪一侧取片」，另一侧身份存在 `item["alt"]`（`{"catalog": …, "telegram": …}`）。
+  `activate_side()` 切侧时把 `last_message_id` / `sources` 整组跟着走，并清掉另一侧专有字段
+  （切到 Telegram 后条目本体不许还挂着 url；「频道留空＝不限频道」用 `alt.telegram.unlimited` 记住）。
+  `race_sides()` 每轮两侧各出一份集数，按「本地下一集谁真有 → 最新集数 → 沿用上次那侧」选
+  （`side_signal()` / `pick_newest()`），赢的一侧整轮取片；快照写 `item["source_race"]`，
+  界面「详情 / 日志」用 `race_line()` 显示同一句话。认对面走 `discover_side()`：影库 ≥0.95、
+  Telegram ≥0.86，还要 `_season_ok` 与 `same_edition` 都过（认错版本比不认更糟），找不到就按
+  `settings.alt_lookup_hours` 退避，**绝不自动加入频道**；本侧检查报错时切另一侧再试一次
+  （`✓ 改用…`），两侧都不行才报错。开关 `settings.source_race`（关掉＝完全旧行为）。
+  这一版是**整轮单侧取片**，集级拼接不在其中。改这块必跑 `tests/test_v11515_source_race.py`（54 项）。
 - **bbolt 独占**：两个 `tgsearch` 进程同时开会都超时；并发只能靠 `-batch -jobs` 在进程内做。
   **别把 `D:\tools\telegram-downloader\bin\tgsearch.exe` 换回旧版**：2026-12-28 起新版在会话库被占用时会
   自动改用只读快照（stderr 会有一行「会话库被其它进程占用，改用只读快照继续」），旧版会 `open bolt: timeout`。

@@ -886,6 +886,12 @@ def default_config() -> dict:
             # v1.15.12：tdl download 的 -l/--limit（同时下载几个文件，tdl 默认只有 2）。
             # 一个频道一次放出 6 集时，这个值决定是两两走还是六路一起走。
             "telegram_download_tasks": 4,
+            # v1.15.15：同一部剧在影库和 Telegram 两边都可能不是最新，双侧比数后
+            # 用「更能补」的那一侧取片。关掉就退回旧行为：只看条目自己那一侧。
+            "source_race": True,
+            # 另一侧还没绑身份时，隔多久允许再搜一次同剧（Telegram 全局搜一次几秒，
+            # 每轮都搜受不了；0=每次都试）
+            "alt_lookup_hours": 12,
             "tgsearch_exe": str(TGSEARCH_EXE),
             "tdl_exe": str(TDL_EXE),
             "tdl_namespace": "default",
@@ -1231,6 +1237,12 @@ def new_item(name: str, **kw) -> dict:
         # [{"chat": "t.me/x", "chat_id": -100…, "title": "频道名"}]，检查/下载按集并集
         "telegram_chats": [],
         "last_message_id": 0,
+        # v1.15.15：另一侧的身份（同一部剧影库和 Telegram 都有时，谁有更新用谁）。
+        # {"catalog": {...}, "telegram": {...}}；source_race 是每轮比数的快照，供界面/排查看
+        "alt": {},
+        "alt_lookup": {},
+        "source_race": {},
+        "side_used_at": "",
         "last_check": "",
         "last_result": "",
         "note": "",
@@ -1426,7 +1438,9 @@ def reconcile_items(cfg: dict, library: Optional[Path] = None,
 
 
 CARRY_FIELDS = ("url", "source_id", "source_title", "sources", "sources_at", "match",
-                "telegram_chat", "last_message_id", "season", "note", "last_result")
+                "telegram_chat", "last_message_id", "season", "note", "last_result",
+                # v1.15.15 双侧比数的产物：合并重复条目时别把对面身份丢掉
+                "alt", "alt_lookup", "source_race")
 
 
 def same_edition(a: str, b: str, a_season: int = 0, b_season: int = 0) -> bool:
@@ -1813,6 +1827,361 @@ def fix_item_source(item: dict) -> str:
     item["sources"] = []          # 候选池是按源缓存的，源换了要重新找
     item["sources_at"] = ""
     return want
+
+
+# --------------------------------------------------------------------------
+# 双侧比数（v1.15.15）：同一部剧影库和 Telegram 都可能不是最新，谁更能补用谁
+#
+# 以前 `kind` 是条目的「唯一身份」：是 Telegram 就永远只查频道，是影库就永远只查页面，
+# 两边各查各的、从不比。于是「影库停在第 12 集、频道已经放到第 15 集」这种常见情况，
+# 条目会一直停在 12 集。现在 `kind` 只是「这次用哪一侧取片」，另一侧的身份存在
+# `item["alt"]` 里（`{"catalog": {...}, "telegram": {...}}`），每轮两边各出一份集数再比。
+# --------------------------------------------------------------------------
+SIDE_LABELS = {"catalog": "聚合影库", "telegram": "Telegram"}
+SIDES = ("catalog", "telegram")
+# 每一侧的身份字段：切侧时这两组字段整组搬进/搬出 item["alt"]，旧字段语义不变（旧版本读到 alt 直接忽略）
+SIDE_FIELDS = {
+    "catalog": ("source_id", "url", "source_title", "sources", "sources_at"),
+    "telegram": ("telegram_chat", "telegram_chats", "tg_chat_id", "last_message_id", "match"),
+}
+SIDE_BLANK = {
+    "catalog": {"source_id": "youzi", "url": "", "source_title": "", "sources": [],
+                "sources_at": ""},
+    "telegram": {"telegram_chat": "", "telegram_chats": [], "tg_chat_id": None,
+                 "last_message_id": 0, "match": ""},
+}
+# Telegram 侧认剧名的门槛：比影库的 0.95 松一点（频道正文常写简称/带表情），
+# 但低于这个值就别把别的剧绑进来
+TG_BIND_SCORE = 0.86
+# 两侧共用的字段（切侧时不跟着清空）：match 是「剧名匹配方式」，两边都要用
+_SHARED_SIDE_FIELDS = frozenset({"match"})
+
+
+def side_of(item: dict) -> str:
+    """条目现在用的是哪一侧。"""
+    return "telegram" if item.get("kind") == "telegram" else "catalog"
+
+
+def other_side(side: str) -> str:
+    return "telegram" if side == "catalog" else "catalog"
+
+
+def _alt_slot(item: dict) -> dict:
+    alt = item.get("alt")
+    if not isinstance(alt, dict):
+        alt = item["alt"] = {}
+    return alt
+
+
+def alt_of(item: dict, side: str) -> dict:
+    row = _alt_slot(item).get(side)
+    return row if isinstance(row, dict) else {}
+
+
+def side_ready(item: dict, side: str) -> bool:
+    """这一侧有没有「能去查」的身份。
+
+    正在用的那一侧一定算就绪（它就是条目的本来身份，有问题让它自己的检查去报错）；
+    另一侧的身份在 item["alt"] 里，得先绑上：影库要有剧集页地址，
+    Telegram 要有频道（频道留空=不限频道，那不算「已经认出这部剧」）。
+    """
+    if side_of(item) == side:
+        return True
+    row = alt_of(item, side)
+    if side == "telegram":
+        return (bool(str(item.get("telegram_chat") or "").strip())
+                or bool(item.get("telegram_chats"))
+                or bool(str(row.get("telegram_chat") or "").strip())
+                or bool(row.get("telegram_chats"))
+                or bool(row.get("unlimited")))
+    return bool(str(item.get("url") or "").strip() or str(row.get("url") or "").strip())
+
+
+def stash_side(item: dict, side: str) -> None:
+    """把当前这一侧的身份写进 item["alt"][side]（不动 item 本体）。"""
+    row = {k: item.get(k) for k in SIDE_FIELDS[side]}
+    if side == "telegram":
+        # 「频道留空＝不限频道」也是合法身份：切走再切回来时要认得出来，
+        # 否则这种条目一旦切到影库侧就再也回不去 Telegram
+        row["unlimited"] = not (str(item.get("telegram_chat") or "").strip()
+                                or item.get("telegram_chats"))
+    _alt_slot(item)[side] = row
+
+
+def activate_side(item: dict, side: str) -> bool:
+    """把条目切到 side：正在用的一侧收进 alt，side 的身份从 alt 取回。
+
+    返回是否真的换了侧。只在 side 已绑好身份时才有意义（调用方先判 side_ready）；
+    切来切去是无损的——`last_message_id` / `sources` 这些会跟着各自那一侧走，
+    所以来回换不会让 Telegram 基线归零、也不会丢掉影库的候选源。
+    """
+    cur = side_of(item)
+    stash_side(item, cur)
+    if cur == side:
+        return False
+    load = {**SIDE_BLANK[side], **alt_of(item, side)}
+    for key in SIDE_FIELDS[side]:
+        item[key] = load.get(key)
+    # 另一侧专有的字段要清干净：切到 Telegram 后条目上不该还挂着影库链接，
+    # 否则检查缓存键、候选源刷新这些都会拿着过期的对面身份干活（match 两侧共用，不清）
+    other = other_side(side)
+    for key in SIDE_FIELDS[other]:
+        if key in SIDE_FIELDS[side] or key in _SHARED_SIDE_FIELDS:
+            continue
+        item[key] = SIDE_BLANK[other].get(key)
+    item["kind"] = "telegram" if side == "telegram" else "youzi"
+    item["side_used_at"] = now_text()
+    return True
+
+
+def _alt_lookup_due(item: dict, side: str, cfg: Optional[dict]) -> bool:
+    """这一侧隔了够久没找过才允许再找（找不到就每轮都搜一遍，成本受不了）。"""
+    try:
+        hours = float((cfg or {}).get("settings", {}).get("alt_lookup_hours", 12) or 0)
+    except (TypeError, ValueError):
+        hours = 12.0
+    if hours <= 0:
+        return True
+    seen = item.get("alt_lookup")
+    last = float((seen or {}).get(side) or 0) if isinstance(seen, dict) else 0.0
+    return (time.time() - last) >= hours * 3600
+
+
+def _mark_alt_lookup(item: dict, side: str) -> None:
+    seen = item.get("alt_lookup")
+    if not isinstance(seen, dict):
+        seen = item["alt_lookup"] = {}
+    seen[side] = time.time()
+
+
+def discover_side(item: dict, side: str, cfg: dict,
+                  log: Optional[Callable] = None) -> bool:
+    """给条目补上另一侧的身份：同一部剧在影库叫什么、在 Telegram 哪个频道。
+
+    只在「要用这一侧了却还没身份」时找一次，找到记进 alt；找不到返回 False，
+    过 `settings.alt_lookup_hours` 小时再试。只收季号对得上、集数认得出的候选，
+    绝不自动加入频道（Telegram 侧只记频道引用）。
+    """
+    say = log or (lambda _m: None)
+    _mark_alt_lookup(item, side)
+    orig = str(item.get("name") or "")
+    name = str(strip_season(orig) or orig).strip()
+    if not name:
+        return False
+    want_season = int(item.get("season") or 0)
+
+    if side == "catalog":
+        try:
+            catalog = juhe_catalog()
+        except Exception:            # noqa: BLE001 - 影库不可用就当没找到
+            return False
+        best: Optional[dict] = None
+        for query in match_queries(name):
+            try:
+                pages = catalog.search_all(query)
+            except Exception:        # noqa: BLE001
+                continue
+            for source, page, error in pages:
+                if error:
+                    continue
+                for section in page.sections:
+                    for entry in section.items:
+                        if score_title(name, entry.title) < 0.95:
+                            continue
+                        # 同一部剧的别的版本（「2018版」对「2048版」、第二季对第一季）不许绑：
+                        # 自动认对面没人复核，认错就是把别人的片子合进他的成片
+                        if not same_edition(orig, entry.title, want_season, want_season):
+                            continue
+                        url = normalize_series_url(entry.url)
+                        if not url:
+                            continue
+                        try:
+                            detail = _cached_detail(catalog, source.id, url)
+                        except Exception:      # noqa: BLE001
+                            continue
+                        season, season_name, episodes = _episodes_of(detail, want_season)
+                        if season is None or not episodes:
+                            continue
+                        if not _season_ok(season_name, want_season):
+                            continue
+                        cand = {
+                            "source_id": source.id, "url": url,
+                            "source_title": entry.title, "sources": [], "sources_at": "",
+                            "latest": episodes[-1].index, "at": now_text(),
+                        }
+                        if best is None or cand["latest"] > int(best.get("latest") or 0):
+                            best = cand
+            if best is not None:
+                break
+        if not best:
+            say(f"  影库里没找到「{name}」的同剧页")
+            return False
+        _alt_slot(item)["catalog"] = best
+        say(f"  影库侧认出来了：{SRC_LABELS.get(best['source_id'], best['source_id'])}"
+            f"「{best['source_title']}」到第 {best['latest']} 集")
+        return True
+
+    # Telegram 侧：走统一搜索（频道留空=不限频道，会把多个频道按集并成一条）
+    if not tgsearch_exe(cfg).exists():
+        say("  没找到频道搜索工具，跳过 Telegram 侧的认剧")
+        return False
+    try:
+        cands = _tg_search_candidates("", name, cfg, say, max_candidates=3)
+    except Exception as exc:         # noqa: BLE001
+        say(f"  在 Telegram 里搜不了：{exc}")
+        return False
+    for cand in cands:
+        if float(cand.get("score") or 0) < TG_BIND_SCORE:
+            continue
+        if not _tg_season_ok(str(cand.get("title") or ""), want_season):
+            continue
+        # 同上：认错版本比不认更糟（「…黄果版」和正版在频道里长得几乎一样）
+        if not same_edition(orig, str(cand.get("title") or ""), want_season, want_season):
+            continue
+        latest = int(cand.get("latest") or 0)
+        if latest <= 0:
+            continue
+        chats = [c for c in (cand.get("chats") or []) if isinstance(c, dict) and c.get("chat")]
+        if chats and not str(cand.get("chat") or "").strip():
+            row = {"telegram_chat": "", "telegram_chats": [
+                {"chat": normalize_chat_ref(str(c["chat"])),
+                 "chat_id": int(c.get("chat_id") or 0),
+                 "title": str(c.get("title") or c["chat"])} for c in chats],
+                "tg_chat_id": None}
+        else:
+            ref = normalize_chat_ref(str(cand.get("chat") or ""))
+            if not ref:
+                continue
+            row = {"telegram_chat": ref, "telegram_chats": [],
+                   "tg_chat_id": int(cand.get("chat_id") or 0) or None}
+        row.update({"last_message_id": 0, "match": "", "latest": latest,
+                    "title": str(cand.get("title") or ""), "at": now_text()})
+        _alt_slot(item)["telegram"] = row
+        say(f"  Telegram 侧认出来了：{row.get('title') or name}"
+            f"（{cand.get('chat_title') or '已追频道'}）到第 {latest} 集")
+        return True
+    say(f"  Telegram 里没找到「{name}」的同剧")
+    return False
+
+
+def side_signal(check: "CheckResult", side: str, have: int) -> dict:
+    """这一侧给到的两个数：最新到第几集、本地下一集在这一侧有没有（能不能下）。"""
+    latest = int(getattr(check, "latest", 0) or 0)
+    want = int(have or 0) + 1
+    nxt = False
+    if side == "catalog":
+        for ep in (getattr(check, "episodes", None) or []):
+            if int(getattr(ep, "index", 0) or 0) == want:
+                nxt = not bool(getattr(ep, "locked", False))
+                break
+    elif want in {int(m.get("ep") or 0) for m in (getattr(check, "new_messages", None) or [])}:
+        # Telegram 的 new_messages 是「本地之后」那一批，里面有第 want 集就能接着补
+        nxt = True
+    return {"side": side, "latest": latest, "next": nxt}
+
+
+def pick_newest(cands: list, prefer: str) -> dict:
+    """两侧里挑一个用。
+
+    先看「本地下一集谁真的有」——latest 再大，缺了本地那一集也补不动，用它会一直停在
+    缺口前（那才是真的假最新）；都有或都没有才比最新集数；全平沿用上次那侧，避免来回切。
+    """
+    return sorted(cands, key=lambda c: (
+        0 if c.get("next") else 1,
+        -int(c.get("latest") or 0),
+        0 if c.get("side") == prefer else 1,
+    ))[0]
+
+
+def check_side(item: dict, side: str, cfg: dict, log: Callable,
+               progress: Optional[Callable] = None) -> CheckResult:
+    """查某一侧（没身份就先找一次，再切过去）。返回这一侧的检查结果。"""
+    label = SIDE_LABELS.get(side, side)
+    if side_of(item) != side:
+        if not side_ready(item, side):
+            log(f"  {label} 侧还没有这部剧的地址，先找一次…")
+            if not discover_side(item, side, cfg, log):
+                return CheckResult(error=f"{label} 侧没有这部剧的可追地址")
+        activate_side(item, side)
+    if side == "telegram":
+        return _tg_check_cached(item, cfg, log, progress)
+    return check_catalog(item, cfg, log)
+
+
+def _race_enabled(cfg: dict) -> bool:
+    return bool((cfg.get("settings") or {}).get("source_race", True))
+
+
+def race_sides(item: dict, cfg: dict, log: Callable, have: int,
+               check: "CheckResult", side: str) -> Optional[dict]:
+    """双侧比数：把另一侧也查一次，谁更能补就用谁。不改判断就返回 None。
+
+    成本控制：另一侧还没绑身份时，只有「本侧这次补不动」才去搜一次同剧；
+    本侧有得补就先补，认对面那一步留给没新集的那一轮（Telegram 全局搜一次几秒）。
+    """
+    side = "telegram" if side == "telegram" else "catalog"     # 也接受条目 kind 写法
+    other = other_side(side)
+    if not side_ready(item, other):
+        if side_signal(check, side, have)["next"]:
+            return None
+        if not _alt_lookup_due(item, other, cfg):
+            return None
+        log(f"  本侧这次补不动，去 {SIDE_LABELS[other]} 找同一部有没有更新的…")
+        if not discover_side(item, other, cfg, log):
+            return None
+    alt_check = check_side(item, other, cfg, log, None)
+    if getattr(alt_check, "error", "") or not int(getattr(alt_check, "latest", 0) or 0):
+        activate_side(item, side)          # 另一侧读不出来，切回去按本侧走
+        log(f"  {SIDE_LABELS[other]} 这轮读不出集数"
+            f"（{getattr(alt_check, 'error', '') or '没认出集数'}），仍用{SIDE_LABELS[side]}")
+        return None
+    mine = side_signal(check, side, have)
+    theirs = side_signal(alt_check, other, have)
+    win = pick_newest([mine, theirs], prefer=side)
+    item["source_race"] = {
+        "at": now_text(), "have": int(have or 0), "used": win["side"],
+        "sides": {c["side"]: {"latest": c["latest"], "next": bool(c["next"])}
+                  for c in (mine, theirs)},
+    }
+    why = (f"{SIDE_LABELS[side]} 到第 {mine['latest']} 集、"
+           f"{SIDE_LABELS[other]} 到第 {theirs['latest']} 集")
+    if win["side"] == side:
+        activate_side(item, side)
+        item["source_race"]["why"] = f"{why}，仍用{SIDE_LABELS[side]}"
+        log(f"  双侧比数：{why}，仍用{SIDE_LABELS[side]}")
+        return {"side": side, "check": check}
+    gap = ""
+    if win["next"] and not mine["next"]:
+        gap = f"（第 {int(have or 0) + 1} 集只有 {SIDE_LABELS[other]} 有）"
+    item["source_race"]["why"] = f"{why}，改用{SIDE_LABELS[other]}{gap}"
+    log(f"  双侧比数：{why}，改用{SIDE_LABELS[other]}{gap}")
+    return {"side": other, "check": alt_check}
+
+
+def race_line(item: dict) -> str:
+    """双侧比数的一句话快照（两边各到第几集、这次用了谁）。没比过返回空串。"""
+    row = item.get("source_race")
+    if not isinstance(row, dict) or not row:
+        return ""
+    sides = row.get("sides") or {}
+    cat = sides.get("catalog") or {}
+    tg = sides.get("telegram") or {}
+    parts = []
+    if cat:
+        parts.append(f"影库 第 {int(cat.get('latest') or 0)} 集")
+    if tg:
+        parts.append(f"Telegram 第 {int(tg.get('latest') or 0)} 集")
+    if not parts:
+        return ""
+    head = "双侧比数：" + " · ".join(parts)
+    used = SIDE_LABELS.get(str(row.get("used") or ""), "")
+    if used:
+        head += f" → 用 {used}"
+    when = str(row.get("at") or "")
+    if when:
+        head += f"（{when}）"
+    why = str(row.get("why") or "")
+    return head + (f"\n{why}" if why else "")
 
 
 def clear_detail_cache() -> None:
@@ -5275,14 +5644,26 @@ def run_item(item: dict, cfg: dict, state: dict, log: Callable,
     else:
         _rec, _tid, _st = None, None, None
 
-    if item.get("kind") == "telegram":
-        check = _tg_check_cached(item, cfg, log, progress)
-    elif item.get("kind") == "localhttp":
+    if item.get("kind") == "localhttp":
         # 本机 HTTP 片源（端到端回归）：只读目录 + 取素材，合并/入库走原路
         from engine import localhttp as _localhttp
         check = _localhttp.check(item, cfg, log)
     else:
-        check = check_catalog(item, cfg, log)
+        # v1.15.15：条目自己那一侧先查；它读不出来时，切到另一侧再试一次
+        # （影库页面挂了不代表频道也没动静，别一侧失败就整条失败）
+        side = side_of(item)
+        check = check_side(item, side, cfg, log, progress)
+        if check.error:
+            other = other_side(side)
+            if side_ready(item, other):
+                alt_check = check_side(item, other, cfg, log, progress)
+                if not alt_check.error and int(getattr(alt_check, "latest", 0) or 0) > 0:
+                    log(f"  ✗ {SIDE_LABELS[side]}：{check.error}")
+                    log(f"  ✓ 改用{SIDE_LABELS[other]}：{alt_check.note}")
+                    item["side_fallback"] = now_text()
+                    check = alt_check
+                else:
+                    activate_side(item, side)     # 另一侧同样不行，切回去按原侧报错
     if check.error:
         item["last_result"] = f"检查失败：{check.error}"
         record.update({"last_check": item["last_check"], "last_result": item["last_result"]})
@@ -5292,6 +5673,13 @@ def run_item(item: dict, cfg: dict, state: dict, log: Callable,
 
     log(f"  {check.note}")
     have = reconcile_have_upto(item, log)
+
+    # v1.15.15 双侧比数：同一条目影库/Telegram 两边各出一份集数，谁更能补这轮就用谁。
+    # 放在「采纳更全的源」之前，这样切到影库侧时后面那段采纳动作用的是赢的那一侧。
+    if _race_enabled(cfg) and item.get("kind") != "localhttp":
+        raced = race_sides(item, cfg, log, have, check, side_of(item))
+        if raced:
+            check = raced["check"]
 
     # 多源：这次选中的可能就是另一个源，采纳它，下次也默认用它（集数一样时不会再摇摆）
     chosen_id = (check.source_id or "").strip()

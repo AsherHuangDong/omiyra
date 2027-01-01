@@ -43,6 +43,9 @@ work = Path(tempfile.mkdtemp(prefix="omiyra-v11514-"))
 mat = work / "material"
 mat.mkdir(parents=True)
 cfg = core.default_config()
+# v1.15.15 起 run_item 会在「本侧没新集」时去认对面（影库↔Telegram），本文件只测
+# 首次追更与下载进度，与认对面无关，这里掐掉以免真的上网搜剧。
+core.discover_side = lambda *a, **k: False
 
 # ---------------------------------------------------------------- 1) 首次即下载
 logs: list[str] = []

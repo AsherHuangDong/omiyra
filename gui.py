@@ -3759,6 +3759,10 @@ class App:
                     with contextlib.suppress(Exception):
                         conn.close()
         raw = note or str(item.get("last_result") or "") or "（这一条还没有失败记录）"
+        # v1.15.15：这一轮影库和 Telegram 各到第几集、为什么用了这一侧，摆在这句话后面
+        race = core.race_line(item)
+        if race:
+            raw = f"{raw}\n\n{race}"
         self.show_detail(subject=str(item.get("name") or "（未选中条目）"), raw=raw)
 
     def detail_precheck(self) -> None:
