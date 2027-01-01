@@ -1633,6 +1633,14 @@ class CheckResult:
     source_url: str = ""
     source_title: str = ""
     others: list[dict] = field(default_factory=list)
+    # P1（v1.15.13）：
+    # `pending_manual` 集号冲突挂起——同一集读出两个集号、按标题也判不出谁的，
+    #   这些**不进集表、不下载、不动原成片**，挂「待人工」等用户自己看。
+    # `missing` 缺集清单——1..latest 里统一搜索没见到的集号（与统一搜索同源，
+    #   不再由别处另算一遍，避免界面和日志两个数字）。
+    pending_manual: list[dict] = field(default_factory=list)
+    missing: list[int] = field(default_factory=list)
+    coverage: dict = field(default_factory=dict)
 
 
 # --------------------------------------------------------------------------
@@ -2926,6 +2934,38 @@ def _tg_ep_range(text: str) -> tuple[int, int]:
     return 0, 0
 
 
+def _tg_ep_readings(text: str, filename: str, index: int,
+                    titles: Iterable[str]) -> dict:
+    """一条视频的**两套集号读法**（P1，v1.15.13）。
+
+    - 正文读法：正文里写了区间（`EP1-3`/`第5集`），这条是相册里的第 `index` 个 →
+      `start + index`；
+    - 文件名读法：文件名自己带的集数（`剧名第6集.mp4` / `(22).mp4` / `6.mp4`）。
+
+    只有「文件名里**也出现了这部剧的名字**」时，文件名里的数字才算第二套读法。
+    频道里大量是 `12月23日 (4)(22).mp4` 这种批次号名字，没有剧名上下文——那不是
+    「另一套读法」，只是转发的批次编号，按正文走（老行为一个字节都没改）。
+    返回 `{"text": n, "file": m, "conflict": bool, "why": str}`：
+    `conflict=True` 表示两套都读得出、数字不同、且都指向这部剧 → 谁也不能信。
+    """
+    start, _end = _tg_ep_range(text)
+    text_ep = start + index if start else 0
+    stem = Path(str(filename or "")).stem
+    file_ep = _tg_ep_range(stem)[0] or tg_episode_of(stem)
+    same_show = False
+    norm_stem = _tg_norm(stem)
+    for t in titles:
+        want = _tg_norm(t)
+        if want and len(want) >= 2 and want in norm_stem:
+            same_show = True
+            break
+    conflict = bool(text_ep and file_ep and file_ep != text_ep and same_show)
+    why = ""
+    if conflict:
+        why = f"正文读成第 {text_ep} 集、文件名读成第 {file_ep} 集，文件名里也写着这部剧，按标题判不出"
+    return {"text": text_ep, "file": file_ep, "conflict": conflict, "why": why}
+
+
 def tgsearch_exe(cfg: dict) -> Path:
     raw = str(cfg["settings"].get("tgsearch_exe") or TGSEARCH_EXE)
     return Path(raw)
@@ -3242,34 +3282,53 @@ def _tg_group_hits(hits: list[dict], name: str) -> dict[str, dict]:
         group["hits"] += 1
 
         start, end = _tg_ep_range(text)
+        album.sort(key=lambda m: int(m.get("id") or 0))
         if start:
-            album.sort(key=lambda m: int(m.get("id") or 0))
             for i, m in enumerate(album):
                 ep = start + i
                 if end and ep > end:
                     break
+                got = _tg_ep_readings(text, m.get("file") or "", i, (name, title))
+                if got["conflict"]:
+                    # P1（v1.15.13）：两套读法都指这部剧、集号却不一样，按标题也判不出。
+                    # 这种**不许猜**：不进集表 → 不会被下载 → 原成片一个字节都不动，
+                    # 只挂一条「待人工」等人来看。
+                    group.setdefault("pending", []).append({
+                        "title": title,
+                        "file": str(m.get("file") or ""),
+                        "msg_id": int(m.get("id") or 0),
+                        "ep_text": int(got["text"]),
+                        "ep_file": int(got["file"]),
+                        "why": got["why"],
+                    })
+                    continue
                 _tg_put_ep(group["eps"], ep, m, exact)
             continue
         # 正文没写集数：退回每个视频自己的文件名
         for m in album:
-            stem = Path(str(m.get("file") or "")).stem
-            ep = _tg_ep_range(stem)[0] or tg_episode_of(stem)
-            if ep:
-                _tg_put_ep(group["eps"], ep, m, exact)
+            got = _tg_ep_readings("", m.get("file") or "", 0, (name, title))
+            if got["file"]:
+                _tg_put_ep(group["eps"], got["file"], m, exact)
     return groups
 
 
-def _tg_parse_hits(hits: list[dict], name: str) -> tuple[dict[int, dict], str]:
+def _tg_parse_hits(hits: list[dict], name: str,
+                   pending_out: Optional[list] = None) -> tuple[dict[int, dict], str]:
     """把搜索结果解析成 {集数: {id, file, ep}}。
 
     正文认剧名 + 集数区间（`EP1-3集`、`第39集`、`全10集`），同相册的视频按消息 ID
     升序对到「起始集 + i」；正文没写集数时退回读视频文件名里的集数。
     同一集被重发过就留消息 ID 大的那条（更晚发布）；不同剧名的命中会各成一组，
     这里为了「检查」把各组拼成一条完整集数表。
+
+    `pending_out`（v1.15.13）：给了就把「集号冲突待人工」的条目追加进去——
+    那些条目**没有**进返回的集表，所以不会被下载、不会碰原成片。
     """
     mine: dict[int, dict] = {}
     title_hit = ""
     for group in _tg_group_hits(hits, name).values():
+        if pending_out is not None and group.get("pending"):
+            pending_out.extend(group["pending"])
         if group["eps"] and not title_hit:
             title_hit = group["title"]
         _tg_merge_eps(mine, group["eps"])
@@ -3593,6 +3652,39 @@ def _tg_channels_for_item(item: dict, cfg: dict, log: Callable,
     return chans
 
 
+# ---------------------------------------------------------------- 缺集清单（与统一搜索同源）
+# P1（v1.15.13）：「缺集清单常驻可见」要的是一个**唯一口径**——点过检查/追更之后，
+# 界面任何时候都能拿到最近一次统一搜索的结论，而不是只在日志里滚过去一行、
+# 也不是让界面自己按水位另算一遍（那样日志和界面会给出两个数字）。
+TG_COVERAGE: dict[str, dict] = {}
+
+
+def remember_coverage(item: dict, coverage: dict) -> None:
+    """把这次统一搜索的覆盖情况记在内存里（不落盘、不动 watchlist/library 结构）。"""
+    if not coverage:
+        return
+    key = str(item.get("id") or item.get("name") or "").strip()
+    if not key:
+        return
+    TG_COVERAGE[key] = {**coverage, "title": str(item.get("name") or ""),
+                        "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+
+
+def tg_coverage_of(item: dict) -> dict:
+    """取这条最近一次统一搜索的覆盖情况；没有就返回 {}（界面显示「还没检查过」）。"""
+    key = str(item.get("id") or item.get("name") or "").strip()
+    return dict(TG_COVERAGE.get(key) or {})
+
+
+def tg_missing_list(eps: Iterable[int], upto: int) -> list[int]:
+    """1..upto 里没见到的集号。纯函数：全仓只有这一处口径，别在别处再写一遍。"""
+    have = {int(e) for e in eps}
+    upto = int(upto or 0)
+    if upto <= 0:
+        return []
+    return [n for n in range(1, upto + 1) if n not in have]
+
+
 def _check_telegram_multi(item: dict, cfg: dict, log: Callable,
                           channels: list[dict], title: str) -> CheckResult:
     """不限频道时的检查：把多个频道的集数并成一张完整表，再算「待补哪几集」。"""
@@ -3609,6 +3701,12 @@ def _check_telegram_multi(item: dict, cfg: dict, log: Callable,
     max_ep = max([raw_max, *mine]) if mine else raw_max
     fresh = [dict(mine[ep]) for ep in sorted(e for e in mine if e > have)]
 
+    # P1（v1.15.13）：
+    # 缺集清单就是这么算出来的，**只有这一处**——界面、日志、状态栏都读它，
+    # 不再各自按水位/账本再算一遍（那样三个地方会给出三个数字）。
+    missing = tg_missing_list(mine, max_ep)
+    pending = [p for c in channels for p in (c.get("pending") or [])]
+
     coverage = "、".join(f"{c['title']} {_tg_channel_span(c)}" for c in channels)
     shown_title = str(channels[0].get("hit_title") or title)
     note = (f"{len(channels)} 个频道合并「{shown_title}」后到第 {max_ep} 集"
@@ -3624,6 +3722,14 @@ def _check_telegram_multi(item: dict, cfg: dict, log: Callable,
     if dropped:
         note += (f"（第 {'、'.join(str(e) for e in dropped)} 集各频道都只有几分钟的片段，"
                  f"先按片段跳过）")
+    if missing and len(missing) <= 20:
+        note += f"；缺集清单：第 {'、'.join(str(n) for n in missing)} 集（统一搜索里没有）"
+    elif missing:
+        note += (f"；缺集清单 {len(missing)} 集（第 "
+                 f"{'、'.join(str(n) for n in missing[:12])}… 等）")
+    if pending:
+        note += (f"；{len(pending)} 条集号冲突挂「待人工」（正文与文件名读数不一致、"
+                 f"按标题判不出，原成片不动）")
     if not _tg_chain_ok(mine) or max_ep <= 1:
         shown = sorted(mine)
         head = "、".join(str(e) for e in shown[:6]) + ("…" if len(shown) > 6 else "")
@@ -3632,8 +3738,15 @@ def _check_telegram_multi(item: dict, cfg: dict, log: Callable,
         else:
             note += f"（合并后第 1–{max_ep} 集仍有缺口，见到的只有第 {head} 集）"
     res = CheckResult(latest=max_ep, note=note, new_messages=fresh,
-                      title=item.get("name") or "")
+                      title=item.get("name") or "",
+                      pending_manual=pending, missing=missing,
+                      coverage={"have": have, "latest": max_ep, "missing": missing,
+                                "pending": len(pending),
+                                "episodes": len(mine),
+                                "channels": len(channels),
+                                "source": "tgsearch"})
     res.latest_msg = max(int(mine[e]["id"]) for e in mine)
+    remember_coverage(item, res.coverage)
     return res
 
 
@@ -6082,6 +6195,7 @@ def _tg_probe_channels(channels: list[dict], title: str, cfg: dict,
             continue
         eps: dict[int, dict] = {}
         hit_title = ""
+        pending: list[dict] = []
         for q in queries:
             try:
                 page = _tg_search(ref, q, cfg, limit, seconds)
@@ -6097,6 +6211,9 @@ def _tg_probe_channels(channels: list[dict], title: str, cfg: dict,
             # 这里只取「正文剧名跟条目名最像」的那一组，不把别的剧的集数并进来。
             best: Optional[tuple[str, dict]] = None
             for _key, group in _tg_group_hits(hits, title).items():
+                # 集号冲突待人工的只收「就是这部剧」那一组，别把别的剧的冲突算进来
+                if group.get("pending") and _tg_title_score(group["title"], title) >= 0.6:
+                    pending.extend(group["pending"])
                 if not group["eps"]:
                     continue
                 score = _tg_title_score(group["title"], title)
@@ -6109,12 +6226,16 @@ def _tg_probe_channels(channels: list[dict], title: str, cfg: dict,
             hit_title = hit_title or ht
             break
         if not eps:
+            if pending:
+                say(f"    {chan.get('title') or ref}：{len(pending)} 条集号冲突待人工，"
+                    f"没有可用的集数（原成片不动）")
             continue
         score = _tg_title_score(hit_title or title, title)
         if score < 0.6:
             say(f"    {chan.get('title') or ref}：搜到的是别的剧（正文写「{hit_title}」），不算")
             continue
-        out.append({**chan, "eps": eps, "hit_title": hit_title or title, "score": score})
+        out.append({**chan, "eps": eps, "hit_title": hit_title or title, "score": score,
+                    "pending": pending})
     out.sort(key=lambda c: (-float(c["score"]), -max(c["eps"])))
     return out
 
@@ -6146,6 +6267,11 @@ def _tg_all_channels(title: str, cfg: dict, say: Callable,
 
     buckets: dict[int, dict] = {}
     cursors: dict[str, str] = {q: "" for q in queries}
+    # v1.15.13（A-001 契约）：`hasMore=false` 就是「到底了」，必须**立刻停**，
+    # 不许拿一个残留游标接着翻。契约写明 hasMore=false ⇒ nextCursor 为空串，
+    # 但上游真犯规（给了非空游标）时下游也不能跟着空转——所以这儿单独记一个
+    # `more`，游标只当「还有下一页时怎么走」，当不当停由 hasMore 说了算。
+    more: dict[str, bool] = {q: True for q in queries}
     found: list[dict] = []
     said_empty = False
     failed = False
@@ -6155,7 +6281,7 @@ def _tg_all_channels(title: str, cfg: dict, say: Callable,
         searched = False
         for q in queries:
             cursor = "" if round_no == 1 else cursors.get(q, "")
-            if round_no > 1 and not cursor:
+            if round_no > 1 and (not cursor or not more.get(q, True)):
                 continue
             try:
                 if round_no == 1:
@@ -6172,6 +6298,9 @@ def _tg_all_channels(title: str, cfg: dict, say: Callable,
                 break
             searched = True
             cursors[q] = str(page.get("nextCursor") or "").strip()
+            # 老上游（0.3.0）没有 `hasMore`：缺失时按「有游标就还能翻」的老口径处理，
+            # 保证吃 0.3.0 的输出行为不变；有该字段就一律听它的。
+            more[q] = bool(page.get("hasMore", True))
             for hit in page.get("hits") or []:
                 if not isinstance(hit, dict):
                     continue
@@ -6201,7 +6330,9 @@ def _tg_all_channels(title: str, cfg: dict, say: Callable,
                 return found
             if round_no == 1:
                 say(f"    这 {len(cand)} 个频道都没有它的集数")
-        if not any(cursors.values()):
+        if not any(more.get(q, True) and cursors.get(q) for q in queries):
+            # 三条兼容里的第③条：hasMore=false 就算到底（哪怕上游犯规留了游标），
+            # 没游标也别拿空串去重试——空游标重试等于把第一页再搜一遍，纯空转。
             break
         if round_no == 1:
             say("    按游标往下多翻一页再核实…")

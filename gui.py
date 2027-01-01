@@ -5166,6 +5166,12 @@ class EpisodeLedgerDialog:
         ttk.Label(head, textvariable=self.head_var, style="Hint.TLabel").pack(anchor="w")
         ttk.Label(head, text=f"成片：{path.name}",
                   style="Hint.TLabel").pack(anchor="w", pady=(2, 0))
+        # P1（v1.15.13）：缺集清单**常驻**在这里，不跟着日志滚走。
+        # 数据只有一个来源：最近一次统一搜索的覆盖情况（core.tg_coverage_of），
+        # 界面不再按水位自己另算一遍，免得日志、状态栏、这张表三个数字。
+        self.miss_var = tk.StringVar(value="缺集清单：还没检查过（点「检查」后这里会常驻）")
+        ttk.Label(head, textvariable=self.miss_var, style="Hint.TLabel",
+                  justify="left", anchor="w", wraplength=680).pack(anchor="w", pady=(4, 0))
 
         footer = ttk.Frame(self.win, padding=(12, 10))
         footer.pack(side="bottom", fill="x")
@@ -5202,6 +5208,7 @@ class EpisodeLedgerDialog:
         self.refresh()
 
     def refresh(self) -> None:
+        self._show_coverage()
         rows = ep_engine.load(self.asset_id)
         self.tree.delete(*self.tree.get_children())
         have = int(self.item.get("have_upto") or 0)
@@ -5232,6 +5239,24 @@ class EpisodeLedgerDialog:
             f"，总长 {core.human_duration(info['duration'])}"
             f"，逐集校验 {info['verified']} 条{tail}")
         self.btn_estimate.configure(state="normal" if info["verified"] < info["count"] else "disabled")
+
+    def _show_coverage(self) -> None:
+        """缺集清单（常驻行）：只读最近一次统一搜索的结论，这里绝不另算一遍。"""
+        cov = core.tg_coverage_of(self.item)
+        if not cov:
+            self.miss_var.set("缺集清单：还没检查过（点一次「检查」，这里就会常驻显示）")
+            return
+        miss = cov.get("missing") or []
+        txt = (f"缺集清单（统一搜索 {cov.get('at') or '—'}）：到第 {cov.get('latest')} 集、"
+               f"见到 {cov.get('episodes')} 集")
+        if miss:
+            head = "、".join(str(n) for n in miss[:12]) + ("…" if len(miss) > 12 else "")
+            txt += f"；缺 {len(miss)} 集：第 {head}"
+        else:
+            txt += f"；1..{cov.get('latest')} 没有缺号"
+        if int(cov.get("pending") or 0):
+            txt += f"；{int(cov['pending'])} 条集号冲突挂「待人工」，原成片未动"
+        self.miss_var.set(txt)
 
     def estimate(self) -> None:
         """按集数把成片总时长均分，先给一条能用的账本（明确标成估算）。"""
