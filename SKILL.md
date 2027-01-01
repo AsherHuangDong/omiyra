@@ -18,7 +18,7 @@ description: 使用与维护「己间 OMIYRA（原视频追更管家）」——
 
 核心承诺：**合并后的成片位置不变、命名不变、不产生副本**。
 
-当前版本 **1.15.9**（`brand.py` 的 `VERSION`，与 `packaging\version_info.txt` 同步）；GitHub Release 上 1.14.4 / 1.14.5 / 1.14.6 均已挂 `OMIYRA.exe` + `.sha256`。1.15.9 的 `dist-onefile\OMIYRA.exe` 已本地打包并记录 SHA256，装机版仍按验收单不动。
+当前版本 **1.15.13**（`brand.py` 的 `VERSION`，与 `packaging\version_info.txt` 同步）；GitHub Release 已挂 `OMIYRA.exe` + `.sha256`（v1.15.13：40,020,150 B / SHA256 `76d2d583…39e95d`）。1.15.13 的 `dist-onefile\OMIYRA.exe` 是本机新打包产物，装机版仍按验收单不动。
 
 ## 固定环境（动手前先 `Test-Path` 核对）
 
