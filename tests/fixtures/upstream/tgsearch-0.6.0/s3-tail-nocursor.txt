@@ -1,0 +1,48 @@
+# tgsearch-evidence v1
+{"tool": "tgsearch", "version": "0.6.0", "writtenAt": "2027-01-03T00:00:00Z", "status": "SUCCESS", "readMode": "local", "dataAgeSeconds": 4, "sha256": "09eb96e5ad8ee70d00c86acdaa3e79e78af4ea18f665b891cce8a4c809bd0190", "size": 928, "sanitized": true, "sourceSha256": "0b1a5cfbd46bbc6e6ba6915d4930e9b1cdcce8b56619afc7642e24a0bf0f42b8"}
+
+{
+  "chatId": 9000000001,
+  "chatTitle": "示例频道",
+  "hasMore": false,
+  "hits": [
+    {
+      "album": [
+        {
+          "duration": 0,
+          "ext": "jpg",
+          "file": "示例-001-0.jpg",
+          "height": 487,
+          "id": 1039602,
+          "kind": "photo",
+          "size": 255883,
+          "text": "",
+          "width": 800
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "示例",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": 1784652224,
+      "groupedId": 0,
+      "id": 1039602,
+      "text": "示例正文 001"
+    }
+  ],
+  "kind": "media",
+  "meta": {
+    "dataAgeSeconds": 4,
+    "databaseLocked": false,
+    "errorCode": null,
+    "readAt": "示例",
+    "readMode": "local",
+    "sourceDbMtime": "示例",
+    "status": "SUCCESS"
+  },
+  "nextCursor": "",
+  "pages": 1,
+  "query": "示例关键词",
+  "scanned": 25,
+  "total": 25
+}

@@ -19,13 +19,13 @@ v1.15.18 及以前，我们对 tgsearch 输出格式的理解全靠**我方侧�
 2. **当天补测**：上游每发一版，当天跑一遍 `tools/probe_upstream.py`，把不变量重新证一遍，
    有变化当天就红。
 
-## 2. 上游真实输出长什么样（v0.5.2 实测）
+## 2. 上游真实输出长什么样（v0.5.2 首测，v0.6.0 复核）
 
 落盘格式（由 `internal/evidence/snapshot.go` 决定，不是我们约定的）：
 
 ```
 # tgsearch-evidence v1        ← 固定首行
-{"tool":…,"version":"0.5.2",…,"size":…,"sha256":…}   ← meta 单行 JSON
+{"tool":…,"version":"0.6.0",…,"size":…,"sha256":…}   ← meta 单行 JSON（SUCCESS 时不写 errorCode）
                               ← 一个空行
 {"chatId":…,"hits":[…],"pages":2,"nextCursor":"1798753315|3918995486|channel|47030","hasMore":true,…}
 ```
@@ -38,6 +38,8 @@ v1.15.18 及以前，我们对 tgsearch 输出格式的理解全靠**我方侧�
   我们判「这条是视频」靠 `kind` + `ext`/`file`，判「同一作品多集」靠 `album`；
 - 游标四段：全局 `1798753315|3918995486|channel|47030`，会话内 `0|3918995486|chat|44852`；
 - 头区的 `size` / `sha256` 是**正文**的字节数与哈希，可用来自证快照没被截断；
+- 头区 `errorCode`（0.6.0 起）：**`SUCCESS` 时这个键不存在**，`PARTIAL_SUCCESS` 时写 `"PARTIAL_SUCCESS"`
+  （与 `status` 同值）；正文 `meta.errorCode` 在 `SUCCESS` 为 `null`。我方**按缺失容错读，判成败只看 `status`**；
 - 两种模式（`-global` 与 `-chat`）**都认** `-pages` 与 `-cursor`；
 - 批量模式走 `-batch` + `-jobs`，输出是数组，我方仍按「多段 JSON 容错」读。
 
@@ -52,6 +54,8 @@ v1.15.18 及以前，我们对 tgsearch 输出格式的理解全靠**我方侧�
 | 旧版（≤0.3.0）没有 `hasMore` | 只有游标 | 有游标就当作还能翻（向下兼容） |
 | 只读 payload 段，跳 `#` 行 | 头区是证据，不是数据 | 解析先按 `magic\n meta \n\n body` 拆 |
 | 游标原样回传 | 不做任何拼接/裁切 | 直接回传给 `-cursor` |
+| 头区 `errorCode` 可缺失 | 0.6.0 只在非成功时写；`SUCCESS` 根本没有这个键 | 只记账、不判成败（缺失 / null / 空串 / 异值都吃） |
+| `PARTIAL_SUCCESS` 是可用非失败 | 结果来自只读快照，命中照样有效 | 照常取命中，`warnings` 透出给界面提示 |
 
 ## 4. 今天（2027-01-03）的实测记录
 
@@ -68,6 +72,26 @@ v1.15.18 及以前，我们对 tgsearch 输出格式的理解全靠**我方侧�
 
 **#5 是本轮最要紧的一条**：续翻回来的 50 条与 #2 的 100 条**消息 ID 零重合**——
 这直接证明「带游标真的往下走」，也正是 v1.15.18 以前单频道拿不到第 3 集及以后的根因。
+
+### 4.1 v0.6.0 补测（2027-01-03 02:10，`tools/probe_upstream.py` rc=0）
+
+上游同一天又发到 v0.6.0（tag `v0.6.0` / commit `589946d`，`bin\tgsearch.exe` 19,873,280 B /
+sha256 `f3186c8f…cbe8e2`），契约标识写成 `TG-CLI-CONTRACT v1`，头区多了 `errorCode`。当天补测四条：
+
+| # | 场景 | 秒 | 命中/页 | hasMore | 游标形态 | 头区 errorCode |
+|---|---|---|---|---|---|---|
+| 1 | `-global -q <词> -kind media -limit 50 -pages 2` | 24.4 | 100 / 2 | true | `N\|N\|channel\|N` | **键不存在** |
+| 2 | `-chat <会话> -q <词> -limit 50 -pages 2` | 19.1 | 100 / 2 | true | `N\|N\|chat\|N` | **键不存在** |
+| 3 | `-global -q <生僻词> -kind media -limit 50 -pages 2` | 2.5 | 1 / 1 | **false** | **空串** | **键不存在** |
+| 4 | 带 `-cursor`（取自 #1）`-pages 1` | 11.2 | 50 / 1 | true | `N\|N\|channel\|N` | **键不存在** |
+
+- 四条快照的 `size` / `sha256` 自校验全 OK；#4 的 50 条与 #1 的 100 条消息 ID 零重合；
+- 报告：`C:\Users\Public\omiyra-060-probe\probe-0_6_0.md`（原始快照只留本机，不上传）；
+- 上游另给四份**官方脱敏样本**（`D:\tools\telegram-downloader\docs\contracts\samples\v0.6.0\`），
+  我们洗掉仍真实的 `chatId` 后入库到 `tests/fixtures/upstream/tgsearch-0.6.0/`，
+  **命中 ID 与游标按上游合成值原样保留**（所以「零重合」是这个夹具本身的可复核事实）；
+- 断言套 `tests\test_v11520_tg_contract_060.py`：44 项断言、0 失败、rc=0，其中专门用三种形态
+  （缺键 / null / 异值）反证「`errorCode` 不影响判读」。
 
 ## 5. 我们侧因此改了什么（v1.15.19）
 
@@ -101,6 +125,10 @@ v1.15.18 及以前，我们对 tgsearch 输出格式的理解全靠**我方侧�
 其中第 7 组用夹具冒充 `subprocess` 输出跑 `_tg_search_once`，断言 `_evidence.version == 0.5.2`——
 这就是「我方行为断言 → 上游真样本实测」的落地位置。
 
+**0.6.0 对齐没有再动运行代码**：只新增夹具 `tests/fixtures/upstream/tgsearch-0.6.0/` 与断言套
+`tests/test_v11520_tg_contract_060.py`（44 项）。原因很实际——我方本来就不拿 `errorCode` 判成败，
+多一个键天然被忽略；这次要做的是**把这个「天然忽略」变成可反证的测试**，而不是改代码。
+
 ## 6. 上游发新版的当天，照这个顺序补一轮
 
 ```powershell
@@ -121,7 +149,13 @@ pwsh -NoProfile -File .work\run_all_192.ps1
 
 夹具命名：`tgsearch-0.5.2/` 这一批沿用早期命名（`s1-global-2pages` 等，manifest 里已按实测记账）；
 后续版本由 `tools/probe_sanitize.py` 统一生成 `s1-global-2pages / s2-chat-2pages / s3-tail-nocursor /
-s5-global-cursor-continued`。
+s5-global-cursor-continued / s6-snapshot-partial`。
+
+**0.6.0 这批不是探针产的，是上游官方样本洗的**：`probe_sanitize.py` 的 `u*` 通道读
+`C:\Users\Public\omiyra-060\raw\u*-*.txt`（源自你方 `docs/contracts/samples/v0.6.0/`），
+只把仍真实的 `chatId` 换成 `9000000001`，**命中 ID 与游标原样保留**（`idsKeptAsUpstream: true`），
+以便「续翻与首页零重合」这个断言有真实事实可依。所以别拿 `--sanitize` 去覆盖这批：
+探针自己产的 `p*` 样本会走「重编 ID」那条路，覆盖了反而丢掉上游的合成值。
 
 ## 7. 边界
 
@@ -129,6 +163,7 @@ s5-global-cursor-continued`。
 - **不要求上游为我改契约**：要新能力就按「我提出 → 登记 → 上游确认兼容」走；
 - **跨工具问题按「下游容错、上游扩能力」各自解决**：上游若某天真的改了键，先在我方读取层容错，
   再提契约变更，不直接去改它的仓库；
-- **契约文本版本已跟进**：`D:\tools\manager\contracts\TG-CLI-CONTRACT-v1.md` 于 2027-01-03 登记修订
-  **r2**（目标版本 v0.3.1 → **v0.5.2**，附实测证据与「只加不改」核对），并发 `NOTICE-TG-CONTRACT-r2-20270103.md`
-  请 telegram-downloader 技术方确认兼容；对方确认前，我方继续按事实消费，但不把 v0.5.2 当已双向确认的契约对外引用。
+- **契约文本版本已跟进**：`D:\tools\manager\contracts\TG-CLI-CONTRACT-v1.md` 2027-01-03 登记 **r3**
+  （目标版本 v0.3.1 → v0.5.2 → **v0.6.0**，含头区 `errorCode` 缺失容错口径与官方样本引用），
+  并出具书面兼容确认 `contracts\CONFIRM-TG-CONTRACT-v0.6.0-TM03.md` 给 telegram-downloader 技术方；
+  对方回 `TG-CLI-CONTRACT-r3-ACK-TM02.md` 之前，我方按事实消费 v0.6.0，但不把它当已双向确认的契约对外引用。

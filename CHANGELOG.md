@@ -1,5 +1,25 @@
 # 更新记录
 
+## v1.15.19 · 未发版补记（2027-01-03）：契约登记 r3 对齐 tgsearch 0.6.0
+
+上游在同一天又发了 `tgsearch` **v0.6.0**（tag `v0.6.0` / commit `589946d`）：契约标识正式写成
+`TG-CLI-CONTRACT v1`，快照**头区新增同值 `meta.errorCode`**，另附四份真机脱敏样本
+（`docs/contracts/samples/v0.6.0/`）。
+
+**这一条不改任何运行代码，也不发版**：
+
+- 我方判成败一直只看 `status`，`errorCode` 多出来的键天然被忽略；这次要做的是把这个「天然忽略」
+  变成**可反证**的测试，而不是改代码。二进制与已发布的 v1.15.19 逐字节一致。
+- 新增夹具 `tests/fixtures/upstream/tgsearch-0.6.0/`（4 份 + `manifest.json`）：由上游官方样本
+  洗掉仍真实的 `chatId` 得到，**命中消息 ID 与游标按上游合成值原样保留**，
+  所以「续翻与首页零重合」是可复核事实。
+- 新增断言套 `tests/test_v11520_tg_contract_060.py`：44 项、0 失败、rc=0；含缺键 / null / 异值
+  三种形态反证「`errorCode` 不影响判读」，以及 `PARTIAL_SUCCESS` 仍有 50 条命中（不算失败）。
+- 真机复测 `tools/probe_upstream.py`（rc=0）：全局两页 100 条 24.4 s、单频道两页 100 条 19.1 s、
+  到底页 1 条 2.5 s（`hasMore=false` + 空游标）、带游标续翻 50 条 11.2 s（与首页零重合）；
+  四份快照 `size`/`sha256` 自校验全 OK，头区 `errorCode` 全部**键不存在**。
+- 契约：`TG-CLI-CONTRACT-v1.md` 登记到 **r3（v0.5.2 → v0.6.0）**，并出具书面兼容确认
+  `contracts\CONFIRM-TG-CONTRACT-v0.6.0-TM03.md` 给 telegram-downloader 技术方。
 ## v1.15.19（2027-01-03 发布 · 底层能力对齐：接上游 `-pages`/`-cursor` 游标翻页，口径换成真样本）
 
 这一版解决的是「我们以为上游是这么给的」和「上游真是这么给的」之间的差距。

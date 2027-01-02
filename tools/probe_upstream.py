@@ -83,12 +83,18 @@ def evaluate(tag, exe, args, out_dir, problems, expect_tail=False):
         rec["ok"] = False
         return rec, None
     raw, meta, body_b, body = parse_snapshot(out)
+    body_meta = body.get("meta") if isinstance(body.get("meta"), dict) else {}
     rec.update({
         "ok": True,
         "bytes": len(raw),
         "rawSha256": hashlib.sha256(raw).hexdigest(),
         "version": meta.get("version"),
         "status": meta.get("status"),
+        # 0.6.0 新增：头区 errorCode（与 status 同值；SUCCESS 时上游压根不写这个键）。
+        # 只记账、供下游做「缺失容错」的证据，绝不参与判成败。
+        "headKeys": sorted(meta.keys()),
+        "headErrorCode": meta.get("errorCode"),
+        "bodyMetaErrorCode": body_meta.get("errorCode"),
         "readMode": meta.get("readMode"),
         "sizeOk": len(body_b) == meta.get("size"),
         "shaOk": hashlib.sha256(body_b).hexdigest() == meta.get("sha256"),
@@ -100,6 +106,11 @@ def evaluate(tag, exe, args, out_dir, problems, expect_tail=False):
         "total": body.get("total"),
         "hitIds": [h.get("id") for h in (body.get("hits") or []) if isinstance(h, dict)],
     })
+    has_flag = "errorCode" in meta
+    print("  INFO %s 头区 errorCode：%s（正文 meta.errorCode=%r）" % (
+        tag,
+        ("存在，值=%r" % meta.get("errorCode")) if has_flag else "键不存在",
+        body_meta.get("errorCode")))
     check(raw.startswith(MAGIC.encode()), tag + " 首行是 " + MAGIC, problems)
     check(bool(meta), tag + " 头区 meta 可解析", problems)
     check(rec["sizeOk"], tag + " 头区 size 与正文字节数相符", problems, rec["sizeOk"])
@@ -201,12 +212,13 @@ def main():
           "- 时间：%s" % report["at"],
           "- 可执行：`%s`（%s B）" % (args.exe, report["exeBytes"]),
           "- 结论：**%s**" % ("全部不变量成立" if not problems else "发现 %d 处不符" % len(problems)),
-          "", "| 场景 | rc | 秒 | pages | hasMore | 游标形态 | 命中 | 状态 | sha 自校验 |",
-          "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+          "", "| 场景 | rc | 秒 | pages | hasMore | 游标形态 | 命中 | 状态 | errorCode | sha 自校验 |",
+          "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
     for r in recs:
-        md.append("| %s | %s | %s | %s | %s | `%s` | %s | %s | %s |" % (
+        ec = "键不存在" if "errorCode" not in (r.get("headKeys") or []) else repr(r.get("headErrorCode"))
+        md.append("| %s | %s | %s | %s | %s | `%s` | %s | %s | %s | %s |" % (
             r["tag"], r.get("rc"), r.get("sec"), r.get("pages"), r.get("hasMore"),
-            r.get("nextCursorShape") or "", r.get("hits"), r.get("status"),
+            r.get("nextCursorShape") or "", r.get("hits"), r.get("status"), ec,
             "OK" if r.get("shaOk") else "FAIL"))
     if problems:
         md += ["", "## 不符项", ""] + ["- %s" % p for p in problems]
