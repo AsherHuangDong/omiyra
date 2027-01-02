@@ -201,6 +201,18 @@ def main(argv=None) -> int:
     parser.add_argument("--install-purge-task", action="store_true",
                         help="注册每小时自动清回收站的后台任务（SYSTEM，创建时需要管理员）")
     parser.add_argument("--quiet", action="store_true", help="减少控制台输出")
+    parser.add_argument("--bind-alt", action="store_true",
+                        help="给存量条目补绑「另一侧」身份（影库<->Telegram），默认只预览不写清单")
+    parser.add_argument("--apply", action="store_true",
+                        help="配合 --bind-alt：把认出来的对面身份写进清单（写前自动备份）")
+    parser.add_argument("--side", default="", choices=["", "catalog", "telegram"],
+                        help="配合 --bind-alt：只认指定这一侧（默认认条目当前没用的那一侧）")
+    parser.add_argument("--limit", type=int, default=0,
+                        help="配合 --bind-alt：这次最多认几条（0=全部；中途可停可续）")
+    parser.add_argument("--force", action="store_true",
+                        help="配合 --bind-alt：忽略「已绑」和退避，重新认一遍")
+    parser.add_argument("--sleep", dest="sleep_s", type=float, default=1.0,
+                        help="配合 --bind-alt：两条之间歇几秒（默认 1）")
     args = parser.parse_args(argv)
 
     log = core.Logger()
@@ -222,6 +234,15 @@ def main(argv=None) -> int:
     if core.detach_wrong_season_items(cfg, log=log):
         core.save_config(cfg, keep_disk_settings=True)
         log("季号对不上的旧成片已断开，相关条目从第 0 集重新追。")
+
+    if args.bind_alt:
+        # v1.15.16：存量条目只绑了一侧，这里顺着清单去对面认（默认只预览，--apply 才写）
+        info = core.bind_alt_batch(cfg, log, side=args.side, apply=args.apply,
+                                   limit=args.limit, force=args.force,
+                                   sleep_s=args.sleep_s)
+        if info.get("apply_error"):
+            return 1
+        return 0
 
     if args.install_purge_task:
         ok, message = core.register_purge_task()

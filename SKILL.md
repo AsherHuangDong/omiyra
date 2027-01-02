@@ -18,7 +18,7 @@ description: 使用与维护「己间 OMIYRA（原视频追更管家）」——
 
 核心承诺：**合并后的成片位置不变、命名不变、不产生副本**。
 
-当前版本 **1.15.15**（`brand.py` 的 `VERSION`，与 `packaging\version_info.txt` 同步）；GitHub Release 已挂 `OMIYRA.exe` + `.sha256`（v1.15.15：40,031,480 B / SHA256 `611b620c…543f97`，构建 2027-01-02 07:42:08）。1.15.15 的 `dist-onefile\OMIYRA.exe` 是本机新打包产物，装机版仍按验收单不动。
+当前版本 **1.15.16**（`brand.py` 的 `VERSION`，与 `packaging\version_info.txt` 同步）；GitHub Release 已挂 `OMIYRA.exe` + `.sha256`（v1.15.16：40,039,195 B / SHA256 `08cb0c10…0b8b20`，构建 2027-01-02 08:18:10）。1.15.16 的 `dist-onefile\OMIYRA.exe` 是本机新打包产物，装机版仍按验收单不动。
 
 ## 固定环境（动手前先 `Test-Path` 核对）
 
@@ -59,6 +59,7 @@ description: 使用与维护「己间 OMIYRA（原视频追更管家）」——
 | 库路径守门自检 | `py -3.12 -m storage.dbguard <库路径>`（`ok=false` 时退出码 3） |
 | 真实库快照（守门取证） | `py -3.12 tools\db_snapshot.py <库路径>...`（sha256 覆盖 db/-wal/-shm + 条目数，只读） |
 | 端到端取证（10 条链路） | `py -3.12 tools\e2e_local_chain.py --root %TEMP%\omiyra-r10-sbx --out C:\Users\Public\e2e-omiyra-r10`（自动清沙箱、现场生成夹具、起本地 HTTP、约 73 s；`--only cNN` 可单跑一例） |
+| 存量条目补绑对面 | `python video_updater.py --bind-alt`（预览只出报告；确认后加 `--apply` 写清单，写前备份、只合并 `alt`/`alt_lookup`；`--limit N` 分批、`--side`/`--force` 可指定/重认） |
 | 本机片源单测 | `py -3.12 tests\test_v1158_localhttp.py`（回环边界 / 目录解析 / 落盘命名 / 1 MB 闸 / HLS 转封装 / 加密拒绝，31 项） |
 
 > 界面与引擎是**两个进程**：界面点「开始追更」起的是 `engine_cmd()` 拼出来的子进程；
@@ -266,6 +267,13 @@ description: 使用与维护「己间 OMIYRA（原视频追更管家）」——
   `settings.alt_lookup_hours` 退避，**绝不自动加入频道**；本侧检查报错时切另一侧再试一次
   （`✓ 改用…`），两侧都不行才报错。开关 `settings.source_race`（关掉＝完全旧行为）。
   这一版是**整轮单侧取片**，集级拼接不在其中。改这块必跑 `tests/test_v11515_source_race.py`（54 项）。
+- **存量条目补绑对面（v1.15.16）**：`--bind-alt` 默认只预览（真去搜、只写报告 md+json），
+  `--apply` 才写清单：写前备份 `watchlist.backup-bindalt-<时间>.json`，**只合并 `alt` / `alt_lookup`**，
+  别顺手 `save_config(cfg)` 整份写回（会把集数、链接、settings 一起盖掉）。实测 36.7 秒/条
+  （135 条约 80 分钟），必须留 `--limit` 分批；tgsearch 会话库独占，认对面期间不能并发跑 GUI 搜索。
+  每轮额度走 `race_probe_reset` / `race_probe_take`（`settings.alt_lookup_per_run`，默认 3，0=退回
+  「只在补不动时认」的 1.15.15 口径）；额度只在 `run_all` 开头充，单条调用（`_RACE_PROBE["left"] is None`）
+  不扣。改这块必跑 `tests/test_v11516_bind_alt.py`（52 项）。
 - **bbolt 独占**：两个 `tgsearch` 进程同时开会都超时；并发只能靠 `-batch -jobs` 在进程内做。
   **别把 `D:\tools\telegram-downloader\bin\tgsearch.exe` 换回旧版**：2026-12-28 起新版在会话库被占用时会
   自动改用只读快照（stderr 会有一行「会话库被其它进程占用，改用只读快照继续」），旧版会 `open bolt: timeout`。

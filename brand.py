@@ -22,7 +22,7 @@ SLOGAN_EN = "A SPACE OF YOUR OWN."
 # v1.15.13（2027-01-01）：只升版本元数据，不改行为；一致性由
 # `tests/test_version_consistency.py` 钉住（brand.VERSION / version_info 两组串 + 数字元组 /
 # CHANGELOG 顶部条目），谁漏一处就当场红。
-VERSION = "1.15.15"
+VERSION = "1.15.16"
 
 # 计划任务名：每日追更 / 每小时回收站清理
 TASK_NAME = "OMIYRA"

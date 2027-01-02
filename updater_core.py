@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import concurrent.futures
 import ctypes
 import difflib
@@ -892,6 +893,9 @@ def default_config() -> dict:
             # 另一侧还没绑身份时，隔多久允许再搜一次同剧（Telegram 全局搜一次几秒，
             # 每轮都搜受不了；0=每次都试）
             "alt_lookup_hours": 12,
+            # v1.15.16：每轮最多顺带认几个「对面」（本侧还有得补时也认）。
+            # 存量老条目只绑了一侧，靠这个名额逐轮补齐；0=只在补不动时才认（1.15.15 旧口径）
+            "alt_lookup_per_run": 3,
             "tgsearch_exe": str(TGSEARCH_EXE),
             "tdl_exe": str(TDL_EXE),
             "tdl_namespace": "default",
@@ -2112,6 +2116,32 @@ def _race_enabled(cfg: dict) -> bool:
     return bool((cfg.get("settings") or {}).get("source_race", True))
 
 
+# 每轮「顺带认对面」的名额（v1.15.16）。None = 没进轮次（单测/单条调用），
+# 就按老口径只在本侧补不动时才认；进轮次后由 run_all 开头按设置充上额度。
+_RACE_PROBE: dict = {"left": None}
+
+
+def race_probe_reset(cfg: dict) -> int:
+    """一轮开始时给「顺带认对面」充额度，返回本轮额度（0 = 关）。"""
+    try:
+        left = int((cfg.get("settings") or {}).get("alt_lookup_per_run", 3) or 0)
+    except (TypeError, ValueError):
+        left = 3
+    _RACE_PROBE["left"] = max(0, left)
+    return _RACE_PROBE["left"]
+
+
+def race_probe_take() -> bool:
+    """本轮还剩名额就扣一个，返回是否扣到（None = 不在轮次里，不扣）。"""
+    left = _RACE_PROBE.get("left")
+    if left is None:
+        return False
+    if left <= 0:
+        return False
+    _RACE_PROBE["left"] = left - 1
+    return True
+
+
 def race_sides(item: dict, cfg: dict, log: Callable, have: int,
                check: "CheckResult", side: str) -> Optional[dict]:
     """双侧比数：把另一侧也查一次，谁更能补就用谁。不改判断就返回 None。
@@ -2122,11 +2152,18 @@ def race_sides(item: dict, cfg: dict, log: Callable, have: int,
     side = "telegram" if side == "telegram" else "catalog"     # 也接受条目 kind 写法
     other = other_side(side)
     if not side_ready(item, other):
-        if side_signal(check, side, have)["next"]:
-            return None
+        mine_next = side_signal(check, side, have)["next"]
         if not _alt_lookup_due(item, other, cfg):
             return None
-        log(f"  本侧这次补不动，去 {SIDE_LABELS[other]} 找同一部有没有更新的…")
+        if mine_next:
+            # 本侧还有得补：不白花一次搜索，只在「本轮还留着顺带认对面的名额」时才多查一侧。
+            # 存量老条目当年只绑了固定一侧，光靠「本侧补不动才认」永远轮不到它（影库慢慢更也一直有得补），
+            # 所以每轮给几个名额，让它们逐步长齐对面身份（v1.15.16）。
+            if not race_probe_take():
+                return None
+            log(f"  顺带认一次 {SIDE_LABELS[other]}：看看同一部在那边有没有更新的…")
+        else:
+            log(f"  本侧这次补不动，去 {SIDE_LABELS[other]} 找同一部有没有更新的…")
         if not discover_side(item, other, cfg, log):
             return None
     alt_check = check_side(item, other, cfg, log, None)
@@ -2182,6 +2219,219 @@ def race_line(item: dict) -> str:
         head += f"（{when}）"
     why = str(row.get("why") or "")
     return head + (f"\n{why}" if why else "")
+
+
+def bind_alt_batch(cfg: dict, log: Optional[Callable] = None, side: str = "",
+                   apply: bool = False, limit: int = 0, force: bool = False,
+                   sleep_s: float = 1.0,
+                   report_dir: Optional[Path] = None) -> dict:
+    """给存量条目补绑「另一侧」身份（v1.15.16）。
+
+    老条目当年只绑了一侧（影库链接或 Telegram 频道），双侧比数里另一侧永远是空的。
+    这里顺着清单一条条去对面认：影库侧按剧名搜同剧页、Telegram 侧全局搜频道组，
+    两道闸门不变（同版 `same_edition` + 季号 + 相似度），认不到就记一笔退避。
+
+    默认**只预览**：真去搜、只写报告，绝不改 `watchlist.json`。
+    `apply=True` 才落盘——先备份清单，再在配置锁内只合并 `alt` / `alt_lookup` 两个键，
+    别的字段（集数、链接、频道、结果）一个都不碰，回滚就是还原备份。
+    """
+    say = log or (lambda _m: None)
+    items = [i for i in (cfg.get("items") or []) if isinstance(i, dict) and i.get("id")]
+    total = len(items)
+    want = side if side in SIDES else ""
+    rows: list[dict] = []
+    attempts = 0
+    hit = 0
+    skipped = {"already": 0, "backoff": 0, "noname": 0}
+    t_start = time.time()
+    spent = 0.0
+
+    say(f"补绑对面的身份：清单 {total} 条，{'落盘' if apply else '只预览（不写清单）'}"
+        f"{f'，最多试 {limit} 条' if limit else ''}")
+
+    for pos, item in enumerate(items, 1):
+        target = want or other_side(side_of(item))
+        row = {
+            "id": str(item.get("id")), "name": str(item.get("name") or ""),
+            "kind": str(item.get("kind") or ""), "have": int(item.get("have_upto") or 0),
+            "target": target, "ok": False, "skip": "", "reason": "",
+            "latest": 0, "title": "", "where": "", "sec": 0.0,
+        }
+        if not row["name"].strip():
+            row["skip"] = "noname"
+            skipped["noname"] += 1
+            rows.append(row)
+            continue
+        if not force and side_ready(item, target):
+            row["skip"] = "already"
+            skipped["already"] += 1
+            rows.append(row)
+            continue
+        if not force and not _alt_lookup_due(item, target, cfg):
+            row["skip"] = "backoff"
+            skipped["backoff"] += 1
+            rows.append(row)
+            continue
+
+        attempts += 1
+        lines: list[str] = []
+
+        def note(msg: str, _lines=lines) -> None:
+            text = str(msg).rstrip()
+            if text:
+                _lines.append(text.strip())
+            say(msg)
+
+        say("")
+        say(f"【{pos}/{total}】{row['name']}（本地第 {row['have']} 集）"
+            f"→ 去 {SIDE_LABELS.get(target, target)} 认一次")
+        t0 = time.time()
+        try:
+            ok = discover_side(item, target, cfg, note)
+        except Exception as exc:               # noqa: BLE001 - 单条失败不影响别的
+            ok = False
+            row["reason"] = f"{type(exc).__name__}: {exc}"
+            say(f"  ✗ 认对面出错：{row['reason']}")
+        row["sec"] = round(time.time() - t0, 1)
+        spent += row["sec"]
+        row["ok"] = bool(ok)
+        if ok:
+            hit += 1
+            alt = alt_of(item, target)
+            row["latest"] = int(alt.get("latest") or 0)
+            row["title"] = str(alt.get("title") or alt.get("source_title") or "")
+            if target == "telegram":
+                chats = alt.get("telegram_chats") or []
+                row["where"] = (f"{len(chats)} 个频道合并" if chats
+                                else str(alt.get("telegram_chat") or ""))
+            else:
+                row["where"] = str(alt.get("url") or "")
+        elif not row["reason"]:
+            row["reason"] = lines[-1] if lines else "没找到"
+        rows.append(row)
+
+        if limit and attempts >= limit:
+            say(f"  到上限 {limit} 条，先停（下次再接着认剩下的）")
+            for rest in items[pos:]:
+                rows.append({
+                    "id": str(rest.get("id")), "name": str(rest.get("name") or ""),
+                    "kind": str(rest.get("kind") or ""),
+                    "have": int(rest.get("have_upto") or 0),
+                    "target": other_side(side_of(rest)) if not want else want,
+                    "ok": False, "skip": "notreached", "reason": "", "latest": 0,
+                    "title": "", "where": "", "sec": 0.0,
+                })
+            break
+        if sleep_s > 0 and pos < total:
+            time.sleep(sleep_s)
+
+    rate = (spent / attempts) if attempts else 0.0
+    decided = [r for r in rows if not r["skip"]]
+    left = max(0, total - skipped["already"] - skipped["noname"])
+    summary = {
+        "at": now_text(), "items": total, "attempted": attempts, "hit": hit,
+        "already": skipped["already"], "backoff": skipped["backoff"],
+        "noname": skipped["noname"], "sec": round(spent, 1),
+        "avg_sec": round(rate, 1),
+        "eta_minutes": round(rate * max(0, left - attempts) / 60, 1),
+        "apply": bool(apply), "rows": rows,
+    }
+
+    # ---- 报告（预览也写，方便复核；落在数据目录下，不进仓库） ----
+    out_dir = Path(report_dir) if report_dir else TOOL_DIR
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    md_path = out_dir / f"bind-alt-{stamp}.md"
+    js_path = out_dir / f"bind-alt-{stamp}.json"
+    with contextlib.suppress(OSError):
+        out_dir.mkdir(parents=True, exist_ok=True)
+        head = [
+            f"# 补绑对面身份报告 {summary['at']}",
+            "",
+            f"- 清单条目 {total} 条；这次去认 {attempts} 条，认出 {hit} 条"
+            f"（{('%.0f%%' % (100.0 * hit / attempts)) if attempts else '—'}）",
+            f"- 已有对面身份跳过 {skipped['already']} 条；退避中跳过 {skipped['backoff']} 条；"
+            f"没有剧名跳过 {skipped['noname']} 条",
+            f"- 用时 {summary['sec']} 秒，平均 {summary['avg_sec']} 秒/条；"
+            f"剩下约 {left - attempts} 条预计还要 {summary['eta_minutes']} 分钟",
+            f"- 模式：{'已写入清单' if apply else '仅预览，未写清单'}",
+            "",
+            "| # | 条目 | 本地集数 | 对面 | 结果 | 对面到第几集 | 对面是谁 | 秒 |",
+            "|---|---|---|---|---|---|---|---|",
+        ]
+        for n, r in enumerate(rows, 1):
+            if r["skip"] == "already":
+                verdict = "已绑，跳过"
+            elif r["skip"] == "backoff":
+                verdict = "退避中，跳过"
+            elif r["skip"] == "noname":
+                verdict = "没有剧名，跳过"
+            elif r["skip"] == "notreached":
+                verdict = "这次没轮到（下次接着认）"
+            else:
+                verdict = "认出" if r["ok"] else f"没认出（{r['reason']}）"
+            head.append(
+                f"| {n} | {r['name'] or r['id']} | {r['have']} | "
+                f"{SIDE_LABELS.get(r['target'], r['target'])} | {verdict} | "
+                f"{r['latest'] or '—'} | {r['where'] or '—'} | {r['sec'] or '—'} |")
+        head += ["", "## 认不出的原因（逐条）", ""]
+        misses = [r for r in rows if not r["ok"] and not r["skip"]]
+        if not misses:
+            head.append("（没有认不出的）")
+        for r in misses:
+            head.append(f"- {r['name']}：{r['reason']}")
+        md_path.write_text("\n".join(head) + "\n", encoding="utf-8")
+        write_json(js_path, summary)
+    summary["report_md"] = str(md_path)
+    summary["report_json"] = str(js_path)
+
+    say("")
+    say(f"补绑对面：去认 {attempts} 条，认出 {hit} 条"
+        f"（已绑跳过 {skipped['already']}、退避跳过 {skipped['backoff']}、"
+        f"没剧名 {skipped['noname']}），用时 {summary['sec']} 秒")
+    say(f"报告：{md_path}")
+
+    # ---- 落盘（只有 apply 才走） ----
+    if apply and hit:
+        backup = out_dir / f"watchlist.backup-bindalt-{stamp}.json"
+        wrote = 0
+        try:
+            if CONFIG_FILE.exists():
+                shutil.copy2(CONFIG_FILE, backup)
+            disk = load_config()
+            by_id = {str(i.get("id")): i for i in (disk.get("items") or [])
+                     if isinstance(i, dict)}
+            mem_by_id = {str(i.get("id")): i for i in items}
+            for r in rows:
+                if not r["ok"]:
+                    continue
+                tgt_item = by_id.get(r["id"])
+                src_item = mem_by_id.get(r["id"])
+                if not tgt_item or not src_item:
+                    continue
+                alt = src_item.get("alt")
+                if isinstance(alt, dict) and alt:
+                    tgt_item["alt"] = copy.deepcopy(alt)
+                seen = src_item.get("alt_lookup")
+                if isinstance(seen, dict) and seen:
+                    tgt_item["alt_lookup"] = copy.deepcopy(seen)
+                wrote += 1
+            if wrote:
+                save_config(disk, keep_disk_settings=True)
+        except Exception as exc:               # noqa: BLE001
+            summary["apply_error"] = f"{type(exc).__name__}: {exc}"
+            say(f"✗ 写清单失败：{summary['apply_error']}（原清单已备份在 {backup}）")
+        else:
+            summary["wrote"] = wrote
+            summary["backup"] = str(backup)
+            say(f"已写入清单 {wrote} 条（只合并 alt / alt_lookup）；备份：{backup}")
+            with contextlib.suppress(OSError):
+                with open(md_path, "a", encoding="utf-8") as fh:
+                    fh.write(f"\n已写入清单 {wrote} 条；备份 {backup}\n")
+    elif apply:
+        say("没有认出任何一条，清单没动。")
+    else:
+        say("预览模式：清单没动。确认没问题后加 --apply 落盘。")
+    return summary
 
 
 def clear_detail_cache() -> None:
@@ -5987,6 +6237,7 @@ def run_all(cfg: dict, state: dict, log: Callable,
     cancelled = False
     try:
         clear_detail_cache()
+        race_probe_reset(cfg)
         _TG_CHECK_MEM.clear()
         _TG_SEARCH_MEM.clear()
         # 上一轮要是异常退出，中间件可能还堆着，开跑前先扫一遍（本轮产物也不留）
