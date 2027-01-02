@@ -18,7 +18,7 @@ description: 使用与维护「己间 OMIYRA（原视频追更管家）」——
 
 核心承诺：**合并后的成片位置不变、命名不变、不产生副本**。
 
-当前版本 **1.15.16**（`brand.py` 的 `VERSION`，与 `packaging\version_info.txt` 同步）；GitHub Release 已挂 `OMIYRA.exe` + `.sha256`（v1.15.16：40,039,195 B / SHA256 `08cb0c10…0b8b20`，构建 2027-01-02 08:18:10）。1.15.16 的 `dist-onefile\OMIYRA.exe` 是本机新打包产物，装机版仍按验收单不动。
+当前版本 **1.15.17**（`brand.py` 的 `VERSION`，与 `packaging\version_info.txt` 同步）；GitHub Release 已挂 `OMIYRA.exe` + `.sha256`（v1.15.17：40,040,248 B / SHA256 `7f5ea90e…661ad0`，构建 2027-01-02 08:55:21）。1.15.17 的 `dist-onefile\OMIYRA.exe` 是本机新打包产物，装机版仍按验收单不动。
 
 ## 固定环境（动手前先 `Test-Path` 核对）
 
@@ -273,7 +273,9 @@ description: 使用与维护「己间 OMIYRA（原视频追更管家）」——
   （135 条约 80 分钟），必须留 `--limit` 分批；tgsearch 会话库独占，认对面期间不能并发跑 GUI 搜索。
   每轮额度走 `race_probe_reset` / `race_probe_take`（`settings.alt_lookup_per_run`，默认 3，0=退回
   「只在补不动时认」的 1.15.15 口径）；额度只在 `run_all` 开头充，单条调用（`_RACE_PROBE["left"] is None`）
-  不扣。改这块必跑 `tests/test_v11516_bind_alt.py`（52 项）。
+  不扣。改这块必跑 `tests/test_v11516_bind_alt.py`（55 项）。**新命令行参数必须同时加进
+  `app.py` 的 `CLI_FLAGS`**，否则单文件 exe 会当成「没参数」直接开界面（1.15.16 就翻在这儿，
+  py-spy 抓到主线程停在 `gui.mainloop`）。
 - **bbolt 独占**：两个 `tgsearch` 进程同时开会都超时；并发只能靠 `-batch -jobs` 在进程内做。
   **别把 `D:\tools\telegram-downloader\bin\tgsearch.exe` 换回旧版**：2026-12-28 起新版在会话库被占用时会
   自动改用只读快照（stderr 会有一行「会话库被其它进程占用，改用只读快照继续」），旧版会 `open bolt: timeout`。

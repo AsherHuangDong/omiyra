@@ -256,6 +256,25 @@ core.check_side = orig_check_side
 core.discover_side = orig_discover
 core.TOOL_DIR = real_tool_dir
 
+
+# ------------------------------------------------------------ 10) 单文件 exe 的分流白名单
+import io as _io
+import re as _re
+import contextlib as _cl
+import app as _app
+import video_updater as _vu
+
+_buf = _io.StringIO()
+try:
+    with _cl.redirect_stdout(_buf):
+        _vu.main(["--help"])
+except SystemExit:
+    pass
+_help_flags = set(_re.findall(r"^\s{2,}(--[a-z][a-z-]+)", _buf.getvalue(), _re.M))
+check("--bind-alt" in _app.CLI_FLAGS, "exe 分流：--bind-alt 必须在 CLI_FLAGS 里（漏了会直接开界面）")
+_typos = sorted(f for f in _app.CLI_FLAGS if f not in _help_flags)
+check(not _typos, f"exe 分流：白名单里没有写错的参数，可疑的是 {_typos}")
+check("--bind-alt" in _help_flags, "exe 分流：--bind-alt 确实在命令行参数里")
 print(f"通过 {ok} 项" if not bad else f"通过 {ok} 项，失败 {len(bad)} 项")
 for msg in bad:
     print("  ✗", msg)

@@ -20,6 +20,9 @@ CLI_FLAGS = {
     "--check", "--status", "--init", "--match", "--item", "--backup", "--restore",
     "--list-backups", "--managed", "--forget-missing", "--purge-bin",
     "--install-purge-task", "--quiet",
+    # v1.15.16：补绑对面。漏进这张表的后果不是「参数不认识」而是**直接开界面**，
+    # 命令行跑的人会以为卡住了（1.15.16 的单文件版就是这么翻车的，脚本里跑不动）。
+    "--bind-alt",
 }
 
 
