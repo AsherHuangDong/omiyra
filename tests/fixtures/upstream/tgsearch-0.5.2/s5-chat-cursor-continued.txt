@@ -1,0 +1,2077 @@
+# tgsearch-evidence v1
+{"tool": "tgsearch", "version": "0.5.2", "writtenAt": "2027-01-02T16:30:19Z", "status": "SUCCESS", "readMode": "local", "dataAgeSeconds": 25, "sha256": "24b0e2a97c7ee74048016e565b095984628a7679214a3bc203e396cf30a04171", "size": 49441, "sanitized": true, "sourceSha256": "221a7082dc44a5144058724aa20743588ab0cad1f838c265d04f812b63d37519"}
+
+{
+  "chatId": 9000000001,
+  "chatTitle": "示例频道",
+  "hasMore": true,
+  "hits": [
+    {
+      "album": [
+        {
+          "duration": 0,
+          "ext": "jpg",
+          "file": "示例-001-0.jpg",
+          "height": 473,
+          "id": 420010,
+          "kind": "photo",
+          "size": 195059,
+          "text": "",
+          "width": 800
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 0,
+      "id": 410001,
+      "text": "示例正文 001"
+    },
+    {
+      "album": [
+        {
+          "duration": 0,
+          "ext": "jpg",
+          "file": "示例-002-0.jpg",
+          "height": 800,
+          "id": 420020,
+          "kind": "photo",
+          "size": 67072,
+          "text": "",
+          "width": 450
+        },
+        {
+          "duration": 152,
+          "ext": "mp4",
+          "file": "示例-002-1.mp4",
+          "height": 720,
+          "id": 420021,
+          "kind": "document",
+          "size": 42309987,
+          "text": "",
+          "width": 1280
+        },
+        {
+          "duration": 231,
+          "ext": "mp4",
+          "file": "示例-002-2.mp4",
+          "height": 720,
+          "id": 420022,
+          "kind": "document",
+          "size": 70244929,
+          "text": "",
+          "width": 1280
+        },
+        {
+          "duration": 180,
+          "ext": "mp4",
+          "file": "示例-002-3.mp4",
+          "height": 720,
+          "id": 420023,
+          "kind": "document",
+          "size": 52970204,
+          "text": "",
+          "width": 1280
+        },
+        {
+          "duration": 244,
+          "ext": "mp4",
+          "file": "示例-002-4.mp4",
+          "height": 720,
+          "id": 420024,
+          "kind": "document",
+          "size": 74640468,
+          "text": "",
+          "width": 1280
+        },
+        {
+          "duration": 137,
+          "ext": "mp4",
+          "file": "示例-002-5.mp4",
+          "height": 720,
+          "id": 420025,
+          "kind": "document",
+          "size": 41724296,
+          "text": "",
+          "width": 1280
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 14383730899776872,
+      "id": 410002,
+      "text": "示例正文 002"
+    },
+    {
+      "album": [
+        {
+          "duration": 407,
+          "ext": "mp4",
+          "file": "示例-003-0.mp4",
+          "height": 1080,
+          "id": 420030,
+          "kind": "document",
+          "size": 300881470,
+          "text": "",
+          "width": 1922
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 0,
+      "id": 410003,
+      "text": "示例正文 003"
+    },
+    {
+      "album": [
+        {
+          "duration": 0,
+          "ext": "jpg",
+          "file": "示例-004-0.jpg",
+          "height": 800,
+          "id": 420040,
+          "kind": "photo",
+          "size": 154786,
+          "text": "",
+          "width": 600
+        },
+        {
+          "duration": 436,
+          "ext": "mp4",
+          "file": "示例-004-1.mp4",
+          "height": 1080,
+          "id": 420041,
+          "kind": "document",
+          "size": 102438899,
+          "text": "",
+          "width": 608
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 14383728880467688,
+      "id": 410004,
+      "text": "示例正文 004"
+    },
+    {
+      "album": [
+        {
+          "duration": 0,
+          "ext": "jpg",
+          "file": "示例-005-0.jpg",
+          "height": 800,
+          "id": 420050,
+          "kind": "photo",
+          "size": 201117,
+          "text": "",
+          "width": 600
+        },
+        {
+          "duration": 205,
+          "ext": "mp4",
+          "file": "示例-005-1.mp4",
+          "height": 1080,
+          "id": 420051,
+          "kind": "document",
+          "size": 67712666,
+          "text": "",
+          "width": 608
+        },
+        {
+          "duration": 231,
+          "ext": "mp4",
+          "file": "示例-005-2.mp4",
+          "height": 1080,
+          "id": 420052,
+          "kind": "document",
+          "size": 53151019,
+          "text": "",
+          "width": 608
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 14383728869331064,
+      "id": 410005,
+      "text": "示例正文 005"
+    },
+    {
+      "album": [
+        {
+          "duration": 204,
+          "ext": "mp4",
+          "file": "示例-006-0.mp4",
+          "height": 480,
+          "id": 420060,
+          "kind": "document",
+          "size": 33482582,
+          "text": "",
+          "width": 854
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 0,
+      "id": 410006,
+      "text": "示例正文 006"
+    },
+    {
+      "album": [
+        {
+          "duration": 228,
+          "ext": "mp4",
+          "file": "示例-007-0.mp4",
+          "height": 480,
+          "id": 420070,
+          "kind": "document",
+          "size": 40596395,
+          "text": "",
+          "width": 854
+        },
+        {
+          "duration": 201,
+          "ext": "mp4",
+          "file": "示例-007-1.mp4",
+          "height": 480,
+          "id": 420071,
+          "kind": "document",
+          "size": 32064765,
+          "text": "",
+          "width": 854
+        },
+        {
+          "duration": 207,
+          "ext": "mp4",
+          "file": "示例-007-2.mp4",
+          "height": 480,
+          "id": 420072,
+          "kind": "document",
+          "size": 30395312,
+          "text": "",
+          "width": 854
+        },
+        {
+          "duration": 244,
+          "ext": "mp4",
+          "file": "示例-007-3.mp4",
+          "height": 480,
+          "id": 420073,
+          "kind": "document",
+          "size": 43792225,
+          "text": "",
+          "width": 854
+        },
+        {
+          "duration": 228,
+          "ext": "mp4",
+          "file": "示例-007-4.mp4",
+          "height": 480,
+          "id": 420074,
+          "kind": "document",
+          "size": 36473621,
+          "text": "",
+          "width": 854
+        },
+        {
+          "duration": 211,
+          "ext": "mp4",
+          "file": "示例-007-5.mp4",
+          "height": 480,
+          "id": 420075,
+          "kind": "document",
+          "size": 32787289,
+          "text": "",
+          "width": 854
+        },
+        {
+          "duration": 209,
+          "ext": "mp4",
+          "file": "示例-007-6.mp4",
+          "height": 480,
+          "id": 420076,
+          "kind": "document",
+          "size": 30765990,
+          "text": "",
+          "width": 854
+        },
+        {
+          "duration": 203,
+          "ext": "mp4",
+          "file": "示例-007-7.mp4",
+          "height": 480,
+          "id": 420077,
+          "kind": "document",
+          "size": 38856468,
+          "text": "",
+          "width": 854
+        },
+        {
+          "duration": 237,
+          "ext": "mp4",
+          "file": "示例-007-8.mp4",
+          "height": 480,
+          "id": 420078,
+          "kind": "document",
+          "size": 31906156,
+          "text": "",
+          "width": 854
+        },
+        {
+          "duration": 356,
+          "ext": "mp4",
+          "file": "示例-007-9.mp4",
+          "height": 480,
+          "id": 420079,
+          "kind": "document",
+          "size": 55958553,
+          "text": "",
+          "width": 854
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 14383728811212304,
+      "id": 410007,
+      "text": "示例正文 007"
+    },
+    {
+      "album": [
+        {
+          "duration": 962,
+          "ext": "mp4",
+          "file": "示例-008-0.mp4",
+          "height": 1080,
+          "id": 420080,
+          "kind": "document",
+          "size": 641551775,
+          "text": "",
+          "width": 1920
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 0,
+      "id": 410008,
+      "text": "示例正文 008"
+    },
+    {
+      "album": [
+        {
+          "duration": 0,
+          "ext": "jpg",
+          "file": "示例-009-0.jpg",
+          "height": 800,
+          "id": 420090,
+          "kind": "photo",
+          "size": 177000,
+          "text": "",
+          "width": 600
+        },
+        {
+          "duration": 323,
+          "ext": "mp4",
+          "file": "示例-009-1.mp4",
+          "height": 1080,
+          "id": 420091,
+          "kind": "document",
+          "size": 188977563,
+          "text": "",
+          "width": 1920
+        },
+        {
+          "duration": 343,
+          "ext": "mp4",
+          "file": "示例-009-2.mp4",
+          "height": 1080,
+          "id": 420092,
+          "kind": "document",
+          "size": 238684682,
+          "text": "",
+          "width": 1920
+        },
+        {
+          "duration": 312,
+          "ext": "mp4",
+          "file": "示例-009-3.mp4",
+          "height": 1080,
+          "id": 420093,
+          "kind": "document",
+          "size": 223610798,
+          "text": "",
+          "width": 1920
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 14383727479252928,
+      "id": 410009,
+      "text": "示例正文 009"
+    },
+    {
+      "album": [
+        {
+          "duration": 0,
+          "ext": "jpg",
+          "file": "示例-010-0.jpg",
+          "height": 320,
+          "id": 420100,
+          "kind": "photo",
+          "size": 75857,
+          "text": "",
+          "width": 240
+        },
+        {
+          "duration": 242,
+          "ext": "mp4",
+          "file": "示例-010-1.mp4",
+          "height": 1080,
+          "id": 420101,
+          "kind": "document",
+          "size": 48459597,
+          "text": "",
+          "width": 608
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 14383726842585464,
+      "id": 410010,
+      "text": "示例正文 010"
+    },
+    {
+      "album": [
+        {
+          "duration": 0,
+          "ext": "jpg",
+          "file": "示例-011-0.jpg",
+          "height": 800,
+          "id": 420110,
+          "kind": "photo",
+          "size": 162624,
+          "text": "",
+          "width": 600
+        },
+        {
+          "duration": 748,
+          "ext": "mp4",
+          "file": "示例-011-1.mp4",
+          "height": 1080,
+          "id": 420111,
+          "kind": "document",
+          "size": 134173819,
+          "text": "",
+          "width": 608
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 14383725997501800,
+      "id": 410011,
+      "text": "示例正文 011"
+    },
+    {
+      "album": [
+        {
+          "duration": 41,
+          "ext": "mp4",
+          "file": "示例-012-0.mp4",
+          "height": 720,
+          "id": 420120,
+          "kind": "document",
+          "size": 20074210,
+          "text": "",
+          "width": 1280
+        },
+        {
+          "duration": 196,
+          "ext": "mp4",
+          "file": "示例-012-1.mp4",
+          "height": 1280,
+          "id": 420121,
+          "kind": "document",
+          "size": 82325525,
+          "text": "",
+          "width": 720
+        },
+        {
+          "duration": 152,
+          "ext": "mp4",
+          "file": "示例-012-2.mp4",
+          "height": 1280,
+          "id": 420122,
+          "kind": "document",
+          "size": 64577492,
+          "text": "",
+          "width": 720
+        },
+        {
+          "duration": 177,
+          "ext": "mp4",
+          "file": "示例-012-3.mp4",
+          "height": 1280,
+          "id": 420123,
+          "kind": "document",
+          "size": 80618828,
+          "text": "",
+          "width": 720
+        },
+        {
+          "duration": 155,
+          "ext": "mp4",
+          "file": "示例-012-4.mp4",
+          "height": 1920,
+          "id": 420124,
+          "kind": "document",
+          "size": 208364931,
+          "text": "",
+          "width": 1080
+        },
+        {
+          "duration": 247,
+          "ext": "mp4",
+          "file": "示例-012-5.mp4",
+          "height": 1280,
+          "id": 420125,
+          "kind": "document",
+          "size": 105478074,
+          "text": "",
+          "width": 720
+        },
+        {
+          "duration": 461,
+          "ext": "mp4",
+          "file": "示例-012-6.mp4",
+          "height": 1280,
+          "id": 420126,
+          "kind": "document",
+          "size": 182925785,
+          "text": "",
+          "width": 720
+        },
+        {
+          "duration": 129,
+          "ext": "mp4",
+          "file": "示例-012-7.mp4",
+          "height": 1280,
+          "id": 420127,
+          "kind": "document",
+          "size": 80062312,
+          "text": "",
+          "width": 720
+        },
+        {
+          "duration": 47,
+          "ext": "mp4",
+          "file": "示例-012-8.mp4",
+          "height": 720,
+          "id": 420128,
+          "kind": "document",
+          "size": 16520151,
+          "text": "",
+          "width": 1280
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 14383011040257084,
+      "id": 410012,
+      "text": "示例正文 012"
+    },
+    {
+      "album": [
+        {
+          "duration": 0,
+          "ext": "jpg",
+          "file": "示例-013-0.jpg",
+          "height": 800,
+          "id": 420130,
+          "kind": "photo",
+          "size": 177709,
+          "text": "",
+          "width": 593
+        },
+        {
+          "duration": 470,
+          "ext": "mp4",
+          "file": "示例-013-1.mp4",
+          "height": 1080,
+          "id": 420131,
+          "kind": "document",
+          "size": 124626576,
+          "text": "",
+          "width": 608
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 14383008115915960,
+      "id": 410013,
+      "text": "示例正文 013"
+    },
+    {
+      "album": [
+        {
+          "duration": 0,
+          "ext": "jpg",
+          "file": "示例-014-0.jpg",
+          "height": 800,
+          "id": 420140,
+          "kind": "photo",
+          "size": 103977,
+          "text": "",
+          "width": 593
+        },
+        {
+          "duration": 484,
+          "ext": "mp4",
+          "file": "示例-014-1.mp4",
+          "height": 1080,
+          "id": 420141,
+          "kind": "document",
+          "size": 116092770,
+          "text": "",
+          "width": 608
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 14383007512797584,
+      "id": 410014,
+      "text": "示例正文 014"
+    },
+    {
+      "album": [
+        {
+          "duration": 0,
+          "ext": "jpg",
+          "file": "示例-015-0.jpg",
+          "height": 800,
+          "id": 420150,
+          "kind": "photo",
+          "size": 189770,
+          "text": "",
+          "width": 592
+        },
+        {
+          "duration": 282,
+          "ext": "mp4",
+          "file": "示例-015-1.mp4",
+          "height": 1080,
+          "id": 420151,
+          "kind": "document",
+          "size": 64444347,
+          "text": "",
+          "width": 608
+        },
+        {
+          "duration": 260,
+          "ext": "mp4",
+          "file": "示例-015-2.mp4",
+          "height": 1080,
+          "id": 420152,
+          "kind": "document",
+          "size": 64595402,
+          "text": "",
+          "width": 608
+        },
+        {
+          "duration": 230,
+          "ext": "mp4",
+          "file": "示例-015-3.mp4",
+          "height": 1080,
+          "id": 420153,
+          "kind": "document",
+          "size": 54586945,
+          "text": "",
+          "width": 608
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 14383007144211712,
+      "id": 410015,
+      "text": "示例正文 015"
+    },
+    {
+      "album": [
+        {
+          "duration": 120,
+          "ext": "mp4",
+          "file": "示例-016-0.mp4",
+          "height": 720,
+          "id": 420160,
+          "kind": "document",
+          "size": 42773998,
+          "text": "",
+          "width": 1280
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 0,
+      "id": 410016,
+      "text": "示例正文 016"
+    },
+    {
+      "album": [
+        {
+          "duration": 500,
+          "ext": "mp4",
+          "file": "示例-017-0.mp4",
+          "height": 1080,
+          "id": 420170,
+          "kind": "document",
+          "size": 453777805,
+          "text": "",
+          "width": 1920
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 0,
+      "id": 410017,
+      "text": "示例正文 017"
+    },
+    {
+      "album": [
+        {
+          "duration": 187,
+          "ext": "mp4",
+          "file": "示例-018-0.mp4",
+          "height": 1080,
+          "id": 420180,
+          "kind": "document",
+          "size": 44345988,
+          "text": "",
+          "width": 608
+        },
+        {
+          "duration": 214,
+          "ext": "mp4",
+          "file": "示例-018-1.mp4",
+          "height": 1080,
+          "id": 420181,
+          "kind": "document",
+          "size": 56042982,
+          "text": "",
+          "width": 608
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 14382989619222824,
+      "id": 410018,
+      "text": "示例正文 018"
+    },
+    {
+      "album": [
+        {
+          "duration": 0,
+          "ext": "jpg",
+          "file": "示例-019-0.jpg",
+          "height": 800,
+          "id": 420190,
+          "kind": "photo",
+          "size": 241496,
+          "text": "",
+          "width": 450
+        },
+        {
+          "duration": 234,
+          "ext": "mp4",
+          "file": "示例-019-1.mp4",
+          "height": 1080,
+          "id": 420191,
+          "kind": "document",
+          "size": 54281652,
+          "text": "",
+          "width": 608
+        },
+        {
+          "duration": 297,
+          "ext": "mp4",
+          "file": "示例-019-2.mp4",
+          "height": 1080,
+          "id": 420192,
+          "kind": "document",
+          "size": 68902918,
+          "text": "",
+          "width": 608
+        },
+        {
+          "duration": 311,
+          "ext": "mp4",
+          "file": "示例-019-3.mp4",
+          "height": 1080,
+          "id": 420193,
+          "kind": "document",
+          "size": 63010331,
+          "text": "",
+          "width": 608
+        },
+        {
+          "duration": 504,
+          "ext": "mp4",
+          "file": "示例-019-4.mp4",
+          "height": 1080,
+          "id": 420194,
+          "kind": "document",
+          "size": 112778400,
+          "text": "",
+          "width": 608
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 14382988611035912,
+      "id": 410019,
+      "text": "示例正文 019"
+    },
+    {
+      "album": [
+        {
+          "duration": 0,
+          "ext": "jpg",
+          "file": "示例-020-0.jpg",
+          "height": 800,
+          "id": 420200,
+          "kind": "photo",
+          "size": 104535,
+          "text": "",
+          "width": 593
+        },
+        {
+          "duration": 263,
+          "ext": "mp4",
+          "file": "示例-020-1.mp4",
+          "height": 1080,
+          "id": 420201,
+          "kind": "document",
+          "size": 70737628,
+          "text": "",
+          "width": 608
+        },
+        {
+          "duration": 353,
+          "ext": "mp4",
+          "file": "示例-020-2.mp4",
+          "height": 1080,
+          "id": 420202,
+          "kind": "document",
+          "size": 78008403,
+          "text": "",
+          "width": 608
+        },
+        {
+          "duration": 306,
+          "ext": "mp4",
+          "file": "示例-020-3.mp4",
+          "height": 1080,
+          "id": 420203,
+          "kind": "document",
+          "size": 56592754,
+          "text": "",
+          "width": 608
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 14382987981944536,
+      "id": 410020,
+      "text": "示例正文 020"
+    },
+    {
+      "album": [
+        {
+          "duration": 0,
+          "ext": "jpg",
+          "file": "示例-021-0.jpg",
+          "height": 800,
+          "id": 420210,
+          "kind": "photo",
+          "size": 115111,
+          "text": "",
+          "width": 600
+        },
+        {
+          "duration": 393,
+          "ext": "mp4",
+          "file": "示例-021-1.mp4",
+          "height": 1080,
+          "id": 420211,
+          "kind": "document",
+          "size": 76553299,
+          "text": "",
+          "width": 608
+        },
+        {
+          "duration": 330,
+          "ext": "mp4",
+          "file": "示例-021-2.mp4",
+          "height": 1080,
+          "id": 420212,
+          "kind": "document",
+          "size": 67428931,
+          "text": "",
+          "width": 608
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 14382987650502232,
+      "id": 410021,
+      "text": "示例正文 021"
+    },
+    {
+      "album": [
+        {
+          "duration": 0,
+          "ext": "jpg",
+          "file": "示例-022-0.jpg",
+          "height": 800,
+          "id": 420220,
+          "kind": "photo",
+          "size": 123002,
+          "text": "",
+          "width": 450
+        },
+        {
+          "duration": 264,
+          "ext": "mp4",
+          "file": "示例-022-1.mp4",
+          "height": 1080,
+          "id": 420221,
+          "kind": "document",
+          "size": 74837817,
+          "text": "",
+          "width": 608
+        },
+        {
+          "duration": 225,
+          "ext": "mp4",
+          "file": "示例-022-2.mp4",
+          "height": 1080,
+          "id": 420222,
+          "kind": "document",
+          "size": 55931057,
+          "text": "",
+          "width": 608
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 14382987639183520,
+      "id": 410022,
+      "text": "示例正文 022"
+    },
+    {
+      "album": [
+        {
+          "duration": 0,
+          "ext": "jpg",
+          "file": "示例-023-0.jpg",
+          "height": 800,
+          "id": 420230,
+          "kind": "photo",
+          "size": 140087,
+          "text": "",
+          "width": 600
+        },
+        {
+          "duration": 130,
+          "ext": "mp4",
+          "file": "示例-023-1.mp4",
+          "height": 1080,
+          "id": 420231,
+          "kind": "document",
+          "size": 32805408,
+          "text": "",
+          "width": 608
+        },
+        {
+          "duration": 434,
+          "ext": "mp4",
+          "file": "示例-023-2.mp4",
+          "height": 1080,
+          "id": 420232,
+          "kind": "document",
+          "size": 84797934,
+          "text": "",
+          "width": 608
+        },
+        {
+          "duration": 270,
+          "ext": "mp4",
+          "file": "示例-023-3.mp4",
+          "height": 1080,
+          "id": 420233,
+          "kind": "document",
+          "size": 72191090,
+          "text": "",
+          "width": 608
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 14382987597348992,
+      "id": 410023,
+      "text": "示例正文 023"
+    },
+    {
+      "album": [
+        {
+          "duration": 0,
+          "ext": "jpg",
+          "file": "示例-024-0.jpg",
+          "height": 320,
+          "id": 420240,
+          "kind": "photo",
+          "size": 35424,
+          "text": "",
+          "width": 233
+        },
+        {
+          "duration": 572,
+          "ext": "mp4",
+          "file": "示例-024-1.mp4",
+          "height": 1080,
+          "id": 420241,
+          "kind": "document",
+          "size": 120478749,
+          "text": "",
+          "width": 608
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 14382986630197000,
+      "id": 410024,
+      "text": "示例正文 024"
+    },
+    {
+      "album": [
+        {
+          "duration": 0,
+          "ext": "jpg",
+          "file": "示例-025-0.jpg",
+          "height": 320,
+          "id": 420250,
+          "kind": "photo",
+          "size": 34317,
+          "text": "",
+          "width": 217
+        },
+        {
+          "duration": 462,
+          "ext": "mp4",
+          "file": "示例-025-1.mp4",
+          "height": 1080,
+          "id": 420251,
+          "kind": "document",
+          "size": 124557222,
+          "text": "",
+          "width": 608
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 14382982153517216,
+      "id": 410025,
+      "text": "示例正文 025"
+    },
+    {
+      "album": [
+        {
+          "duration": 41,
+          "ext": "mp4",
+          "file": "示例-026-0.mp4",
+          "height": 720,
+          "id": 420260,
+          "kind": "document",
+          "size": 20074210,
+          "text": "",
+          "width": 1280
+        },
+        {
+          "duration": 196,
+          "ext": "mp4",
+          "file": "示例-026-1.mp4",
+          "height": 1280,
+          "id": 420261,
+          "kind": "document",
+          "size": 82325525,
+          "text": "",
+          "width": 720
+        },
+        {
+          "duration": 152,
+          "ext": "mp4",
+          "file": "示例-026-2.mp4",
+          "height": 1280,
+          "id": 420262,
+          "kind": "document",
+          "size": 64577492,
+          "text": "",
+          "width": 720
+        },
+        {
+          "duration": 177,
+          "ext": "mp4",
+          "file": "示例-026-3.mp4",
+          "height": 1280,
+          "id": 420263,
+          "kind": "document",
+          "size": 80618828,
+          "text": "",
+          "width": 720
+        },
+        {
+          "duration": 155,
+          "ext": "mp4",
+          "file": "示例-026-4.mp4",
+          "height": 1920,
+          "id": 420264,
+          "kind": "document",
+          "size": 208364931,
+          "text": "",
+          "width": 1080
+        },
+        {
+          "duration": 247,
+          "ext": "mp4",
+          "file": "示例-026-5.mp4",
+          "height": 1280,
+          "id": 420265,
+          "kind": "document",
+          "size": 105478074,
+          "text": "",
+          "width": 720
+        },
+        {
+          "duration": 461,
+          "ext": "mp4",
+          "file": "示例-026-6.mp4",
+          "height": 1280,
+          "id": 420266,
+          "kind": "document",
+          "size": 182925785,
+          "text": "",
+          "width": 720
+        },
+        {
+          "duration": 129,
+          "ext": "mp4",
+          "file": "示例-026-7.mp4",
+          "height": 1280,
+          "id": 420267,
+          "kind": "document",
+          "size": 80062312,
+          "text": "",
+          "width": 720
+        },
+        {
+          "duration": 47,
+          "ext": "mp4",
+          "file": "示例-026-8.mp4",
+          "height": 720,
+          "id": 420268,
+          "kind": "document",
+          "size": 16520151,
+          "text": "",
+          "width": 1280
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 14382420661110892,
+      "id": 410026,
+      "text": "示例正文 026"
+    },
+    {
+      "album": [
+        {
+          "duration": 0,
+          "ext": "jpg",
+          "file": "示例-027-0.jpg",
+          "height": 800,
+          "id": 420270,
+          "kind": "photo",
+          "size": 157363,
+          "text": "",
+          "width": 600
+        },
+        {
+          "duration": 327,
+          "ext": "mp4",
+          "file": "示例-027-1.mp4",
+          "height": 1080,
+          "id": 420271,
+          "kind": "document",
+          "size": 87000561,
+          "text": "",
+          "width": 608
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 14382233560298192,
+      "id": 410027,
+      "text": "示例正文 027"
+    },
+    {
+      "album": [
+        {
+          "duration": 41,
+          "ext": "mp4",
+          "file": "示例-028-0.mp4",
+          "height": 720,
+          "id": 420280,
+          "kind": "document",
+          "size": 20074210,
+          "text": "",
+          "width": 1280
+        },
+        {
+          "duration": 196,
+          "ext": "mp4",
+          "file": "示例-028-1.mp4",
+          "height": 1280,
+          "id": 420281,
+          "kind": "document",
+          "size": 82325525,
+          "text": "",
+          "width": 720
+        },
+        {
+          "duration": 152,
+          "ext": "mp4",
+          "file": "示例-028-2.mp4",
+          "height": 1280,
+          "id": 420282,
+          "kind": "document",
+          "size": 64577492,
+          "text": "",
+          "width": 720
+        },
+        {
+          "duration": 177,
+          "ext": "mp4",
+          "file": "示例-028-3.mp4",
+          "height": 1280,
+          "id": 420283,
+          "kind": "document",
+          "size": 80618828,
+          "text": "",
+          "width": 720
+        },
+        {
+          "duration": 155,
+          "ext": "mp4",
+          "file": "示例-028-4.mp4",
+          "height": 1920,
+          "id": 420284,
+          "kind": "document",
+          "size": 208364931,
+          "text": "",
+          "width": 1080
+        },
+        {
+          "duration": 247,
+          "ext": "mp4",
+          "file": "示例-028-5.mp4",
+          "height": 1280,
+          "id": 420285,
+          "kind": "document",
+          "size": 105478074,
+          "text": "",
+          "width": 720
+        },
+        {
+          "duration": 461,
+          "ext": "mp4",
+          "file": "示例-028-6.mp4",
+          "height": 1280,
+          "id": 420286,
+          "kind": "document",
+          "size": 182925785,
+          "text": "",
+          "width": 720
+        },
+        {
+          "duration": 129,
+          "ext": "mp4",
+          "file": "示例-028-7.mp4",
+          "height": 1280,
+          "id": 420287,
+          "kind": "document",
+          "size": 80062312,
+          "text": "",
+          "width": 720
+        },
+        {
+          "duration": 47,
+          "ext": "mp4",
+          "file": "示例-028-8.mp4",
+          "height": 720,
+          "id": 420288,
+          "kind": "document",
+          "size": 16520151,
+          "text": "",
+          "width": 1280
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 14381734633685300,
+      "id": 410028,
+      "text": "示例正文 028"
+    },
+    {
+      "album": [
+        {
+          "duration": 120,
+          "ext": "mp4",
+          "file": "示例-029-0.mp4",
+          "height": 720,
+          "id": 420290,
+          "kind": "document",
+          "size": 39435588,
+          "text": "",
+          "width": 1280
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 0,
+      "id": 410029,
+      "text": "示例正文 029"
+    },
+    {
+      "album": [
+        {
+          "duration": 0,
+          "ext": "jpg",
+          "file": "示例-030-0.jpg",
+          "height": 800,
+          "id": 420300,
+          "kind": "photo",
+          "size": 95103,
+          "text": "",
+          "width": 596
+        },
+        {
+          "duration": 391,
+          "ext": "mp4",
+          "file": "示例-030-1.mp4",
+          "height": 1080,
+          "id": 420301,
+          "kind": "document",
+          "size": 103305870,
+          "text": "",
+          "width": 608
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 14381731238476448,
+      "id": 410030,
+      "text": "示例正文 030"
+    },
+    {
+      "album": [
+        {
+          "duration": 0,
+          "ext": "jpg",
+          "file": "示例-031-0.jpg",
+          "height": 800,
+          "id": 420310,
+          "kind": "photo",
+          "size": 115624,
+          "text": "",
+          "width": 459
+        },
+        {
+          "duration": 973,
+          "ext": "mp4",
+          "file": "示例-031-1.mp4",
+          "height": 1080,
+          "id": 420311,
+          "kind": "document",
+          "size": 256340555,
+          "text": "",
+          "width": 608
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 14381731205348072,
+      "id": 410031,
+      "text": "示例正文 031"
+    },
+    {
+      "album": [
+        {
+          "duration": 274,
+          "ext": "mp4",
+          "file": "示例-032-0.mp4",
+          "height": 1080,
+          "id": 420320,
+          "kind": "document",
+          "size": 174654115,
+          "text": "",
+          "width": 1922
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 0,
+      "id": 410032,
+      "text": "示例正文 032"
+    },
+    {
+      "album": [
+        {
+          "duration": 210,
+          "ext": "mp4",
+          "file": "示例-033-0.mp4",
+          "height": 1080,
+          "id": 420330,
+          "kind": "document",
+          "size": 78574584,
+          "text": "",
+          "width": 1920
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 0,
+      "id": 410033,
+      "text": "示例正文 033"
+    },
+    {
+      "album": [
+        {
+          "duration": 0,
+          "ext": "jpg",
+          "file": "示例-034-0.jpg",
+          "height": 800,
+          "id": 420340,
+          "kind": "photo",
+          "size": 115111,
+          "text": "",
+          "width": 600
+        },
+        {
+          "duration": 389,
+          "ext": "mp4",
+          "file": "示例-034-1.mp4",
+          "height": 1080,
+          "id": 420341,
+          "kind": "document",
+          "size": 75321571,
+          "text": "",
+          "width": 608
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 14381705369855928,
+      "id": 410034,
+      "text": "示例正文 034"
+    },
+    {
+      "album": [
+        {
+          "duration": 41,
+          "ext": "mp4",
+          "file": "示例-035-0.mp4",
+          "height": 720,
+          "id": 420350,
+          "kind": "document",
+          "size": 20074210,
+          "text": "",
+          "width": 1280
+        },
+        {
+          "duration": 196,
+          "ext": "mp4",
+          "file": "示例-035-1.mp4",
+          "height": 1280,
+          "id": 420351,
+          "kind": "document",
+          "size": 82325525,
+          "text": "",
+          "width": 720
+        },
+        {
+          "duration": 152,
+          "ext": "mp4",
+          "file": "示例-035-2.mp4",
+          "height": 1280,
+          "id": 420352,
+          "kind": "document",
+          "size": 64577492,
+          "text": "",
+          "width": 720
+        },
+        {
+          "duration": 177,
+          "ext": "mp4",
+          "file": "示例-035-3.mp4",
+          "height": 1280,
+          "id": 420353,
+          "kind": "document",
+          "size": 80618828,
+          "text": "",
+          "width": 720
+        },
+        {
+          "duration": 155,
+          "ext": "mp4",
+          "file": "示例-035-4.mp4",
+          "height": 1920,
+          "id": 420354,
+          "kind": "document",
+          "size": 208364931,
+          "text": "",
+          "width": 1080
+        },
+        {
+          "duration": 247,
+          "ext": "mp4",
+          "file": "示例-035-5.mp4",
+          "height": 1280,
+          "id": 420355,
+          "kind": "document",
+          "size": 105478074,
+          "text": "",
+          "width": 720
+        },
+        {
+          "duration": 461,
+          "ext": "mp4",
+          "file": "示例-035-6.mp4",
+          "height": 1280,
+          "id": 420356,
+          "kind": "document",
+          "size": 182925785,
+          "text": "",
+          "width": 720
+        },
+        {
+          "duration": 129,
+          "ext": "mp4",
+          "file": "示例-035-7.mp4",
+          "height": 1280,
+          "id": 420357,
+          "kind": "document",
+          "size": 80062312,
+          "text": "",
+          "width": 720
+        },
+        {
+          "duration": 47,
+          "ext": "mp4",
+          "file": "示例-035-8.mp4",
+          "height": 720,
+          "id": 420358,
+          "kind": "document",
+          "size": 16520151,
+          "text": "",
+          "width": 1280
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 14380919857093020,
+      "id": 410035,
+      "text": "示例正文 035"
+    },
+    {
+      "album": [
+        {
+          "duration": 273,
+          "ext": "mp4",
+          "file": "示例-036-0.mp4",
+          "height": 1080,
+          "id": 420360,
+          "kind": "document",
+          "size": 141614477,
+          "text": "",
+          "width": 1922
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 0,
+      "id": 410036,
+      "text": "示例正文 036"
+    },
+    {
+      "album": [
+        {
+          "duration": 0,
+          "ext": "jpg",
+          "file": "示例-037-0.jpg",
+          "height": 320,
+          "id": 420370,
+          "kind": "photo",
+          "size": 36476,
+          "text": "",
+          "width": 232
+        },
+        {
+          "duration": 288,
+          "ext": "mp4",
+          "file": "示例-037-1.mp4",
+          "height": 1080,
+          "id": 420371,
+          "kind": "document",
+          "size": 61684159,
+          "text": "",
+          "width": 608
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 14380835689505176,
+      "id": 410037,
+      "text": "示例正文 037"
+    },
+    {
+      "album": [
+        {
+          "duration": 0,
+          "ext": "jpg",
+          "file": "示例-038-0.jpg",
+          "height": 800,
+          "id": 420380,
+          "kind": "photo",
+          "size": 130625,
+          "text": "",
+          "width": 593
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 14380825805231920,
+      "id": 410038,
+      "text": "示例正文 038"
+    },
+    {
+      "album": [
+        {
+          "duration": 0,
+          "ext": "jpg",
+          "file": "示例-039-0.jpg",
+          "height": 800,
+          "id": 420390,
+          "kind": "photo",
+          "size": 157363,
+          "text": "",
+          "width": 600
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 14380825794123808,
+      "id": 410039,
+      "text": "示例正文 039"
+    },
+    {
+      "album": [
+        {
+          "duration": 0,
+          "ext": "jpg",
+          "file": "示例-040-0.jpg",
+          "height": 800,
+          "id": 420400,
+          "kind": "photo",
+          "size": 201117,
+          "text": "",
+          "width": 600
+        },
+        {
+          "duration": 202,
+          "ext": "mp4",
+          "file": "示例-040-1.mp4",
+          "height": 1080,
+          "id": 420401,
+          "kind": "document",
+          "size": 64414164,
+          "text": "",
+          "width": 608
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 14380821922236240,
+      "id": 410040,
+      "text": "示例正文 040"
+    },
+    {
+      "album": [
+        {
+          "duration": 0,
+          "ext": "jpg",
+          "file": "示例-041-0.jpg",
+          "height": 320,
+          "id": 420410,
+          "kind": "photo",
+          "size": 34317,
+          "text": "",
+          "width": 217
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 14380819903427856,
+      "id": 410041,
+      "text": "示例正文 041"
+    },
+    {
+      "album": [
+        {
+          "duration": 41,
+          "ext": "mp4",
+          "file": "示例-042-0.mp4",
+          "height": 720,
+          "id": 420420,
+          "kind": "document",
+          "size": 20074210,
+          "text": "",
+          "width": 1280
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 14380309364344316,
+      "id": 410042,
+      "text": "示例正文 042"
+    },
+    {
+      "album": [
+        {
+          "duration": 0,
+          "ext": "jpg",
+          "file": "示例-043-0.jpg",
+          "height": 800,
+          "id": 420430,
+          "kind": "photo",
+          "size": 154786,
+          "text": "",
+          "width": 600
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 14380307411223472,
+      "id": 410043,
+      "text": "示例正文 043"
+    },
+    {
+      "album": [
+        {
+          "duration": 659,
+          "ext": "mp4",
+          "file": "示例-044-0.mp4",
+          "height": 1080,
+          "id": 420440,
+          "kind": "document",
+          "size": 411346291,
+          "text": "",
+          "width": 1920
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 0,
+      "id": 410044,
+      "text": "示例正文 044"
+    },
+    {
+      "album": [
+        {
+          "duration": 0,
+          "ext": "jpg",
+          "file": "示例-045-0.jpg",
+          "height": 800,
+          "id": 420450,
+          "kind": "photo",
+          "size": 58275,
+          "text": "",
+          "width": 450
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 14380305116025304,
+      "id": 410045,
+      "text": "示例正文 045"
+    },
+    {
+      "album": [
+        {
+          "duration": 0,
+          "ext": "jpg",
+          "file": "示例-046-0.jpg",
+          "height": 800,
+          "id": 420460,
+          "kind": "photo",
+          "size": 139181,
+          "text": "",
+          "width": 600
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 14380302713653368,
+      "id": 410046,
+      "text": "示例正文 046"
+    },
+    {
+      "album": [
+        {
+          "duration": 41,
+          "ext": "mp4",
+          "file": "示例-047-0.mp4",
+          "height": 720,
+          "id": 420470,
+          "kind": "document",
+          "size": 20074210,
+          "text": "",
+          "width": 1280
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 14379811890135356,
+      "id": 410047,
+      "text": "示例正文 047"
+    },
+    {
+      "album": [
+        {
+          "duration": 685,
+          "ext": "mp4",
+          "file": "示例-048-0.mp4",
+          "height": 1080,
+          "id": 420480,
+          "kind": "document",
+          "size": 333501105,
+          "text": "",
+          "width": 1922
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 0,
+      "id": 410048,
+      "text": "示例正文 048"
+    },
+    {
+      "album": [
+        {
+          "duration": 0,
+          "ext": "jpg",
+          "file": "示例-049-0.jpg",
+          "height": 800,
+          "id": 420490,
+          "kind": "photo",
+          "size": 201117,
+          "text": "",
+          "width": 600
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 14379792536133512,
+      "id": 410049,
+      "text": "示例正文 049"
+    },
+    {
+      "album": [
+        {
+          "duration": 0,
+          "ext": "jpg",
+          "file": "示例-050-0.jpg",
+          "height": 800,
+          "id": 420500,
+          "kind": "photo",
+          "size": 177109,
+          "text": "",
+          "width": 600
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 14379792207720368,
+      "id": 410050,
+      "text": "示例正文 050"
+    }
+  ],
+  "kind": "all",
+  "meta": {
+    "dataAgeSeconds": 25,
+    "databaseLocked": false,
+    "errorCode": null,
+    "readAt": "2027-01-02T16:30:08Z",
+    "readMode": "local",
+    "sourceDbMtime": "2027-01-02T16:29:42Z",
+    "status": "SUCCESS"
+  },
+  "nextCursor": "0|9000000001|chat|1148",
+  "pages": 1,
+  "query": "妈妈",
+  "scanned": 100,
+  "total": 1232
+}

@@ -4,5 +4,5 @@
 #       外部可执行文件（ffmpeg / tdl / tgsearch / 三个本地工具）不是 pip 依赖，
 #       见 docs/DEPENDENCIES.md。
 
-requests==2.32.4
+requests==2.34.2
 pycryptodome==3.23.0

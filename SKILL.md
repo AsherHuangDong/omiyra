@@ -18,7 +18,7 @@ description: 使用与维护「己间 OMIYRA（原视频追更管家）」——
 
 核心承诺：**合并后的成片位置不变、命名不变、不产生副本**。
 
-当前版本 **1.15.18**（`brand.py` 的 `VERSION`，与 `packaging\version_info.txt` 同步）；GitHub Release 已挂 `OMIYRA.exe` + `.sha256`（v1.15.18：39,971,475 B / SHA256 `2058f0c3…e5bb3`，构建 2027-01-03 00:14:56）。1.15.18 的 `dist-onefile\OMIYRA.exe` 是本机新打包产物，装机版仍按验收单不动。
+当前版本 **1.15.19**（`brand.py` 的 `VERSION`，与 `packaging\version_info.txt` 同步）；GitHub Release 已挂 `OMIYRA.exe` + `.sha256`（v1.15.19：39,989,063 B / SHA256 `442ca2c4…ad071f`，构建 2027-01-03 00:56:49）。1.15.19 的 `dist-onefile\OMIYRA.exe` 是本机新打包产物，装机版仍按验收单不动（装机后要重启界面才读得到新清单）。
 
 ## 固定环境（动手前先 `Test-Path` 核对）
 
@@ -238,6 +238,13 @@ description: 使用与维护「己间 OMIYRA（原视频追更管家）」——
   （默认 2 轮，`telegram_search_pages` 可调 1–4）；别做成无条件多翻，正常条目仍是一次搜索就结束。
   真机口径：`-global -q 双生 -kind media -limit 100 -pages 2` → 39 条 / total 11529 /
   `nextCursor` 续翻一批 50 条只与上批重叠 1 条。
+  **v1.15.19 起读快照认真结构**：`_tg_read_snapshot(path) -> (meta, payload)` 按
+  `magic / meta 单行 / 空行 / 正文` 拆，头区坏了不影响正文；`_tg_read_out()` 只是取 payload。
+  「还能不能翻」统一走 `_tg_page_next()`：`hasMore=false` 或游标空串即停（到绝不拿空游标再打一次）。
+  命令行拼装统一走 `_tg_search_cmd()`，默认参数与旧版逐字一致。
+  **上游发新版当天必跑 `tools\probe_upstream.py`**（真机四调用 + 不变量断言，rc=1 即有不变），
+  夹具落 `tests/fixtures/upstream/tgsearch-<版本>/`，口径与实测记录见 `docs/UPSTREAM-ALIGNMENT.md`；
+  依赖对齐表见 `docs/DEPENDENCIES.md` V1.1。
   下载必须**按频道分组**（`download_telegram`）：每个频道各自 subset + 各自数字 ID 各跑一次 tdl，
   下到独立暂存目录再按集收进素材目录——不同频道的消息 ID 会撞号，混在一个目录会串集；
   定名也不要再靠消息 ID 反查（改用 `_tg_last_files` 的「文件→集数」）。

@@ -1,0 +1,118 @@
+# 上游对齐：tgsearch / tdl 契约与实测口径
+
+- 文档版本：V1.0
+- 首次建立：2027-01-03
+- 适用：OMIYRA 追更管家的**搜索与下载能力全部来自 telegram-downloader（tgsearch / tdl）**，
+  本文说的是「我们怎么证明自己跟上游对齐了」，不是「我们猜上游会这么干」。
+
+## 1. 为什么要有这份文档
+
+v1.15.18 及以前，我们对 tgsearch 输出格式的理解全靠**我方侧行为断言**：测试里自己拼一段
+`{"hits": [...]}`、自己造游标字符串、自己填 `hasMore`。这种测法的毛病是：上游把键改名、
+把游标换成三段、把 `hasMore` 只放在头区——我们的测试照样全绿，生产照样搜不到，
+而且查起来会怀疑到自己代码身上。
+
+从 v1.15.19 起改成两条腿：
+
+1. **真机样本**：用真实账号会话跑上游真服务端，把快照原样落盘（只在本地，不入库），
+   再洗成脱敏夹具进仓库，测试对**真样本的结构**断言；
+2. **当天补测**：上游每发一版，当天跑一遍 `tools/probe_upstream.py`，把不变量重新证一遍，
+   有变化当天就红。
+
+## 2. 上游真实输出长什么样（v0.5.2 实测）
+
+落盘格式（由 `internal/evidence/snapshot.go` 决定，不是我们约定的）：
+
+```
+# tgsearch-evidence v1        ← 固定首行
+{"tool":…,"version":"0.5.2",…,"size":…,"sha256":…}   ← meta 单行 JSON
+                              ← 一个空行
+{"chatId":…,"hits":[…],"pages":2,"nextCursor":"1798753315|3918995486|channel|47030","hasMore":true,…}
+```
+
+要点（本轮逐条实测）：
+
+- 正文 payload 的键集：`chatId / chatTitle / query / kind / total / scanned / hasMore / pages / nextCursor / hits / meta`——**只加不改**；
+- 单条 hit：`id / chatId / chatKind / chatTitle / chatUsername / date / groupedId / text / album`，
+  `album` 元素：`id / kind / ext / file / size / duration / width / height / text`；
+  我们判「这条是视频」靠 `kind` + `ext`/`file`，判「同一作品多集」靠 `album`；
+- 游标四段：全局 `1798753315|3918995486|channel|47030`，会话内 `0|3918995486|chat|44852`；
+- 头区的 `size` / `sha256` 是**正文**的字节数与哈希，可用来自证快照没被截断；
+- 两种模式（`-global` 与 `-chat`）**都认** `-pages` 与 `-cursor`；
+- 批量模式走 `-batch` + `-jobs`，输出是数组，我方仍按「多段 JSON 容错」读。
+
+## 3. 契约不变量（违反即我方失败，不是上游失败）
+
+取自 `D:\tools\manager\contracts\TG-CLI-CONTRACT-v1.md`（A-001）并要求上游实测兜住：
+
+| 不变量 | 含义 | 我们怎么用 |
+|---|---|---|
+| `hasMore=true ⇒ nextCursor 非空` | 还有下一页就一定给游标 | 有游标才续翻 |
+| `hasMore=false ⇒ nextCursor == ""` | 到底了游标必须是空串 | 到底即停，**绝不拿空游标再打一次** |
+| 旧版（≤0.3.0）没有 `hasMore` | 只有游标 | 有游标就当作还能翻（向下兼容） |
+| 只读 payload 段，跳 `#` 行 | 头区是证据，不是数据 | 解析先按 `magic\n meta \n\n body` 拆 |
+| 游标原样回传 | 不做任何拼接/裁切 | 直接回传给 `-cursor` |
+
+## 4. 今天（2027-01-03）的实测记录
+
+真机、真实账号、真服务端，五条命令 rc 全 0（原始快照在 `C:\Users\Public\omiyra-11519-upstream\raw`，
+**只在本机**；洗后的夹具在 `tests/fixtures/upstream/tgsearch-0.5.2/`）：
+
+| # | 场景 | 命令要点 | 秒 | 命中/页 | hasMore | 游标形态 | 正文 sha256 前 8 位 |
+|---|---|---|---|---|---|---|---|
+| 1 | 全局翻两页 | `-global -q 妈妈 -kind media -limit 50 -pages 2` | 29.2 | 100 / 2 | true | `N\|N\|channel\|N` | `dcf9c058…` |
+| 2 | 单频道翻两页 | `-chat t.me/示例频道 -q 妈妈 -limit 50 -pages 2` | 20.8 | 100 / 2 | true | `0\|N\|chat\|N` | `ee649453…` |
+| 3 | 到底页 | `-global -q 琼明神女录道主篇 -limit 100 -pages 3` | 3.1 | 1 / 1 | **false** | **空串** | `da022030…` |
+| 4 | 会话首页 | `-chat … -limit 20 -pages 1` | 9.3 | 20 / 1 | true | `0\|N\|chat\|N` | — |
+| 5 | 带游标续翻 | 拿 #2 的游标再跑 `-pages 1 -cursor …` | 11.3 | 50 / 1 | true | `0\|N\|chat\|N` | — |
+
+**#5 是本轮最要紧的一条**：续翻回来的 50 条与 #2 的 100 条**消息 ID 零重合**——
+这直接证明「带游标真的往下走」，也正是 v1.15.18 以前单频道拿不到第 3 集及以后的根因。
+
+## 5. 我们侧因此改了什么（v1.15.19）
+
+都只改自己仓库 `updater_core.py`，不碰上游一行代码、不改上游契约：
+
+| 改动 | 解决什么 |
+|---|---|
+| `_tg_read_snapshot(path) -> (meta, payload)` | 按真格式 `magic / meta / 空行 / body` 拆；头区坏了也不影响正文；老版裸 JSON 与批量数组仍能读 |
+| `_tg_read_out()` 退化为取 body | 所有老调用点（批量、缓存）行为不变 |
+| `_tg_page_next(page) -> (cursor, more)` | 把「还能不能翻」的判定收敛到一处：`hasMore=false` 或游标空 → 停；缺 `hasMore` → 有游标就翻 |
+| `_tg_search_cmd(...)` | 单一出处拼命令行：两种模式都追加 `-pages`（>1）与 `-cursor`（非空）；默认参数下与旧版**逐字一致** |
+| `_tg_search_once` 挂 `_evidence` | payload 上多一个只读的诊断块（tool/version/status/readMode/sha256/size…），只增不改，业务字段一个没动 |
+| `_tg_probe_channels` 加轮次续翻 | 首屏没认出剧名时，才带游标补一页（默认最多 2 轮，`telegram_search_pages` 可调）；续翻不进 `(频道,关键词)` 内存缓存；续翻失败只提示、已有结果照用 |
+
+测试：`tests/test_v11519_tg_upstream_align.py`，9 组 34 个断言，**rc=0 全部通过**。
+其中第 7 组用夹具冒充 `subprocess` 输出跑 `_tg_search_once`，断言 `_evidence.version == 0.5.2`——
+这就是「我方行为断言 → 上游真样本实测」的落地位置。
+
+## 6. 上游发新版的当天，照这个顺序补一轮
+
+```powershell
+# 1) 先确认上游到底有没有新版（先看远端 tag，再看本地 bin 是否跟上）
+git -C D:\tools\telegram-downloader fetch --tags
+git -C D:\tools\telegram-downloader describe --tags --always
+
+# 2) 跑探针（四种真实调用 + 不变量断言，rc=1 表示有不变量被破坏），顺带把夹具洗进仓库
+& py -3.12 tools\probe_upstream.py --chat t.me/<示例频道> --out-dir C:\Users\Public\omiyra-probe --sanitize
+
+# 3) 夹具更新后跑对齐套件与全量回归
+& py -3.12 tests\test_v11519_tg_upstream_align.py
+pwsh -NoProfile -File .work\run_all_192.ps1
+```
+
+探针做什么、断什么，写在脚本头注释里；报告落在 `--out-dir` 的 `probe-<版本>.md`（只写条数、页数、
+游标形态打码成 `N`、sha256，不写正文）。**原始快照永远只在本地目录**，接口红线：抓取数据只本地不上传。
+
+夹具命名：`tgsearch-0.5.2/` 这一批沿用早期命名（`s1-global-2pages` 等，manifest 里已按实测记账）；
+后续版本由 `tools/probe_sanitize.py` 统一生成 `s1-global-2pages / s2-chat-2pages / s3-tail-nocursor /
+s5-global-cursor-continued`。
+
+## 7. 边界
+
+- **不复制上游解析逻辑**：我们只按契约读它给的 JSON，不重写它的搜索/翻页/登录实现；
+- **不要求上游为我改契约**：要新能力就按「我提出 → 登记 → 上游确认兼容」走；
+- **跨工具问题按「下游容错、上游扩能力」各自解决**：上游若某天真的改了键，先在我方读取层容错，
+  再提契约变更，不直接去改它的仓库；
+- **契约文本版本没跟上**（文本 v0.3.1 / 上游 v0.5.2）：本轮实测「只加不改」仍成立，
+  但这是对外口径问题，已在回执里点名，等登记，不擅自改契约文件。

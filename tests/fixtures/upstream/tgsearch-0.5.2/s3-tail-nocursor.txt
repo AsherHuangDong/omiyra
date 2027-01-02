@@ -1,0 +1,48 @@
+# tgsearch-evidence v1
+{"tool": "tgsearch", "version": "0.5.2", "writtenAt": "2027-01-02T16:29:35Z", "status": "SUCCESS", "readMode": "local", "dataAgeSeconds": 4, "sha256": "6546498ead29cdbb4d0efc9f8b12d875a2f5ea387fb4a4baa286e310444ba701", "size": 976, "sanitized": true, "sourceSha256": "da022030c27d28e41e89447a52903c9b4e042ed72e31b29959bd8038ee537a73"}
+
+{
+  "chatId": 9000000001,
+  "chatTitle": "示例频道",
+  "hasMore": false,
+  "hits": [
+    {
+      "album": [
+        {
+          "duration": 0,
+          "ext": "jpg",
+          "file": "示例-001-0.jpg",
+          "height": 487,
+          "id": 320010,
+          "kind": "photo",
+          "size": 255883,
+          "text": "",
+          "width": 800
+        }
+      ],
+      "chatId": 9000000001,
+      "chatKind": "channel",
+      "chatTitle": "示例频道",
+      "chatUsername": "demo_chan",
+      "date": "2027-01-01T00:00:00Z",
+      "groupedId": 0,
+      "id": 310001,
+      "text": "示例正文 001"
+    }
+  ],
+  "kind": "media",
+  "meta": {
+    "dataAgeSeconds": 4,
+    "databaseLocked": false,
+    "errorCode": null,
+    "readAt": "2027-01-02T16:29:32Z",
+    "readMode": "local",
+    "sourceDbMtime": "2027-01-02T16:29:28Z",
+    "status": "SUCCESS"
+  },
+  "nextCursor": "",
+  "pages": 1,
+  "query": "琼明神女录道主篇",
+  "scanned": 25,
+  "total": 25
+}

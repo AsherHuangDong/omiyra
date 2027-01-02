@@ -358,8 +358,8 @@ def engine_cmd(*args: str) -> list[str]:
     return [str(exe), str(TOOL_DIR / "video_updater.py"), *args]
 
 
-FFMPEG_DEFAULT = Path(r"D:\ffmpeg-8.0.1-full_build\bin\ffmpeg.exe")
-FFPROBE_DEFAULT = Path(r"D:\ffmpeg-8.0.1-full_build\bin\ffprobe.exe")
+FFMPEG_DEFAULT = Path(r"D:\ffmpeg-9.1-full_build\bin\ffmpeg.exe")
+FFPROBE_DEFAULT = Path(r"D:\ffmpeg-9.1-full_build\bin\ffprobe.exe")
 
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".m4v", ".ts", ".webm", ".avi"}
 
@@ -3788,43 +3788,88 @@ def tg_prefetch_searches(pairs: list[tuple[str, str]], cfg: dict,
     return got
 
 
-def _tg_read_out(path: Path):
-    """读 tgsearch 的 `-out` 文件，拿到里面的 payload（dict 或 list）。
+_TG_EVIDENCE_MAGIC = "# tgsearch-evidence v1"
 
-    新版输出是「证据包装」三段：第一行 `# tgsearch-evidence v1`，接着一段 meta
-    JSON（status/readMode/warnings），最后才是 payload（hits/nextCursor/scanned…）。
-    直接 `json.load` 会整体解析失败，被 `read_json` 吞成空字典——表现为「搜到了
-    却显示没搜到」。老版本就是一个裸 JSON，也不能丢。所以：跳过 `#` 行，从前往后
-    找第一段能解析的对象（老格式在第 0 行命中；新格式第 0 行是 meta+payload 拼在
-    一起必然解析失败，落到第 1 行正好是 payload）。
+
+def _tg_read_snapshot(path: Path) -> tuple[dict, object]:
+    """读 tgsearch 的 `-out` 文件，返回 `(meta, payload)`。
+
+    上游 0.3.1 起落盘的是「证据快照」单文件（见 tgsearch `internal/evidence`）：
+    `# tgsearch-evidence v1` 一行头标记、一行 meta JSON、一个空行、然后是正文。
+    正文才是我们真正要的东西（hits / pages / hasMore / nextCursor）。
+
+    v1.15.19 起按这个真结构读，不再「从前往后找第一段能解析的」——那种猜法在
+    正文是多行缩进 JSON 时靠空行侥幸命中，头区一旦多出字段就整段读成 meta，
+    表现为「搜到了却显示没搜到」。老版本（0.3.0 及更早）的裸 JSON 仍然照吃。
     """
     try:
         raw = path.read_text(encoding="utf-8")
     except OSError:
-        return {}
-    lines = [ln for ln in raw.splitlines() if not ln.lstrip().startswith("#")]
-    for i in range(len(lines)):
+        return {}, {}
+    text = raw.lstrip("\ufeff")
+    if text.startswith(_TG_EVIDENCE_MAGIC):
+        parts = text.split("\n\n", 1)
+        if len(parts) == 2:
+            head, body_raw = parts
+        else:
+            # 没有空行分隔（早期自造样本、或上游哪天省了这个空行）：
+            # 头两行仍是 magic + meta，剩下的整体当正文，别整份读失败。
+            head, body_raw = text, ""
+            if "\n" in text:
+                rest = text.split("\n", 1)[1]
+                meta_line, sep2, tail = rest.partition("\n")
+                head = _TG_EVIDENCE_MAGIC + "\n" + meta_line
+                body_raw = tail if sep2 else ""
+        head_lines = head.split("\n")
         try:
-            data = json.loads("\n".join(lines[i:]))
+            meta = json.loads(head_lines[1]) if len(head_lines) > 1 else {}
         except Exception:      # noqa: BLE001
-            continue
-        if isinstance(data, (dict, list)):
-            return data
-    return {}
+            meta = {}
+        try:
+            body = json.loads(body_raw)
+        except Exception:      # noqa: BLE001
+            body = {}
+        if isinstance(meta, dict) and isinstance(body, (dict, list)):
+            return meta, body
+    try:
+        return {}, json.loads(text)
+    except Exception:      # noqa: BLE001
+        return {}, {}
 
 
-def _tg_search_once(chat: str, query: str, cfg: dict, limit: int,
-                    timeout: int, pages: int = 1, cursor: str = "") -> dict:
-    exe = tgsearch_exe(cfg)
-    if not exe.exists():
-        raise RuntimeError(f"找不到频道搜索工具：{exe}")
-    TMP_DIR.mkdir(parents=True, exist_ok=True)
-    tag = hashlib.md5(f"{chat}|{query}".encode("utf-8")).hexdigest()[:10]
-    out = TMP_DIR / f"tg_s_{tag}.json"
-    with contextlib.suppress(OSError):
-        out.unlink()
-    env = dict(os.environ)
-    env.setdefault("PYTHONIOENCODING", "utf-8")
+def _tg_read_out(path: Path):
+    """只取 payload（批量模式、老调用点用；meta 由 `_tg_read_snapshot` 给出）。"""
+    return _tg_read_snapshot(path)[1]
+
+
+def _tg_page_next(page: dict) -> tuple[str, bool]:
+    """按 A-001 契约算出「下一页怎么走、还要不要走」。
+
+    `hasMore=false ⇒ nextCursor 必为空串`是上游承诺（v0.5.2 实测成立：到底那页
+    的游标确实是 `""`）。万一上游犯规留了残留游标，也不许拿它接着翻——空转会把
+    第一页再搜一遍。没有 `hasMore` 的老样本（≤0.3.0）按「有游标就还能翻」处理。
+    """
+    if not isinstance(page, dict):
+        return "", False
+    more = bool(page.get("hasMore", True))
+    cursor = str(page.get("nextCursor") or "").strip()
+    if not more or not cursor:
+        return "", False
+    return cursor, True
+
+
+def _tg_search_cmd(exe: Path, chat: str, query: str, limit: int, timeout: int,
+                   out: Path, pages: int = 1, cursor: str = "") -> list[str]:
+    """拼一次 tgsearch 调用的命令行（纯函数，好钉测试）。
+
+    `-pages` / `-cursor` 两个旗标在**两种模式都认**：v0.5.2 源码里 `run()` 把
+    `pages, cursor` 同时喂给 `-global` 与 `-chat` 两条路（`cmd/tgsearch/main.go`
+    的 `run(*chat, *query, *kind, *searchCursor, *pages, …)`）。所以单频道也按
+    上游真实能力传，不再只给全局搜索开翻页——v1.15.18 及以前只给全局传，单频道
+    永远只吃第一页。
+
+    不传 `-pages`（或 1）与空 `-cursor` 时命令行与旧版逐字一致，吃 0.3.0 的行为不变。
+    """
     ref = str(chat or "").strip()
     if _tg_is_global(ref):
         # 没填频道：让 tgsearch 走 messages.searchGlobal，在账号能访问的
@@ -3839,17 +3884,32 @@ def _tg_search_once(chat: str, query: str, cfg: dict, limit: int,
         # 该频道的剧本帖，所以「填了频道就能搜到」。
         cmd = [str(exe), "-global", "-q", query, "-kind", "media", "-limit", str(limit),
                "-timeout", str(timeout), "-out", str(out)]
-        # 可翻页（2026-12-31）：tgsearch 新版支持 -pages/-cursor。不带这两个参数时
-        # 仍是「一次一页 + 直连」，与原行为完全一致；带 cursor 时它接着上次的
-        # nextCursor（格式 rate|peerId|peerKind|offsetId）往下搜。目的是让埋得深
-        # 的剧不再只吃第一批 100 条。
-        if int(pages or 1) > 1:
-            cmd += ["-pages", str(int(pages))]
-        if str(cursor or "").strip():
-            cmd += ["-cursor", str(cursor).strip()]
     else:
         cmd = [str(exe), "-chat", ref, "-q", query, "-limit", str(limit),
                "-timeout", str(timeout), "-out", str(out)]
+    # 可翻页（2026-12-31 / v1.15.19 扩到单频道）：带 cursor 时它接着上次的
+    # nextCursor 往下搜——全局是 `rate|peerId|peerKind|offsetId`，会话内是
+    # `0|chatId|chat|offsetId`，一律原样回传、不改写。
+    if int(pages or 1) > 1:
+        cmd += ["-pages", str(int(pages))]
+    if str(cursor or "").strip():
+        cmd += ["-cursor", str(cursor).strip()]
+    return cmd
+
+
+def _tg_search_once(chat: str, query: str, cfg: dict, limit: int,
+                    timeout: int, pages: int = 1, cursor: str = "") -> dict:
+    exe = tgsearch_exe(cfg)
+    if not exe.exists():
+        raise RuntimeError(f"找不到频道搜索工具：{exe}")
+    TMP_DIR.mkdir(parents=True, exist_ok=True)
+    tag = hashlib.md5(f"{chat}|{query}".encode("utf-8")).hexdigest()[:10]
+    out = TMP_DIR / f"tg_s_{tag}.json"
+    with contextlib.suppress(OSError):
+        out.unlink()
+    env = dict(os.environ)
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    cmd = _tg_search_cmd(exe, chat, query, limit, timeout, out, pages=pages, cursor=cursor)
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
                               errors="replace", timeout=timeout + 30, env=env,
@@ -3870,9 +3930,26 @@ def _tg_search_once(chat: str, query: str, cfg: dict, limit: int,
                 "Telegram 会话库被下载器占用，这次没拿到快照（下载器可能正在写会话）。"
                 "稍后点「重试选中」即可；反复出现就先关掉下载器再检查")
         raise RuntimeError(f"频道搜索失败：{detail or '没有输出'}")
-    data = _tg_read_out(out)
+    meta, data = _tg_read_snapshot(out)
     if not isinstance(data, dict):
         raise RuntimeError("频道搜索返回的 JSON 格式不认识")
+    if meta:
+        # 头区是上游自证：哪个版本、走的是直连还是本地快照、源库多旧、有没有告警。
+        # 挂在 `_evidence` 下只增不改，下游老代码看不到它也不受影响。
+        try:
+            data = dict(data)
+            data["_evidence"] = {
+                "tool": meta.get("tool"),
+                "version": meta.get("version"),
+                "status": meta.get("status"),
+                "readMode": meta.get("readMode"),
+                "dataAgeSeconds": meta.get("dataAgeSeconds"),
+                "warnings": meta.get("warnings") or [],
+                "sha256": meta.get("sha256"),
+                "size": meta.get("size"),
+            }
+        except Exception:      # noqa: BLE001
+            pass
     return data
 
 
@@ -6937,6 +7014,9 @@ def _tg_probe_channels(channels: list[dict], title: str, cfg: dict,
     """
     limit = max(10, min(100, int(cfg["settings"].get("telegram_search_limit") or 100)))
     seconds = int(cfg["settings"].get("telegram_search_timeout") or 60)
+    # 单频道首屏没认出来时最多往下翻几页：与全局搜共用同一个设置项，
+    # 1 = 不续翻（跟 v1.15.18 以前完全一样），默认 2。
+    max_rounds = max(1, min(4, int(cfg["settings"].get("telegram_search_pages") or 2)))
     queries = _tg_queries(title)[:max(1, int(query_limit))]
     if not queries:
         return []
@@ -6960,21 +7040,40 @@ def _tg_probe_channels(channels: list[dict], title: str, cfg: dict,
                 break
             if isinstance(page.get("chatId"), int) and page["chatId"]:
                 chan["chat_id"] = int(page["chatId"])
-            hits = _tg_only_chat_hits(page.get("hits") or [], chan)
-            if not hits:
-                continue
-            # 同一个频道里常常有好几部名字相近的剧（A / A黄果版 / A第二季），
-            # 这里只取「正文剧名跟条目名最像」的那一组，不把别的剧的集数并进来。
+            # 首屏认不出就带游标续翻（v1.15.19）：上游 v0.5.2 的 `-pages/-cursor`
+            # 在单频道模式同样生效（真机实测：第一页 100 条、带着 `0|chatId|chat|offsetId`
+            # 再搜回来 50 条且与第一页零重叠）。翻页只在这一页没找到这部剧时发生，
+            # 所以绝大多数条目仍是一次搜索；上限共用 `telegram_search_pages`。
             best: Optional[tuple[str, dict]] = None
-            for _key, group in _tg_group_hits(hits, title).items():
-                # 集号冲突待人工的只收「就是这部剧」那一组，别把别的剧的冲突算进来
-                if group.get("pending") and _tg_title_score(group["title"], title) >= 0.6:
-                    pending.extend(group["pending"])
-                if not group["eps"]:
-                    continue
-                score = _tg_title_score(group["title"], title)
-                if best is None or score > best[0]:
-                    best = (score, group)
+            rounds = 0
+            while True:
+                rounds += 1
+                hits = _tg_only_chat_hits(page.get("hits") or [], chan)
+                if hits:
+                    # 同一个频道里常常有好几部名字相近的剧（A / A黄果版 / A第二季），
+                    # 这里只取「正文剧名跟条目名最像」的那一组，不把别的剧的集数并进来。
+                    for _key, group in _tg_group_hits(hits, title).items():
+                        # 集号冲突待人工的只收「就是这部剧」那一组，别把别的剧的冲突算进来
+                        if group.get("pending") and _tg_title_score(group["title"], title) >= 0.6:
+                            pending.extend(group["pending"])
+                        if not group["eps"]:
+                            continue
+                        score = _tg_title_score(group["title"], title)
+                        if best is None or score > best[0]:
+                            best = (score, group)
+                if best is not None or rounds >= max_rounds:
+                    break
+                cursor, more = _tg_page_next(page)
+                if not more or not cursor:
+                    break
+                try:
+                    # 续翻结果不进 (频道, 关键词) 内存缓存，否则下一次还拿第一页。
+                    with _TGSEARCH_LOCK:
+                        page = _tg_search_once(ref, q, cfg, limit, seconds,
+                                               pages=1, cursor=cursor)
+                except Exception as exc:      # noqa: BLE001
+                    say(f"    {chan.get('title') or ref} 续翻失败（已有结果照用）：{exc}")
+                    break
             if best is None:
                 continue
             found, ht = best[1]["eps"], best[1]["title"]
@@ -7053,10 +7152,9 @@ def _tg_all_channels(title: str, cfg: dict, say: Callable,
                 failed = True
                 break
             searched = True
-            cursors[q] = str(page.get("nextCursor") or "").strip()
-            # 老上游（0.3.0）没有 `hasMore`：缺失时按「有游标就还能翻」的老口径处理，
-            # 保证吃 0.3.0 的输出行为不变；有该字段就一律听它的。
-            more[q] = bool(page.get("hasMore", True))
+            # v1.15.19：游标与「要不要接着翻」统一交给 `_tg_page_next` 判，
+            # 全局与单频道同一套口径（hasMore=false 即停、空游标不重试）。
+            cursors[q], more[q] = _tg_page_next(page)
             for hit in page.get("hits") or []:
                 if not isinstance(hit, dict):
                     continue
