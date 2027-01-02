@@ -100,8 +100,10 @@
   因此不得对外声明"支持加密源"。
 - **Telegram 会话库独占**：`%APPDATA%\TelegramDownloader\session\kv.db` 是 bbolt，
   多进程并发会挂；并发搜索只能用 `tgsearch -batch -jobs` 在单进程内做。
-- **tgsearch 单频道续翻有额外开销**：首屏没认出剧名时才会再带游标补一页，
-  每补一页多一次真实调用（默认最多补到 `telegram_search_pages=2` 轮）。
+- **tgsearch 单频道续翻有额外开销（已批准保留默认 2 页）**：首屏没认出剧名时才会再带游标补一页，
+  默认最多补到 `telegram_search_pages=2` 轮。2027-01-03 分开进程实测：首屏命中时 **1 次请求、时延增量
+  0.02–0.05 s**（阈值 1.5 s）；首屏没认出且上游没给游标时仍是 1 次（不会盲翻）；只有「首屏确实没有 +
+  上游给了游标」才多打一次，代价≈一次搜索（本机 5.8–10.4 s）。数据见 `docs/UPSTREAM-ALIGNMENT.md` §5.1。
 - **数据量增长**：`runs.json` 已到 1 MB 量级，`check_cache.json` 约 475 KB。
   不做 SQLite 迁移前，JSON 全量重写的成本会随条目数上升；P2 评估时点另行决定。
 - **打包产物不入库**：`dist/*.exe` 由 `.gitignore` 排除，发布走 Release 附件。
