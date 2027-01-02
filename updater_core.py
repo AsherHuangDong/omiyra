@@ -1472,6 +1472,34 @@ def same_edition(a: str, b: str, a_season: int = 0, b_season: int = 0) -> bool:
     return True
 
 
+# 「上篇 / 下篇 / 番外 / 特别篇」这类分卷词：`split_title_tag` 故意不当版本标记，
+# 于是「X番外」和「X」的基名不同、`same_edition` 就管不到它们（它只在基名相同时判季与版）。
+# 自动认对面必须自己再判一次：名字带分卷词的那一侧，对面标题也得带同一个词。
+PART_MARKERS = ("番外", "上篇", "下篇", "中篇", "特别篇", "特辑", "前传", "外传", "剧场版")
+
+
+def part_markers(text: str) -> frozenset:
+    """名字里出现的分卷词集合（v1.15.18）。"""
+    body = text or ""
+    return frozenset(m for m in PART_MARKERS if m in body)
+
+
+def side_edition_ok(orig: str, cand_title: str, want_season: int = 0) -> bool:
+    """自动认对面时的「同版」闸门（v1.15.18）：季号按**对面自己的名字**算，分卷词必须一致。
+
+    老写法把同一部剧的季号同时当成对面的季号（`same_edition(orig, title, want, want)`），
+    于是「母上攻略第二季」会认上「母上攻略」——对面是基础剧，集数还更多，
+    下一轮整轮走对面取片，等于把第一季的集往第二季成片里合。实测 143 条里踩了 10 条。
+    """
+    if part_markers(orig) != part_markers(cand_title):
+        return False
+    want = int(want_season or 0) or season_from_name(orig or "") or 1
+    got = season_from_name(cand_title or "") or 1
+    if want != got:
+        return False
+    return same_edition(orig, cand_title, want, got)
+
+
 def find_same_item(cfg: dict, name: str, season: int = 0,
                    exclude_id: str = "") -> tuple[Optional[dict], float]:
     """清单里是不是已经有同一部剧（写法不同也算）。返回 (条目, 相似度)。
@@ -1973,6 +2001,9 @@ def discover_side(item: dict, side: str, cfg: dict,
     if not name:
         return False
     want_season = int(item.get("season") or 0)
+    # 条目的 season 字段可能是空的（老数据、手工加的），这时按名字里的「第二季」算；
+    # 都没有就是第 1 季。认对面时两侧必须同季（v1.15.18）。
+    want_eff = want_season or season_from_name(orig) or 1
 
     if side == "catalog":
         try:
@@ -1994,7 +2025,10 @@ def discover_side(item: dict, side: str, cfg: dict,
                             continue
                         # 同一部剧的别的版本（「2018版」对「2048版」、第二季对第一季）不许绑：
                         # 自动认对面没人复核，认错就是把别人的片子合进他的成片
-                        if not same_edition(orig, entry.title, want_season, want_season):
+                        if not same_edition(orig, entry.title, want_eff, want_eff):
+                            continue
+                        # 「X番外」不许认成「X」：分卷词两侧必须一致（v1.15.18）
+                        if part_markers(orig) != part_markers(entry.title):
                             continue
                         url = normalize_series_url(entry.url)
                         if not url:
@@ -2003,10 +2037,10 @@ def discover_side(item: dict, side: str, cfg: dict,
                             detail = _cached_detail(catalog, source.id, url)
                         except Exception:      # noqa: BLE001
                             continue
-                        season, season_name, episodes = _episodes_of(detail, want_season)
+                        season, season_name, episodes = _episodes_of(detail, want_eff)
                         if season is None or not episodes:
                             continue
-                        if not _season_ok(season_name, want_season):
+                        if not _season_ok(season_name, want_eff):
                             continue
                         cand = {
                             "source_id": source.id, "url": url,
@@ -2037,10 +2071,13 @@ def discover_side(item: dict, side: str, cfg: dict,
     for cand in cands:
         if float(cand.get("score") or 0) < TG_BIND_SCORE:
             continue
-        if not _tg_season_ok(str(cand.get("title") or ""), want_season):
+        cand_title = str(cand.get("title") or "")
+        if not _tg_season_ok(cand_title, want_eff):
             continue
-        # 同上：认错版本比不认更糟（「…黄果版」和正版在频道里长得几乎一样）
-        if not same_edition(orig, str(cand.get("title") or ""), want_season, want_season):
+        # 同上：认错版本比不认更糟（「…黄果版」和正版在频道里长得几乎一样）。
+        # v1.15.18 起季号按对面标题自己的写着算——频道里没写季号的条目名往往就是基础剧，
+        # 「X第二季」认上它会拿第一季的集数去补第二季（实测 10 条）。
+        if not side_edition_ok(orig, cand_title, want_eff):
             continue
         latest = int(cand.get("latest") or 0)
         if latest <= 0:

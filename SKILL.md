@@ -18,7 +18,7 @@ description: 使用与维护「己间 OMIYRA（原视频追更管家）」——
 
 核心承诺：**合并后的成片位置不变、命名不变、不产生副本**。
 
-当前版本 **1.15.17**（`brand.py` 的 `VERSION`，与 `packaging\version_info.txt` 同步）；GitHub Release 已挂 `OMIYRA.exe` + `.sha256`（v1.15.17：40,040,248 B / SHA256 `7f5ea90e…661ad0`，构建 2027-01-02 08:55:21）。1.15.17 的 `dist-onefile\OMIYRA.exe` 是本机新打包产物，装机版仍按验收单不动。
+当前版本 **1.15.18**（`brand.py` 的 `VERSION`，与 `packaging\version_info.txt` 同步）；GitHub Release 已挂 `OMIYRA.exe` + `.sha256`（v1.15.18：39,971,475 B / SHA256 `2058f0c3…e5bb3`，构建 2027-01-03 00:14:56）。1.15.18 的 `dist-onefile\OMIYRA.exe` 是本机新打包产物，装机版仍按验收单不动。
 
 ## 固定环境（动手前先 `Test-Path` 核对）
 
@@ -269,13 +269,20 @@ description: 使用与维护「己间 OMIYRA（原视频追更管家）」——
   这一版是**整轮单侧取片**，集级拼接不在其中。改这块必跑 `tests/test_v11515_source_race.py`（54 项）。
 - **存量条目补绑对面（v1.15.16）**：`--bind-alt` 默认只预览（真去搜、只写报告 md+json），
   `--apply` 才写清单：写前备份 `watchlist.backup-bindalt-<时间>.json`，**只合并 `alt` / `alt_lookup`**，
-  别顺手 `save_config(cfg)` 整份写回（会把集数、链接、settings 一起盖掉）。实测 36.7 秒/条
-  （135 条约 80 分钟），必须留 `--limit` 分批；tgsearch 会话库独占，认对面期间不能并发跑 GUI 搜索。
+  别顺手 `save_config(cfg)` 整份写回（会把集数、链接、settings 一起盖掉）。整清单实测 45.8 秒/条
+  （143 条 103 分钟，分 13 轮跑完，见 v1.15.18 那次全量补绑），必须留 `--limit` 分批；tgsearch 会话库独占，认对面期间不能并发跑 GUI 搜索。
   每轮额度走 `race_probe_reset` / `race_probe_take`（`settings.alt_lookup_per_run`，默认 3，0=退回
   「只在补不动时认」的 1.15.15 口径）；额度只在 `run_all` 开头充，单条调用（`_RACE_PROBE["left"] is None`）
   不扣。改这块必跑 `tests/test_v11516_bind_alt.py`（55 项）。**新命令行参数必须同时加进
   `app.py` 的 `CLI_FLAGS`**，否则单文件 exe 会当成「没参数」直接开界面（1.15.16 就翻在这儿，
   py-spy 抓到主线程停在 `gui.mainloop`）。
+- **认对面要过「同版」闸门（v1.15.18，实测踩了 10 条）**：`discover_side()` 认对面时季号必须按
+  **对面标题自己的**「第 N 季」算（没写＝第 1 季），分卷词（番外/上篇/下篇/中篇/特别篇/特辑/前传/外传/剧场版）
+  两侧必须一致，最后交给 `same_edition()` 判版本标记。老写法 `same_edition(orig, title, want, want)`
+  把条目季号**同时当成对面的季号**，两侧永远同季，于是「母上攻略第二季」认到了 24 集的「母上攻略」
+  ——下一轮按「对面集数大就整轮走对面取片」，等于把第一季的集合进第二季成片。条目 `season` 字段为空时
+  按名字算（`want_eff`），`_episodes_of()` / `_season_ok()` 也跟着用它。改这块必跑
+  `tests/test_v11518_alt_edition_guard.py`（30 项）。
 - **bbolt 独占**：两个 `tgsearch` 进程同时开会都超时；并发只能靠 `-batch -jobs` 在进程内做。
   **别把 `D:\tools\telegram-downloader\bin\tgsearch.exe` 换回旧版**：2026-12-28 起新版在会话库被占用时会
   自动改用只读快照（stderr 会有一行「会话库被其它进程占用，改用只读快照继续」），旧版会 `open bolt: timeout`。
